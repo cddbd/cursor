@@ -1,0 +1,35 @@
+name: build-widget
+
+on:
+  push:
+    branches: [main, chengduo-widget]
+    paths-ignore:
+      - 'built/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ChengduoWidget.appex
+        run: bash build-widget.sh
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChengduoWidget-appex
+          path: dist/ChengduoWidget.appex.zip
+      - name: Commit built appex back (for API retrieval)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add built/
+          if git diff --cached --quiet; then
+            echo "no change"
+          else
+            git commit -m "built appex [skip ci]"
+            git push
+          fi
