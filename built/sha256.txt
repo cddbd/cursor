@@ -1,0 +1,1 @@
+0107c8a20d83a0eac6af6e66d23a474a4eced86bec819560fe14cebc090e6efd  dist/ChengduoWidget.appex.zip
