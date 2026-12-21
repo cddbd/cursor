@@ -142,14 +142,8 @@ final class RecentFeedFrames: ObservableObject {
     }
 
     private static func image(_ output: AVPlayerItemVideoOutput, at time: CMTime) -> CIImage? {
-        if #available(iOS 27, macOS 27, *) {
-            return output.pixelBufferAndDisplayTime(forItemTime: time).pixelBuffer?.withUnsafeBuffer {
-                CIImage(cvPixelBuffer: $0)
-            }
-        } else {
-            guard let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return nil }
-            return CIImage(cvPixelBuffer: buffer)
-        }
+        guard let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return nil }
+        return CIImage(cvPixelBuffer: buffer)
     }
 
     func find(_ drama: Drama, history: LibraryEntry?, playingEpisodeID: String?,
