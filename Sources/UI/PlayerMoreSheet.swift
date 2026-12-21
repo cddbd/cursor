@@ -295,17 +295,7 @@ struct PlayerMoreSheet: View {
                 if !session.offlineOnly {
                     HStack(spacing: 4) {
                         ForEach(qualityOrder, id: \.self) { quality in
-                            let selected = session.downloadedDefinition == nil && PlaybackQuality.normalize(model.playbackQuality) == quality
-                            Button {
-                                session.setQuality(quality)
-                            } label: {
-                                segmentedLabel(title: qualityShortLabel(quality), selected: selected)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 32)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
-                            .accessibilityIdentifier("player.more.quality.\(quality.isEmpty ? "auto" : quality)")
+                            qualityButton(quality)
                         }
                     }
                     .padding(4)
@@ -345,19 +335,7 @@ struct PlayerMoreSheet: View {
             }
             HStack(spacing: 4) {
                 ForEach(PlayerAspectMode.allCases, id: \.self) { mode in
-                    let selected = model.playerAspectMode == mode
-                    Button {
-                        if !selected { model.playerAspectMode = mode }
-                    } label: {
-                        segmentedLabel(title: mode.label, selected: selected)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
-                            .frame(maxWidth: .infinity, minHeight: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
-                    .accessibilityIdentifier("player.more.aspect.\(mode.rawValue)")
+                    aspectButton(mode)
                 }
             }
             .padding(4)
@@ -367,6 +345,38 @@ struct PlayerMoreSheet: View {
         .padding(12)
         .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.07), lineWidth: 1))
+    }
+
+    private func qualityButton(_ quality: String) -> some View {
+        let selected: Bool = session.downloadedDefinition == nil
+            && PlaybackQuality.normalize(model.playbackQuality) == quality
+        let identifier: String = "player.more.quality." + (quality.isEmpty ? "auto" : quality)
+        return Button {
+            session.setQuality(quality)
+        } label: {
+            segmentedLabel(title: qualityShortLabel(quality), selected: selected)
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func aspectButton(_ mode: PlayerAspectMode) -> some View {
+        let selected: Bool = model.playerAspectMode == mode
+        return Button {
+            if !selected { model.playerAspectMode = mode }
+        } label: {
+            segmentedLabel(title: mode.label, selected: selected)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
+        .accessibilityIdentifier("player.more.aspect.\(mode.rawValue)")
     }
 
     private var headerSummary: String {
