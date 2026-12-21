@@ -111,6 +111,8 @@ final class AccountService: ObservableObject {
     @Published private(set) var favoriteBusyIDs = Set<String>()
     @Published private(set) var likeBusyIDs = Set<String>()
     @Published private(set) var pendingProgressCount = 0
+    @Published private(set) var backfillBusy = false
+    @Published private(set) var backfillStatus: String?
     @Published private(set) var lastSyncAt: Date?
     private let progressPreference = ProgressUploadPreference(defaults: .standard)
     private let networkMonitor = NWPathMonitor()
@@ -550,13 +552,8 @@ final class AccountService: ObservableObject {
             for entry in entries {
                 guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch, self.authenticated, self.progressUploadsEnabled else { return }
                 do {
-                    let record: [String:Any] = ["book_id":entry.drama.id,"item_id":entry.episode.id,
-                        "vid_index":entry.episode.index,"current_play_time":entry.positionMS,"current_total_time":entry.durationMS,
-                        "episode_count":entry.drama.episodeCount,"read_timestamp_ms":entry.observedAtMS,"book_type":2,
-                        "progress_rate":String(Double(entry.positionMS) / Double(max(1,entry.durationMS))),
-                        "player_cumulative_total_duration":entry.positionMS]
                     self.lastUpload = Date()
-                    _ = try await self.appJSON(candidate, path:"/reading/bookapi/read_progress/upload/v1/", body:ProtocolJSON.data(["books":[record],"write_mode":1]))
+                    try await self.uploadProgress(entry, candidate: candidate)
                     guard ticket == self.generation, epoch == self.uploadEpoch, self.authenticated else { return }
                     if self.pendingProgress[entry.drama.id]?.revision == entry.revision { self.pendingProgress.removeValue(forKey: entry.drama.id) }
                     self.lastSyncAt = Date()
@@ -570,6 +567,80 @@ final class AccountService: ObservableObject {
             }
         }
     }
+    private func uploadProgress(_ entry: CloudProgressUpload, candidate: AccountCredentials) async throws {
+        let record: [String:Any] = ["book_id":entry.drama.id,"item_id":entry.episode.id,
+            "vid_index":entry.episode.index,"current_play_time":entry.positionMS,"current_total_time":entry.durationMS,
+            "episode_count":entry.drama.episodeCount,"read_timestamp_ms":entry.observedAtMS,"book_type":2,
+            "progress_rate":String(Double(entry.positionMS) / Double(max(1,entry.durationMS))),
+            "player_cumulative_total_duration":entry.positionMS]
+        _ = try await appJSON(candidate, path:"/reading/bookapi/read_progress/upload/v1/", body:ProtocolJSON.data(["books":[record],"write_mode":1]))
+    }
+
+    private var backfillLedgerKey: String {
+        let digest = SHA256.hash(data: Data(profileID.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "account.progressBackfillLedger." + digest
+    }
+    private func backfillSignature(_ entry: LibraryEntry) -> String {
+        "\(entry.drama.id)|\(entry.episodeID)|\(entry.episodeIndex)|\(Int(entry.position))"
+    }
+
+    /// One-tap upload of this device's older history. Skips anything the cloud already
+    /// has at or beyond the local point and anything a previous backfill confirmed.
+    func backfillLocalHistory(_ local: [LibraryEntry]) {
+        guard authenticated, !backfillBusy, let candidate = credentials else { return }
+        if !progressUploadsEnabled { progressUploadsEnabled = true }
+        let ticket = generation
+        let ledger = Set(UserDefaults.standard.stringArray(forKey: backfillLedgerKey) ?? [])
+        let cloud = Dictionary(history.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let candidates = local.filter { entry in
+            guard ProtocolJSON.identifier(entry.drama.id) != nil, ProtocolJSON.identifier(entry.episodeID) != nil,
+                  entry.episodeIndex > 0, entry.position.isFinite, entry.position >= 0,
+                  pendingProgress[entry.drama.id] == nil,
+                  !ledger.contains(backfillSignature(entry)) else { return false }
+            if let synced = cloud[entry.drama.id] {
+                if synced.episodeIndex > entry.episodeIndex { return false }
+                if synced.episodeIndex == entry.episodeIndex && synced.position >= entry.position - 1 { return false }
+            }
+            return true
+        }.sorted { $0.updatedAt < $1.updatedAt }
+        guard !candidates.isEmpty else { backfillStatus = "没有需要补传的旧记录，云端已是最新。"; return }
+        backfillBusy = true
+        backfillStatus = "正在补传旧记录 0/\(candidates.count)…"
+        Task { [weak self] in
+            guard let self else { return }
+            var succeeded = 0, failed = 0
+            var confirmed = ledger
+            for (offset, entry) in candidates.enumerated() {
+                guard ticket == self.generation, self.authenticated else { break }
+                let positionMS = Int64(entry.position * 1000)
+                // Local records carry no episode duration; resume uses the position,
+                // and the next real playback sync overwrites the estimated total.
+                let durationMS = entry.completed && positionMS > 0 ? positionMS : max(positionMS * 2, 60_000)
+                let upload = CloudProgressUpload(drama: entry.drama,
+                    episode: Episode(id: entry.episodeID, index: entry.episodeIndex, title: ""),
+                    positionMS: positionMS, durationMS: durationMS,
+                    observedAtMS: Int64(entry.updatedAt.timeIntervalSince1970 * 1000), revision: UUID())
+                do {
+                    try await self.uploadProgress(upload, candidate: candidate)
+                    succeeded += 1
+                    confirmed.insert(self.backfillSignature(entry))
+                    self.lastSyncAt = Date()
+                } catch {
+                    failed += 1
+                    if self.handleExpired(error) { break }
+                }
+                self.backfillStatus = "正在补传旧记录 \(offset + 1)/\(candidates.count)…"
+                if offset + 1 < candidates.count { try? await Task.sleep(for: .milliseconds(350)) }
+            }
+            UserDefaults.standard.set(Array(confirmed.suffix(500)), forKey: self.backfillLedgerKey)
+            self.backfillBusy = false
+            self.backfillStatus = failed == 0
+                ? "补传完成：成功 \(succeeded) 条。"
+                : "补传完成：成功 \(succeeded) 条，失败 \(failed) 条，可再次点击重试。"
+            if succeeded > 0, ticket == self.generation { await self.refresh() }
+        }
+    }
+
     private func cancelUploads(keepForce: Bool = false) {
         uploadEpoch = UUID(); uploadTask?.cancel(); uploadTask = nil; uploadWaiting = false
         if !keepForce { forceUploadPending = false }

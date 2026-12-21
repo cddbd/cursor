@@ -585,7 +585,7 @@ private struct LandscapeGestureDiagram: View {
     }
 }
 
-/// 账号设置：账号状态概览、同步此后观看进度开关、进度上报状态与手动刷新、登录/导入与退出管理。
+/// 账号设置：账号状态概览、观看进度同步开关与旧记录补传、进度上报状态与手动刷新、登录/导入与退出管理。
 struct AccountSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
@@ -633,13 +633,13 @@ struct AccountSettingsView: View {
     private var syncToggleFooter: String {
         if account.authenticated {
             return account.progressUploadsEnabled
-                ? "当前账号已开启同步。此后实际播放的剧集与进度将自动上报。"
-                : "按账号保存，默认关闭。开启后仅同步此后实际播放的进度，不上传本机旧记录。"
+                ? "当前账号已开启同步（默认开启）。播放的剧集与进度将自动上报到官方账号，本机旧记录可用下方按钮一键补传。"
+                : "已手动关闭。重新开启后播放进度将自动上报，本机旧记录可用下方按钮一键补传。"
         }
         if account.hasCredentials {
             return "重新验证并连接云账号后，可管理观看进度同步。"
         }
-        return "登录红果账号后可开启，开启后不会上传本机旧记录。"
+        return "登录红果账号后默认开启同步，本机旧记录可一键补传。"
     }
 
     private var uploadStatusSubtitle: String {
@@ -745,9 +745,27 @@ struct AccountSettingsView: View {
             }
 
             Section {
-                Toggle("同步此后观看进度", isOn: $account.progressUploadsEnabled)
+                Toggle("同步观看进度", isOn: $account.progressUploadsEnabled)
                     .disabled(!account.authenticated || account.busy)
                     .accessibilityIdentifier("settings.account.sync")
+
+                Button {
+                    account.backfillLocalHistory(library.localHistory(owner: account.historyOwner))
+                } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("补传本机旧记录")
+                            Text(account.backfillStatus ?? "把本机已有观看历史批量上报官方账号，已同步的自动跳过")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        if account.backfillBusy { ProgressView() }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .disabled(!account.authenticated || account.busy || account.backfillBusy)
+                .accessibilityIdentifier("settings.account.backfill")
 
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
@@ -840,7 +858,7 @@ struct AccountSettingsView: View {
             } header: {
                 Text("账号管理")
             } footer: {
-                Text("观看历史与收藏会在登录后自动合并展示。开启同步后，只上传此后的观看进度。账号凭据经加密保存在本机，退出不会删除未登录时的记录。")
+                Text("观看历史与收藏会在登录后自动合并展示。进度同步默认开启，本机旧记录可在上方一键补传。账号凭据经加密保存在本机，退出不会删除未登录时的记录。")
             }
         }
         .scrollContentBackground(.hidden)

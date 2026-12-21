@@ -91,6 +91,16 @@ final class LibraryStore: ObservableObject {
         return entries
     }
 
+    /// This device's own records only (guest + account-scoped), newest per drama. Cloud rows excluded.
+    func localHistory(owner: String?) -> [LibraryEntry] {
+        let scoped = owner == nil ? [] : historyStore(for: owner).history
+        var newest: [String: LibraryEntry] = [:]
+        for entry in history + scoped where newest[entry.id].map({ entry.updatedAt > $0.updatedAt }) ?? true {
+            newest[entry.id] = entry
+        }
+        return newest.values.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
     func removeFromVisibleHistory(_ entry: LibraryEntry, owner: String?) {
         let scoped = historyStore(for: owner)
         guard !scoped.storageLocked else { return }

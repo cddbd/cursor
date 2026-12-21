@@ -2,7 +2,8 @@
 import Foundation
 import CryptoKit
 
-/// An opt-in always belongs to a verified profile. Never carry it across an account switch.
+/// The preference always belongs to a verified profile. Never carry it across an account switch.
+/// Unset means on; only an explicit manual off is stored as false.
 struct ProgressUploadPreference {
     let defaults: UserDefaults
     private let legacy = "account.progressUploadsEnabled"
@@ -22,7 +23,8 @@ struct ProgressUploadPreference {
     }
 
     func enabled(for owner: String) -> Bool {
-        !owner.isEmpty && defaults.bool(forKey: key(owner))
+        guard !owner.isEmpty else { return false }
+        return defaults.object(forKey: key(owner)) as? Bool ?? true
     }
 
     func set(_ enabled: Bool, for owner: String) {

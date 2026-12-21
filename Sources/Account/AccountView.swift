@@ -105,14 +105,14 @@ struct AccountView: View {
     }
 
     private var accountFootnote: some View {
-        Text("历史每次读取最近 50 部，历史与收藏各缓存最多 200 部，预约分类各读取 20 部，不代表完整云端备份。\n“同步此后观看进度”按账号保存，默认关闭，开启后只同步此后实际播放的集数和位置，未登录时的旧记录不会自动上传。退出账号不会操作官方账号的数据。")
+        Text("历史每次读取最近 50 部，历史与收藏各缓存最多 200 部，预约分类各读取 20 部，不代表完整云端备份。\n“同步观看进度”按账号保存，默认开启，播放的集数和位置会自动上报；本机旧记录可在账号设置里一键补传。退出账号不会操作官方账号的数据。")
             .font(.caption2).lineSpacing(3).foregroundStyle(model.appearance.muted)
     }
 
     private var accountMenu: some View {
         Menu {
             Button("刷新账号数据", systemImage: "arrow.clockwise") { Task { await account.refresh() } }.disabled(account.busy)
-            Toggle("同步此后观看进度", systemImage: "arrow.triangle.2.circlepath", isOn: $account.progressUploadsEnabled)
+            Toggle("同步观看进度", systemImage: "arrow.triangle.2.circlepath", isOn: $account.progressUploadsEnabled)
             Button("重新验证账号", systemImage: "checkmark.shield") { Task { await account.verify() } }.disabled(account.busy)
             Button("导入本人的登录态", systemImage: "key.horizontal") { showImport = true }.disabled(account.busy || account.localReadFailed)
             Button("退出账号", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { showLogout = true }
