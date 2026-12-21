@@ -22,6 +22,10 @@ if ! /usr/bin/xcodebuild -project Hongguo.xcodeproj -scheme Hongguo \
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' \
     build > build/release-build.log 2>&1; then
     tail -100 build/release-build.log
+    # Surface compile errors as annotations so they are readable without log access.
+    grep -E "error:|BUILD FAILED|Command .* failed" build/release-build.log | head -30 | while IFS= read -r line; do
+        printf '::error::%s\n' "$(printf '%s' "$line" | sed 's/%/%25/g')"
+    done
     exit 1
 fi
 TASK_APP="$TASK_ROOT/build/DerivedData/Build/Products/Release-iphoneos/Hongguo.app"
