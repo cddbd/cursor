@@ -299,15 +299,12 @@ struct PlayerMoreSheet: View {
                             Button {
                                 session.setQuality(quality)
                             } label: {
-                                Text(qualityShortLabel(quality))
-                                    .font(.caption.weight(selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? .white : .white.opacity(0.72))
+                                segmentedLabel(title: qualityShortLabel(quality), selected: selected)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 32)
-                                    .background(segmentedFill(selected: selected), in: RoundedRectangle(cornerRadius: 9))
                             }
                             .buttonStyle(.plain)
-                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
                             .accessibilityIdentifier("player.more.quality.\(quality.isEmpty ? "auto" : quality)")
                         }
                     }
@@ -352,17 +349,14 @@ struct PlayerMoreSheet: View {
                     Button {
                         if !selected { model.playerAspectMode = mode }
                     } label: {
-                        Text(mode.label)
-                            .font(.caption.weight(selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? .white : .white.opacity(0.72))
+                        segmentedLabel(title: mode.label, selected: selected)
                             .lineLimit(2)
                             .minimumScaleFactor(0.8)
                             .frame(maxWidth: .infinity, minHeight: 32)
-                            .background(segmentedFill(selected: selected), in: RoundedRectangle(cornerRadius: 9))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
                     .accessibilityIdentifier("player.more.aspect.\(mode.rawValue)")
                 }
             }
@@ -379,6 +373,16 @@ struct PlayerMoreSheet: View {
         let base = "\(session.qualityLabel) · \(PlaybackSpeed.label(model.speed))"
         if sleepTimer.isActive { return "\(base) · 定时" }
         return base
+    }
+
+    private func segmentedLabel(title: String, selected: Bool) -> some View {
+        let weight: Font.Weight = selected ? .semibold : .regular
+        let color: Color = selected ? .white : .white.opacity(0.72)
+        return Text(title)
+            .font(.caption.weight(weight))
+            .foregroundStyle(color)
+            .frame(maxWidth: .infinity, minHeight: 32)
+            .background(segmentedFill(selected: selected), in: RoundedRectangle(cornerRadius: 9))
     }
 
     private func segmentedFill(selected: Bool) -> AnyShapeStyle {
