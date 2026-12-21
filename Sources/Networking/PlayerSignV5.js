@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// v5 playback adapted from N3urda/hongguoTV 6672b55 (2026-11-16).
+
 // Uses the existing GPL PureSign primitives; catalogue/account signing is unchanged.
 // Protocol constants below are application constants, not account credentials.
 function hashF13V5(querySm3, bodyMd5, tsBytes, khronos) {
@@ -40,8 +40,6 @@ function heliosV5(khronos) {
     return Buffer.concat([le32(random), ...output]).toString('base64');
 }
 
-
-// medusa 信封按官方 v04.10.03 形态补全（2026-11-24，同步自 hongguo-android c0821c6）。
 // 此前 deviceInfo 只有 16 个字段、env 只有 4 个字段、flags 全零、缺 f16 secToken；
 // 上游把这种「设备画像不完整」的信封当作低质量设备，回 HTTP 200 + 0 字节。
 // 官方形态：38 个 deviceInfo 字段（含进程启动/当前时间戳、机型与品牌重复分量、6 个 0 值 float）
@@ -75,7 +73,7 @@ function medusaV5(url, body, ts, who) {
     return Buffer.concat([prefix,Buffer.from([nonce&255,(nonce>>>8)&255,0,1]),encrypted]).toString('base64');
 }
 // v5 无正文 GET 签名（video_tab 用；2026-11-20 起唯一可用的取源路径，同步自
-// jackotom/hongguo-drama 7.7 / OOIUa/hongguo-android PR #12，GPL-3.0-only）。
+
 // 与带正文的 v5 POST 相比：正文摘要按**空 body 的 MD5** 计算，且只返回
 // x-khronos / x-helios / x-medusa 三个头，调用方不得附带 Content-Type /
 // Content-Encoding / x-ss-stub。

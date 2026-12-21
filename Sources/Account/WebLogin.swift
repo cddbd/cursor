@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Ported from hongguo-android WebLogin.kt / PhoneLogin.kt (adapted from tsukiyo-zero/hongguoTV 34c7930).
+
 import Foundation
 
 /// A failure the website reported. `canRetryCode`: this code was definitely rejected, so the user may type a different
@@ -281,7 +281,7 @@ final class WebLogin {
 }
 
 /// SMS login over the official App's passport channel; the website channel now demands a slider before sending.
-/// Adapted from tsukiyo-zero/hongguoTV PhoneLogin.kt at f22bb3f (2026-11-03, TV 0.1.17–0.1.19) through hongguo-android.
+
 /// Each SMS attempt uses one registered identity and submits each code at most once.
 @MainActor
 final class AppPhoneLogin {

@@ -394,7 +394,7 @@ private struct ThemeMiniatureArtwork: View {
     }
 }
 
-/// Used by the first-launch theme welcome sheet in `HongguoApp`.
+/// Used by the first-launch theme welcome sheet in `ChengduoApp`.
 struct ThemePreview: View {
     let theme: AppTheme
     let selected: Bool

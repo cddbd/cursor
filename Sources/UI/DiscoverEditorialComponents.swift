@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Ported from hongguo-android 0.9.2, DiscoverEditorialComponents.kt & TabMotion.kt —
+
 // unified Scheme-A cinema editorial primitives shared by Discover, Search, Rank, and New Drama Calendar.
 import SwiftUI
 

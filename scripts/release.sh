@@ -25,12 +25,12 @@ python3 - "${release_tag#v}" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 config = json.loads(Path('Configuration/Release.json').read_text())
-ipa = Path(f"dist/Hongguo-iOS-{sys.argv[1]}-unsigned.ipa")
+ipa = Path(f"dist/Chengduo-{sys.argv[1]}-unsigned.ipa")
 digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
 ipa.with_name(ipa.name + '.sha256').write_text(digest + '  ' + ipa.name + '\n')
 notes = '\n'.join('- ' + item for item in config['releaseNotes'])
 Path('build').mkdir(exist_ok=True)
-Path('build/release-notes.md').write_text(f"有个果 iOS {config['version']}（build {config['build']}）\n\n{notes}\n\n未签名 IPA，需要自行签名后安装。最低 iOS {config['minimumOSVersion']}。\n")
+Path('build/release-notes.md').write_text(f"程多短剧 {config['version']}（build {config['build']}）\n\n{notes}\n\n未签名 IPA，需要自行签名后安装。最低 iOS {config['minimumOSVersion']}。\n")
 print(f"Prepared {ipa.name}.")
 PY
 echo "Verified feeds: $release_feeds"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Ported from hongguo-android 0.7.32 (PR #13), danmaku/DanmakuLoader.kt.
+
 import Foundation
 
 /// Buffers official comments for one episode ahead of the playback position. Call loadUpTo from a

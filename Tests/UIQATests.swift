@@ -4,7 +4,7 @@ import XCTest
 final class HongguoQATests: XCTestCase {
     private func darkApp(live: Bool = false) -> XCUIApplication {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let app = XCUIApplication(bundleIdentifier: "cn.7myz.hongguo")
         app.launchArguments = ["-hasChosenTheme", "YES", "-appearanceMode", "dark", "-theme", "immersive",
                                "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
         if live { app.launchArguments.insert("--live", at: 0) }
@@ -221,7 +221,7 @@ final class HongguoQATests: XCTestCase {
 
     func testPlayerSpeedStyles() {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let app = XCUIApplication(bundleIdentifier: "cn.7myz.hongguo")
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
         for style in ["glass", "ruler", "side"] {
@@ -291,7 +291,7 @@ final class HongguoQATests: XCTestCase {
     /// Guest playback on a fresh task simulator. Check both the live player and the saved choice.
     func testPlayerAspectMode() throws {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let app = XCUIApplication(bundleIdentifier: "cn.7myz.hongguo")
         app.launchArguments = ["--live", "-theme", "immersive", "-hasChosenTheme", "YES",
                                "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
         let more = app.buttons["player.more"]
@@ -336,7 +336,7 @@ final class HongguoQATests: XCTestCase {
     /// Explicit anonymous real playback; run only on a task simulator.
     func testV5PlaybackAndEpisodeSwitching() throws {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let app = XCUIApplication(bundleIdentifier: "cn.7myz.hongguo")
         app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
         app.launch()
         if app.buttons["开始发现好故事"].waitForExistence(timeout: 5) { app.buttons["开始发现好故事"].tap() }
@@ -389,7 +389,7 @@ final class HongguoQATests: XCTestCase {
     /// Anonymous live catalogue only, using a task-specific simulator with no personal account.
     func testHomeSectionsDoNotRepeat() throws {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let app = XCUIApplication(bundleIdentifier: "cn.7myz.hongguo")
         func ids(_ prefix: String) -> Set<String> {
             Set(app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", prefix))
                 .allElementsBoundByIndex.map { String($0.identifier.dropFirst(prefix.count)) })
@@ -448,7 +448,7 @@ final class HongguoQATests: XCTestCase {
 
     func testHomeChannelsOpenOnRecommendationAndRespondToTouches() {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let app = XCUIApplication(bundleIdentifier: "cn.7myz.hongguo")
         let channels = [("live_action", "真人剧"), ("comic", "漫剧"), ("guess", "推荐")]
 
         for theme in ["immersive", "warm", "cards"] {
@@ -567,7 +567,7 @@ final class HongguoQATests: XCTestCase {
 
     func testWatchStatsNavigation() {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let app = XCUIApplication(bundleIdentifier: "cn.7myz.hongguo")
         app.launchArguments = ["--live", "-theme", "warm", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO"]
         app.launch()
         // The Duo cover screen exposes the tab buttons in a vertical rail.
@@ -626,7 +626,7 @@ final class HongguoQATests: XCTestCase {
 
     func testUpdateSourcesAndVersion() throws {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let app = XCUIApplication(bundleIdentifier: "cn.7myz.hongguo")
         app.launch()
         if app.buttons["开始发现好故事"].waitForExistence(timeout: 10) { app.buttons["开始发现好故事"].tap() }
         XCTAssertTrue(app.tabBars.buttons["我的"].waitForExistence(timeout: 10))
@@ -651,7 +651,7 @@ final class HongguoQATests: XCTestCase {
 
     func testRealNavigationAndPlayback() throws {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let app = XCUIApplication(bundleIdentifier: "cn.7myz.hongguo")
         app.launch()
         if app.buttons["开始发现好故事"].waitForExistence(timeout: 10) {
             capture("01-theme-welcome"); app.buttons["开始发现好故事"].tap()
@@ -737,7 +737,7 @@ final class HongguoQATests: XCTestCase {
     /// Needs 有间客栈 in the local watch history and a live network.
     func testPlayerTapGestures() throws {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let app = XCUIApplication(bundleIdentifier: "cn.7myz.hongguo")
         app.launch()
         tap(app.buttons["片单"].firstMatch)
         selectChannel(app.buttons["library.history"])
@@ -780,7 +780,7 @@ final class HongguoQATests: XCTestCase {
     private func capture(_ name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
-        let tree = XCTAttachment(string: XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios").debugDescription)
+        let tree = XCTAttachment(string: XCUIApplication(bundleIdentifier: "cn.7myz.hongguo").debugDescription)
         tree.name = name + "-accessibility"; tree.lifetime = .keepAlways; add(tree)
     }
 }

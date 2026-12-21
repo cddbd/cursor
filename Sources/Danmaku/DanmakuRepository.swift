@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Ported from hongguo-android 0.7.32 (PR #13, GPL-3.0-only), danmaku/DanmakuRepository.kt;
+
 // endpoint, payload and risk-control handling are unchanged. Signing uses this app's own
 // ProtocolSigner (app 形态完整签名头) 与 v5 player 形态，请求设备身份与播放保持一致。
 import Foundation

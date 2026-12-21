@@ -15,7 +15,7 @@ def version_tuple(text):
 
 root = Path(__file__).resolve().parent.parent
 release = json.loads((root / 'Configuration/Release.json').read_text())
-ipa = Path(sys.argv[1]) if len(sys.argv) > 1 else root / f'dist/Hongguo-iOS-{release["version"]}-unsigned.ipa'
+ipa = Path(sys.argv[1]) if len(sys.argv) > 1 else root / f'dist/Chengduo-{release["version"]}-unsigned.ipa'
 with zipfile.ZipFile(ipa) as archive:
     assert archive.testzip() is None, 'IPA archive is corrupt'
     prefix = 'Payload/Hongguo.app/'
@@ -31,7 +31,7 @@ with zipfile.ZipFile(ipa) as archive:
     # Older SDKs get classic letterboxing on the iPhone Duo inner display.
     sdk = info.get('DTPlatformVersion', '0')
     assert version_tuple(sdk) >= version_tuple(release['minimumBuildSDK']), f'Built with iOS SDK {sdk}; iPhone Duo needs {release["minimumBuildSDK"]} or later'
-    assert all(prefix + name in names for name in ['PureSign.js', 'BufferRuntime.js', 'PlayerSignV5.js', 'UpstreamVideoTab.js'])
+    assert all(prefix + name in names for name in ['PureSign.js', 'BufferRuntime.js', 'PlayerSignV5.js', 'VideoTabRequest.js'])
     assert prefix + 'Assets.car' in names
     assert not any(name.endswith('embedded.mobileprovision') for name in names)
     binary = archive.read(prefix + info['CFBundleExecutable'])

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from OOIUa/hongguo-android Client/WebSource/AppSource and their attributed upstreams.
+
 import Foundation
 import CoreFoundation
 import CoreMedia
@@ -19,7 +19,7 @@ actor DramaAPI {
     private let session: URLSession
     private let delegate = ProtocolSessionDelegate()
     private let signer: ProtocolSigner
-    private let upstreamVideoTab: UpstreamVideoTab
+    private let videoTabRequest: VideoTabRequest
     private let deviceID: String
     private var nextRequestAt = Date.distantPast
     private var detailCache: [String: DramaDetail] = [:]
@@ -51,7 +51,7 @@ actor DramaAPI {
         config.httpMaximumConnectionsPerHost = 3
         session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         signer = resourceDirectory.map { ProtocolSigner(resourceDirectory: $0) } ?? .shared
-        upstreamVideoTab = UpstreamVideoTab(resourceDirectory: resourceDirectory)
+        videoTabRequest = VideoTabRequest(resourceDirectory: resourceDirectory)
         playbackIdentityStore = playbackIdentityFile.map(PlaybackIdentityStore.init(file:))
         let bytes = HGCrypto.random(7)
         let value = bytes.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
@@ -376,7 +376,7 @@ actor DramaAPI {
         guard ProtocolJSON.identifier(episodeID) != nil else { throw HGError.message("分集编号无效") }
         let requestedQuality = PlaybackQuality.normalize(quality)
         // device_level=3 makes the server ship some episodes' 360P–720P as undecodable bytevc2, leaving only
-        // 1080P; level 1 serves normal episodes the same ladder (synchronized from hongguoTV 0.1.12).
+
         let biz: [String: Any] = ["detail_page_version":0,"device_level":1,"disable_digg_stat":false,"need_all_video_definition":true,
             "need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024]
         let body = try ProtocolJSON.data(["biz_param":biz,"mixed_video_id_map":["1004":[episodeID]]])
@@ -430,7 +430,7 @@ actor DramaAPI {
 
     /// Picks a track from a playback model. Inline rows with neither a key nor a declared encryption state may use the
     /// model's fallback_api, whose answer must separately match id, full duration, quality and encryption
-    /// (synchronized from hongguo-drama 5.5).
+
     func modelTrack(_ model: [String: Any], quality: String = "", readFallback: (@Sendable (String) async throws -> [String: Any])? = nil) async throws -> VideoTrack {
         let read: @Sendable (String) async throws -> [String: Any] = readFallback ?? { [self] in try await request(url: try await checkedFallback($0), body: nil, headers: ["User-Agent":PlaybackRegistration.userAgent]) }
         let address = fallbackURL(model["fallback_api"])
@@ -478,7 +478,7 @@ actor DramaAPI {
     /// Codec parameters for the fallback address, tried in order. 2026-11-10 (Android issue #3, 《谁让这个文盲修仙的第六季》
     /// episode 58): the original address carries `codec_type=4` and every row is ByteVC2; `codec_type=1` answers h265 for
     /// every quality while the older `codec_type=0&force_codec=h264` still answers ByteVC2. The older pair stays second for
-    /// episodes it used to serve HEVC for (hongguoTV 0.1.20, issue #56, `265472f`).
+
     static let compatibleCodecQueries: [[URLQueryItem]] = [
         [URLQueryItem(name: "codec_type", value: "1")],
         [URLQueryItem(name: "codec_type", value: "0"), URLQueryItem(name: "force_codec", value: "h264")],
@@ -912,7 +912,7 @@ actor DramaAPI {
     }
 
     func readBatchTabV5(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
-        let request = try await upstreamVideoTab.request(episodeID: episodeID, identity: identity)
+        let request = try await videoTabRequest.request(episodeID: episodeID, identity: identity)
         let data = try await fetch(url: request.url, headers: request.headers, timeout: 8,
                                    playback: true, retryTransientGET: false)
         guard !data.isEmpty else { return .empty }
@@ -931,7 +931,6 @@ actor DramaAPI {
     }
 
     // MARK: Single-episode endpoint (2026-11-11)
-    // Synchronized from LiuWQ0809/hongguo-android commits 675f895, 10bda56 and 1765bfa (2026-11-11, GPL-3.0-only).
 
     static let singleVideoPath = "/novel/player/video_model/v1/"
     static let singleUserAgent = PlaybackRequestProfile.mobileUserAgent

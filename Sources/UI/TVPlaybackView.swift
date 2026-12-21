@@ -123,7 +123,7 @@ import SwiftUI
                 pending = next
                 let uri = try await next.start(local: local)
                 try Task.checkCancellation()
-                let meta = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"1\" parentID=\"0\" restricted=\"1\"><dc:title>Hongguo \(detail.episodes[episode].index)</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo=\"http-get:*:video/mp4:*\">\(uri)</res></item></DIDL-Lite>"
+                let meta = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"1\" parentID=\"0\" restricted=\"1\"><dc:title>程多短剧 第\(detail.episodes[episode].index)集</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo=\"http-get:*:video/mp4:*\">\(uri)</res></item></DIDL-Lite>"
                 let escaped = meta.replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
                 try await target.action("SetAVTransportURI", "<CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData>\(escaped)</CurrentURIMetaData>")
                 try Task.checkCancellation()

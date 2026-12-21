@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Offline only: mirrors hongguo-android AccountProtocolTest WebLogin cases with a scripted URLProtocol.
+
 import Foundation
 import CryptoKit
 

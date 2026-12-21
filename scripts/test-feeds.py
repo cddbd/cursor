@@ -27,13 +27,13 @@ class FeedTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="hongguo-feed-tests-")
         self.root = Path(self.temporary.name)
-        self.config = {"version": "0.1.1", "build": 2, "repository": "OOIUa/hongguo-ios", "minimumOSVersion": "17.0", "releaseNotes": ["合成发布测试"]}
+        self.config = {"version": "0.1.1", "build": 2, "repository": "cddbd/chengduo-hongguo", "minimumOSVersion": "17.0", "releaseNotes": ["合成发布测试"]}
         self.config_path = self.root / "Release.json"
         self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
         self.output = self.root / "distribution"
         self.output.mkdir()
         self.output.joinpath("icon.png").write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII="))
-        self.ipa = self.root / "Hongguo-iOS-0.1.1-unsigned.ipa"
+        self.ipa = self.root / "Chengduo-0.1.1-unsigned.ipa"
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -71,15 +71,15 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(update["build"], 2)
         self.assertNotIn("channel", update)
         self.assertTrue(report["unsigned"])
-        direct = "https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.1/Hongguo-iOS-0.1.1-unsigned.ipa"
+        direct = "https://github.com/cddbd/chengduo-hongguo/releases/download/v0.1.1/Chengduo-0.1.1-unsigned.ipa"
         self.assertEqual({file.name for file in self.output.glob("*.json")}, {"source.json", "update.json"})
         source = json.loads((self.output / "source.json").read_text())
-        self.assertEqual(source["name"], "有个果")
-        self.assertEqual(source["message"], "软件开源地址：https://github.com/OOIUa/hongguo-ios，如在使用中遇到问题/建议需求，请提交issue，本仓库不提供签名功能，请自行使用签名安装")
+        self.assertEqual(source["name"], "程多短剧")
+        self.assertEqual(source["message"], "软件开源地址：https://github.com/cddbd/chengduo-hongguo，如在使用中遇到问题/建议需求，请提交issue，本仓库不提供签名功能，请自行使用签名安装")
         app = source["apps"][0]
         self.assertEqual(app["downloadURL"], direct)
-        self.assertEqual(source["sourceURL"], "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source.json")
-        self.assertEqual(app["iconURL"], "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.1/distribution/icon.png")
+        self.assertEqual(source["sourceURL"], "https://raw.githubusercontent.com/cddbd/chengduo-hongguo/main/distribution/source.json")
+        self.assertEqual(app["iconURL"], "https://raw.githubusercontent.com/cddbd/chengduo-hongguo/v0.1.1/distribution/icon.png")
         for key in ("version", "build", "minimumOSVersion", "sha256"):
             self.assertEqual(app[key], update[key])
         self.assertEqual(int(app["size"]), update["size"])
@@ -92,13 +92,13 @@ class FeedTests(unittest.TestCase):
         stable_bytes = {name: (self.output / name).read_bytes() for name in feeds.GENERATED}
         tag = "v0.1.1-beta.2"
         staging = self.root / "beta-attachments"
-        assets = f"https://github.com/OOIUa/hongguo-ios/releases/download/{tag}/"
-        icon = f"https://raw.githubusercontent.com/OOIUa/hongguo-ios/{tag}/distribution/icon.png"
+        assets = f"https://github.com/cddbd/chengduo-hongguo/releases/download/{tag}/"
+        icon = f"https://raw.githubusercontent.com/cddbd/chengduo-hongguo/{tag}/distribution/icon.png"
         with mock.patch.object(feeds, "ROOT", self.root):
             options = {"tag": tag, "use_codesign": False}
             with self.assertRaisesRegex(feeds.ValidationError, "filename"):
                 feeds.generate(self.config_path, self.ipa, staging, **options)
-            self.ipa = self.ipa.rename(self.root / "Hongguo-iOS-0.1.1-beta.2-unsigned.ipa")
+            self.ipa = self.ipa.rename(self.root / "Chengduo-0.1.1-beta.2-unsigned.ipa")
             feeds.generate(self.config_path, self.ipa, staging, **options)
             feeds.generate(self.config_path, self.ipa, staging, check=True, **options)
             self.assertEqual(set(feeds.GENERATED), {path.name for path in staging.iterdir()})
@@ -112,7 +112,7 @@ class FeedTests(unittest.TestCase):
             self.assertEqual(update["mirrors"], {key: prefix + update["downloadURL"] for key, prefix in feeds.MIRRORS.items()})
             source = json.loads((staging / "source.json").read_text())
             app, = source["apps"]
-            self.assertEqual(source["name"], "有个果")
+            self.assertEqual(source["name"], "程多短剧")
             self.assertEqual(source["message"], feeds.announcement(self.config["repository"]))
             self.assertNotEqual(source["identifier"], json.loads(stable_bytes["source.json"])["identifier"])
             self.assertIn(tag, app["name"])

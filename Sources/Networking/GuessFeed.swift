@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from hongguo-android GuessFeed.kt and tsukiyo-zero/hongguoTV kotlin-tv/core
-// RecommendationFeed.kt at 97c5b1d15d (2026-10-30); path and card shape referenced there from Xanerix/guoapp.
+
 // Signed-in query and host rotation synchronized from the same file at f22bb3f (2026-11-03, TV 0.1.19).
-// Offset stride from hongguoTV PR #59 (open on 2026-11-04), rechecked here with an anonymous request.
+
 // Signed registered identity, 7.4.3.32 context and the bookmall/cell/change continuation synchronized from
-// hongguoTV TV 0.1.26, commits 3d319a6 and 62910e0 (2026-11-06), GPL-3.0-only — RecommendationFeed.kt.
+
 import Foundation
 
 /// 官方推荐卡片的曝光统计元数据，仅在内存用于向推荐服务回报曝光过滤信号，不落盘。
@@ -179,7 +178,7 @@ actor GuessIdentity {
 
 /// Official App 书城推荐、真人剧和漫剧 + 曝光过滤上报（recommend_stat/report/v1）。
 ///
-/// Signed form (hongguoTV 0.1.26): the shared registered identity, the full App signature, version 7.4.3.32 and the
+
 /// registration cookies; signed in, the account's own login cookie replaces them. An explicit 110 on a signed request
 /// switches the round back to the original unsigned form, which carries only the account's login cookie.
 ///
@@ -530,7 +529,7 @@ enum GuessFeed {
         guard session.count <= 4096, !session.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
             throw HGError.message("猜你喜欢分页标记无效")
         }
-        // No 30-card cap: a large batch keeps every valid work after the thirtieth (hongguoTV 3d319a6).
+
         var seen = Set<String>(), dramas = [Drama](), impressions = [String: GuessImpression](), served = 0
         for cell in rows(tab["cell_data"]) {
             let cellShowType = ProtocolJSON.integer(cell["show_type"])

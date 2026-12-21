@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Protocol algorithm: jackotom/hongguo-drama 5febca2; see PureSign.js notices.
+
 import Foundation
 import JavaScriptCore
 
@@ -77,7 +77,7 @@ actor ProtocolSigner {
 
     /// v5 无正文 GET 签名（video_tab 用）。正文摘要按空 body 的 MD5 计算，且只返回
     /// x-khronos / x-helios / x-medusa 三个头；调用方不得附带 Content-Type /
-    /// Content-Encoding / x-ss-stub。对齐 hongguo-android PR #12 的 signPlaybackGet。
+
     func signedPlaybackGetV5(baseURL: String, query: [[String]], device: [String: String], now: Int64) throws -> SignedProtocolRequest {
         try Task.checkCancellation()
         let runtime = try runtime()

@@ -277,7 +277,7 @@ enum InterfaceOrientationLock {
     }
 }
 
-final class HongguoAppDelegate: NSObject, UIApplicationDelegate {
+final class ChengduoAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         MainActor.assumeIsolated { InterfaceOrientationLock.mask }
     }

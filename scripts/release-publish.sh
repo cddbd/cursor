@@ -18,21 +18,21 @@ fi
 python3 scripts/generate-feeds.py --tag "$release_tag" --output "$release_feeds" --check
 release_repo="$(python3 -c 'import json;print(json.load(open("Configuration/Release.json"))["repository"])')"
 release_version="${release_tag#v}"
-release_ipa="dist/Hongguo-iOS-${release_version}-unsigned.ipa"
-release_source="dist/Hongguo-iOS-${release_version}-source.zip"
+release_ipa="dist/Chengduo-${release_version}-unsigned.ipa"
+release_source="dist/Chengduo-${release_version}-source.zip"
 python3 scripts/release-common.py require-missing "$release_repo" "$release_tag"
 python3 - "$release_version" <<'PY'
 import hashlib, json, sys, zipfile
 from pathlib import Path
 config = json.loads(Path('Configuration/Release.json').read_text())
 for suffix in ('unsigned.ipa', 'source.zip'):
-    item = Path(f"dist/Hongguo-iOS-{sys.argv[1]}-{suffix}")
+    item = Path(f"dist/Chengduo-{sys.argv[1]}-{suffix}")
     expected = hashlib.sha256(item.read_bytes()).hexdigest() + '  ' + item.name
     if item.with_name(item.name + '.sha256').read_text().strip() != expected:
         raise SystemExit('Release checksum file does not match ' + item.name)
-with zipfile.ZipFile(f"dist/Hongguo-iOS-{sys.argv[1]}-source.zip") as archive:
+with zipfile.ZipFile(f"dist/Chengduo-{sys.argv[1]}-source.zip") as archive:
     assert archive.testzip() is None, 'Source archive is corrupt'
-    assert json.loads(archive.read('hongguo-ios/Configuration/Release.json')) == config, 'Source archive is for another version'
+    assert json.loads(archive.read('chengduo-hongguo/Configuration/Release.json')) == config, 'Source archive is for another version'
 sections = config.get('releaseNotesSections')
 if isinstance(sections, dict) and sections:
     parts = []

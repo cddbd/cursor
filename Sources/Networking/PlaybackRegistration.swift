@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from hongguo-android PlaybackDevice.java; tsukiyo-zero/hongguoTV 3889318,
-// jackotom/hongguo-drama 5febca2, sunnysky123/hongguo-web 79babdf.
+
 import Foundation
 
 struct RegisteredIdentity: Sendable, Equatable {
@@ -72,7 +71,7 @@ enum PlaybackRegistration {
     }
 
     /// 匿名设备激活（`app_alert_check`）：官方客户端注册后必走一次。未激活的匿名设备在播放接口上会被当作
-    /// 低质量设备，返回 HTTP 200 + 0 字节。同步自 hongguo-android c0821c6（2026-11-24）。
+
     static let activateURL = "https://log5-applog-lf.fqnovel.com/service/2/app_alert_check/"
     /// 激活是尽力而为的旁路请求，超时要比注册短，避免拖慢起播。
     static let activateTimeout: TimeInterval = 3

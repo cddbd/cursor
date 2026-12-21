@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Single-episode player signature (x-gorgon, x-argus, x-ladon) for /novel/player/video_model/v1/.
-// Synchronized from LiuWQ0809/hongguo-android `PlayerSign.java` (commit 3eaf813, 2026-11-11, GPL-3.0-only),
-// whose algorithm cites Xanerix/guoapp ad8dc125 (GPL-3.0). Since 2026-11-11 the model endpoints answer the
+
 // placeholder argus/ladon of PureSign.js with 200 and an empty body.
 import Foundation
 

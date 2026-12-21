@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Mirrors hongguo-android 1e617a8 (InternationalSms.kt, PhoneLogin.kt and AccountLoginMethods.kt).
+
 import Foundation
 
 /// Keep the editable local number and selected prefix together. Never store either in preferences.

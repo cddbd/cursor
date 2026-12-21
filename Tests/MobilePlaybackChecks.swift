@@ -133,7 +133,7 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
     precondition(tabSigned.headers["x-khronos"] == "1800000000" && tabSigned.headers["x-medusa"] != nil && tabSigned.headers["x-helios"] != nil)
     precondition(tabSigned.headers["x-ss-stub"] == nil, "Bodyless GET must not carry x-ss-stub")
     precondition(tabSigned.headers["Cookie"] == nil && tabSigned.headers["x-argus"] == nil && tabSigned.headers["x-ladon"] == nil)
-    // 2026-11-24 (hongguo-android c0821c6): the official 28-item device context must be in the signed query.
+
     for name in ["resolution", "dpi", "os_api", "rom_version", "host_abi", "dragon_device_type", "compliance_status",
                  "player_so_load", "is_android_pad_screen", "manifest_version_code", "device_brand", "os", "ssmix", "ac"] {
         precondition(tabValues.contains { $0.name == name }, "Missing device context field \(name)")
@@ -237,7 +237,7 @@ private final class BatchTabFixture: URLProtocol, @unchecked Sendable {
 private func checkBatchVideoTab(resources: URL) async throws {
     let identity = RegisteredIdentity(deviceID: "1111111111111111111", installID: "2222222222222222222",
         cdid: UUID().uuidString.lowercased(), appDeviceCookie: "never-forward", egdi: "unused")
-    let builder = UpstreamVideoTab(resourceDirectory: resources)
+    let builder = VideoTabRequest(resourceDirectory: resources)
     let request = try await builder.request(episodeID: "1234", identity: identity)
     let address = request.url.absoluteString
     let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)!.queryItems!
@@ -245,7 +245,7 @@ private func checkBatchVideoTab(resources: URL) async throws {
     precondition(!address.contains("never-forward") && !address.contains("unused"))
     func reject(_ url: String, extraHeaders: [String: String] = [:]) {
         do {
-            _ = try UpstreamVideoTab.validate(url, headers: request.headers.merging(extraHeaders) { $1 },
+            _ = try VideoTabRequest.validate(url, headers: request.headers.merging(extraHeaders) { $1 },
                                               episodeID: "1234", identity: identity)
             fatalError("Unsafe batch request accepted")
         } catch {}

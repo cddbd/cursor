@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Ported from hongguo-android 0.7.32 (PR #13), danmaku/DanmakuEmoji.kt.
+
 import Foundation
 
 /// The platform embeds its own emoji codes in bullet-comment text, e.g. "[爱慕]". Drawing the raw

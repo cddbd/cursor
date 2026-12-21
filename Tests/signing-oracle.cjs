@@ -18,7 +18,6 @@ for (const fixture of fixtures) {
 }
 console.log(`PASS: ${fixtures.length} independently executed Node Buffer/crypto signing vectors.`);
 
-// International passport fixtures from hongguo-android InternationalSmsTest.
 const passport = { Buffer, Uint32Array, crypto: nodeCrypto };
 vm.createContext(passport);
 vm.runInContext(source, passport);

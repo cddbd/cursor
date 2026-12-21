@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Ported from hongguo-android CacheStorage.kt for iOS temporary caches.
+
 import Foundation
 
 enum CacheCategory: String, CaseIterable, Sendable {

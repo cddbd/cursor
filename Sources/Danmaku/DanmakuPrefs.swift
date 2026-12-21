@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Ported from hongguo-android 0.7.32 (PR #13), danmaku/DanmakuPrefs.kt.
+
 import Foundation
 
 /// 播放页的弹幕显示参数。

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from N3urda/hongguoTV 6672b55, including the issue 61 capability repair.
-// Preload request based on jackotom/hongguo-drama v9.9.2, src/native/app-source.js (preloadRequest).
+
 import Foundation
 
 /// Shared registration/query/UA profile, aligned with lvguo-core 1.1.9 (98e13a6).
@@ -60,7 +59,6 @@ extension DramaAPI {
 
     static let videoTabV5UserAgent = PlaybackRequestProfile.tabUserAgent
 
-    /// 官方播放 query 的完整设备上下文（2026-11-24 对齐 hongguo-android c0821c6 / lvguo-tv 的可用形态）。
     ///
     /// 此前只发 12～21 个参数，缺 resolution / dpi / os_api / rom_version / host_abi /
     /// dragon_device_type / compliance_status / player_so_load 等分量。签名本身合法，
@@ -207,7 +205,7 @@ extension DramaAPI {
         guard let payload = try episodePayload(data, episodeID: episodeID) else { return nil }
         let entries: [String: Any]
         if preferContentType {
-            // hongguo-drama v9.9.2 app-race-source.js chooses one index before looking up the episode.
+
             // A missing episode in the selected index must not be replaced from a different partition.
             let index = ["1004", "video_model_data"].first { payload[$0] != nil && !(payload[$0] is NSNull) }
             entries = index.map { ProtocolJSON.dictionary(payload[$0]) } ?? payload

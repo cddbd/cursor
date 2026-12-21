@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Episode comment protocol from Amor5207/lvguo-core faa878c3 and tsukiyo-zero/hongguoTV.
+
 import Foundation
 import CoreFoundation
 

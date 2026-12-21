@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Read-only catalog formats from hongguo-android v0.8.2, ActorRankCatalog and SeriesReviewPages.
+
 import Foundation
 
 enum ActorBoard: String, CaseIterable, Identifiable {

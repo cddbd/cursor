@@ -16,7 +16,7 @@ git fetch origin main --tags
 git show "refs/tags/$release_tag:Configuration/Release.json" > "$release_temp/Release.json"
 release_repo="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["repository"])' "$release_temp/Release.json")"
 python3 scripts/generate-feeds.py --tag "$release_tag" --config "$release_temp/Release.json" --config-only >/dev/null
-if [[ "$release_repo" != "${GITHUB_REPOSITORY:-OOIUa/hongguo-ios}" ]]; then
+if [[ "$release_repo" != "${GITHUB_REPOSITORY:-cddbd/chengduo-hongguo}" ]]; then
   echo "Release repository mismatch" >&2
   exit 1
 fi
@@ -88,7 +88,7 @@ PY
     echo "Feeds already match $source_tag."
     exit 0
   fi
-  export GIT_AUTHOR_NAME='OOIUa' GIT_AUTHOR_EMAIL='79910828+OOIUa@users.noreply.github.com'
+  export GIT_AUTHOR_NAME='cddbd' GIT_AUTHOR_EMAIL='cddbd@users.noreply.github.com'
   export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
   if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
     [[ "$(git config --local user.name)" == "$GIT_AUTHOR_NAME" && "$(git config --local user.email)" == "$GIT_AUTHOR_EMAIL" ]] ||

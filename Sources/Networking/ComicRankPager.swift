@@ -4,7 +4,7 @@ import Foundation
 struct ComicRankBatch: Sendable { let dramas: [Drama]; let hasMore: Bool }
 
 /// cell/change ignores offset. Continue with filter_ids and keep a bounded, deduplicated round.
-/// Adapted from sunnysky123/hongguo-web 1b00f06 (2026-11-13, MIT).
+
 actor ComicRankPager {
     private let fetch: @Sendable ([String]) async throws -> ComicRankBatch
     private var rows: [Drama] = []

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from tsukiyo-zero/hongguoTV kotlin-tv/core RelatedWorks.kt and ContentRepository.kt at f22bb3f (2026-11-03)
-// through hongguo-android.
+
 import Foundation
 
 /// Another season or same-IP work. `seasonNumber` is N when the platform labels it 第N季, otherwise 0 (such as 同IP).

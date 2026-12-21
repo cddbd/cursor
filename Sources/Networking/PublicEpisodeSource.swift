@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Guest player fallback adapted from jackotom/hongguo-drama v8.0 (8d14d07), src/native/hongguo.js.
+
 import Foundation
 
 enum PublicEpisodeSource {

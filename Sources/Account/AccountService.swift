@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Protocol behavior adapted from hongguo-android 72d5531 / tsukiyo-zero/hongguoTV.
+
 import Foundation
 import Combine
 import CryptoKit
@@ -313,7 +313,7 @@ final class AccountService: ObservableObject {
             let (json, response) = try await appJSON(candidate, path: "/reading/user/info/v1/")
             let data = ProtocolJSON.dictionary(json["data"])
             guard let rawID = AccountRules.businessID(data["biz_user_id"]) else {
-                // A valid session on a number that never opened the official App has no business account (hongguoTV 0.1.18).
+
                 throw HGError.message(candidate.source == "APP" && ProtocolJSON.text(data["biz_user_id"]).isEmpty ? "该账号还没有红果账号资料，请先用官方红果 App 登录一次后再试" : "账号资料未返回有效的业务身份，请重新验证。")
             }
             let gateway = response.value(forHTTPHeaderField: "X-Tt-Agw-Login")

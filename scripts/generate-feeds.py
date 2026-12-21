@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BUNDLE_ID = "cn.7myz.hongguo"
 MIRRORS = {"gh-proxy": "https://gh-proxy.com/", "ghfast": "https://ghfast.top/"}
 GENERATED = ("update.json", "source.json")
-SOURCE_NAME = "有个果"
+SOURCE_NAME = "程多短剧"
 
 
 def announcement(repository: str) -> str:
@@ -91,7 +91,7 @@ def inspect_macho(binary: bytes, expected_minimum: str) -> None:
 
 def ipa_filename(config: dict, tag: str | None = None) -> str:
     version = tag.removeprefix("v") if tag else config["version"]
-    return f"Hongguo-iOS-{version}-unsigned.ipa"
+    return f"Chengduo-{version}-unsigned.ipa"
 
 
 def validate_ipa(path: Path, config: dict, *, tag: str | None = None, use_codesign: bool = True) -> dict:

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Rank boards and search suggestions adapted from tsukiyo-zero/hongguoTV kotlin-tv/core RankBrowser.kt, ComicRank.kt and
-// ContentRepository.kt at f22bb3f (2026-11-03) through hongguo-android. Only the page's serialized data is read; no script runs.
+
 import Foundation
 
 enum RankBoard: String, CaseIterable, Identifiable, Sendable {

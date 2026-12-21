@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Ported from hongguo-android AppIcons.kt — 24x24 rounded vector tab bar icons (outline & filled variants)
+
 // matching Android's bottom navigation bar (首页 / 发现 / 片单 / 我的).
 import UIKit
 

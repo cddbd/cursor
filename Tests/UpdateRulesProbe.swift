@@ -10,7 +10,7 @@ import CryptoKit
             guard condition() else { throw NSError(domain: "UpdateRulesProbe", code: 1, userInfo: [NSLocalizedDescriptionKey: "FAIL: " + label]) }
             count += 1
         }
-        let asset = "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.0/Hongguo-iOS-0.2.0-unsigned.ipa"
+        let asset = "https://github.com/cddbd/chengduo-hongguo/releases/download/v0.2.0/Chengduo-0.2.0-unsigned.ipa"
         let base: [String: Any] = ["version":"0.2.0", "build":2, "minimumOSVersion":"17.0", "releaseNotes":["更新检查与安装包校验"],
             "publishedAt":"2026-10-28T10:00:00Z", "downloadURL":asset, "sha256":String(repeating: "a", count: 64), "size":4,
             "mirrors":["gh-proxy":"https://gh-proxy.com/" + asset, "ghfast":"https://ghfast.top/" + asset]]
@@ -23,7 +23,7 @@ import CryptoKit
         }
         let manifest = try decode()
         try check(manifest.build == 2 && manifest.version == "0.2.0", "valid manifest")
-        try check(manifest.exportFilename == "Hongguo-iOS-0.2.0-2-unsigned.ipa", "stable export retains build")
+        try check(manifest.exportFilename == "Chengduo-0.2.0-2-unsigned.ipa", "stable export retains build")
         try check(UpdateRules.compareVersions("1.10.0", "1.9.9") == .orderedDescending, "numeric version components")
         try check(UpdateRules.compareVersions("1.2", "1.2.0.0") == .orderedSame, "zero-padded components")
         try check(UpdateRules.isNewer(version:"1.2.0",build:3,currentVersion:"1.2",currentBuild:2), "same version newer build")
@@ -44,7 +44,7 @@ import CryptoKit
         try rejected(["minimumOSVersion":"unknown"], "invalid minimum OS")
         try rejected(["releaseNotes":[String(repeating:"x",count:1201)]], "oversized notes")
         for bad in [asset.replacingOccurrences(of:"https:",with:"http:"), asset.replacingOccurrences(of:"github.com",with:"github.com.evil.example"),
-            asset.replacingOccurrences(of:"OOIUa",with:"someone-else"), asset.replacingOccurrences(of:"hongguo-ios",with:"hongguo-android"),
+            asset.replacingOccurrences(of:"cddbd",with:"someone-else"), asset.replacingOccurrences(of:"chengduo-hongguo",with:"other-repo"),
             asset.replacingOccurrences(of:"https://",with:"https://user:password@"), asset + "#fragment", asset + "?download=1",
             asset.replacingOccurrences(of:"github.com/",with:"github.com:8443/"), asset.replacingOccurrences(of:"v0.2.0/",with:"%2e%2e/"),
             asset.replacingOccurrences(of:".ipa",with:".zip")] {
@@ -57,7 +57,7 @@ import CryptoKit
         try check(manifest.assetURL(for:.ghfast).absoluteString == "https://ghfast.top/" + asset, "ghfast asset route")
         try check(manifest.assetURL(for:.ghMonlor).absoluteString == "https://gh.monlor.com/" + asset, "gh.monlor asset route")
         try check(UpdateRoute.automatic.candidates == [.github,.ghProxy,.ghfast,.ghMonlor] && UpdateRoute.ghfast.candidates == [.ghfast], "fallback order and manual route")
-        let distribution = "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/"
+        let distribution = "https://raw.githubusercontent.com/cddbd/chengduo-hongguo/main/distribution/"
         for route in UpdateRoute.allCases {
             try check(route.sourceURL.absoluteString == route.prefix + distribution + "source.json", "shared source \(route)")
             try check(route.manifestURL.absoluteString == route.prefix + distribution + "update.json", "stable manifest \(route)")
@@ -73,14 +73,14 @@ import CryptoKit
         ])
         let newestBeta = try UpdateRules.newestBetaTag(from: releasesPayload)
         try check(newestBeta == "v0.2.1-beta.2", "newest non-draft beta tag")
-        let betaAsset = "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.1-beta.2/Hongguo-iOS-0.2.1-unsigned.ipa"
+        let betaAsset = "https://github.com/cddbd/chengduo-hongguo/releases/download/v0.2.1-beta.2/Chengduo-0.2.1-unsigned.ipa"
         let betaManifestData = try JSONSerialization.data(withJSONObject: base.merging([
             "version": "0.2.1", "build": 5, "downloadURL": betaAsset, "channel": "beta",
             "mirrors": ["gh-proxy": "https://gh-proxy.com/" + betaAsset, "ghfast": "https://ghfast.top/" + betaAsset, "gh-monlor": "https://gh.monlor.com/" + betaAsset],
         ]) { _, r in r })
         let decodedBeta = try UpdateRules.decode(betaManifestData, expectedTag: "v0.2.1-beta.2")
         try check(decodedBeta.isBeta && decodedBeta.build == 5, "beta manifest with matching tag")
-        let betaFilename = "Hongguo-iOS-0.2.1-beta.2-unsigned.ipa"
+        let betaFilename = "Chengduo-0.2.1-beta.2-unsigned.ipa"
         try check(decodedBeta.exportFilename == betaFilename, "legacy beta name exports with beta number")
         let namedAsset = decodedBeta.officialURL.deletingLastPathComponent().appendingPathComponent(betaFilename).absoluteString
         let namedData = try JSONSerialization.data(withJSONObject: base.merging([
@@ -136,7 +136,7 @@ private func transferChecks() async throws {
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
     let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [UpdateProbeProtocol.self]
-    let official = URL(string:"https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.0/test.ipa")!
+    let official = URL(string:"https://github.com/cddbd/chengduo-hongguo/releases/download/v0.2.0/test.ipa")!
     let payload = Data([0x50,0x4b,0x03,0x04]) + Data("synthetic test IPA bytes".utf8)
     let hash = SHA256.hash(data:payload).map { String(format:"%02x",$0) }.joined()
     UpdateProbeProtocol.payload = payload

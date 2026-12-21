@@ -27,7 +27,7 @@ bash scripts/release.sh v0.2.2-beta.2
 bash scripts/release-publish.sh v0.2.2-beta.2
 ```
 
-示例中的 IPA 名为 `Hongguo-iOS-0.2.2-beta.2-unsigned.ipa`。源码包和校验文件同样包含 Beta 序号。若已用 `bash scripts/build-unsigned.sh v0.2.2-beta.2` 构建并核验该标签的包，可以在准备步骤加 `--skip-build`。
+示例中的 IPA 名为 `Chengduo-1.0.0-unsigned.ipa`。源码包和校验文件同样包含 Beta 序号。若已用 `bash scripts/build-unsigned.sh v1.0.0` 构建并核验该标签的包，可以在准备步骤加 `--skip-build`。
 
 发布脚本会核对草稿中的六个附件，公开为预发布版，随后自动同步 `distribution/source.json`。常用订阅展示最新正式版和所有尚未转正的 Beta。默认应用内更新仍指向正式版，测试更新清单随对应预发布版提供。发布正式版后，已转正版本的 Beta 会自动从列表移除。
 

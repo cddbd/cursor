@@ -279,7 +279,6 @@ enum AccountRules {
             : "红果拒绝了本次收藏操作（错误码 \(code)），未写入账号"
     }
 
-    /// Protocol reference: charlie901208/HGTV AccountParser.likes.
     static func likes(_ raw: [String: Any]) -> [Drama] {
         var seen = Set<String>(), rows = [(drama: Drama, at: Int64)]()
         for value in ProtocolJSON.array(ProtocolJSON.dictionary(raw["data"])["mixed_data_list"]) {
@@ -297,7 +296,6 @@ enum AccountRules {
         return rows.sorted { $0.at > $1.at }.map(\.drama)
     }
 
-    /// Watch records, newest per work. Upstream reference: jackotom/hongguo-drama 5.6 account-session.js parseHistory.
     static func readHistory(_ raw: [String: Any]) throws -> [LibraryEntry] {
         guard let rows = (ProtocolJSON.dictionary(raw["data"])["data_list"] ?? raw["data_list"]) as? [Any] else { throw HGError.message("账户观看记录格式发生变化") }
         var newest = [String: LibraryEntry]()
@@ -318,7 +316,6 @@ enum AccountRules {
         return Array(newest.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(50))
     }
 
-    /// Protocol reference: charlie901208/HGTV AccountParser.profile.
     static func stats(_ raw: [String: Any]) -> AccountStats {
         let data = ProtocolJSON.dictionary(raw["data"])
         func count(_ key: String) -> Int? { data[key] == nil || data[key] is NSNull ? nil : max(0, ProtocolJSON.integer(data[key])) }

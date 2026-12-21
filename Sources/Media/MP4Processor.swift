@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Protocol and CENC layout ported from hongguo-android's Spade/Mp4/Mp4Progressive.
+
 import Foundation
 
 enum MediaError: LocalizedError {

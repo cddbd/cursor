@@ -440,7 +440,7 @@ private struct ContinueWatchingSurface: View {
     }
 }
 
-/// 关于软件：品牌版本卡 + 检查更新与全能签源 / 启动查新 / 更新线路 + 开源许可。
+/// 关于软件：程多短剧品牌版本卡与应用说明。
 struct AboutView: View {
     @EnvironmentObject private var model: AppModel
 
@@ -466,31 +466,13 @@ struct AboutView: View {
             }
 
             Section {
-                Link(destination: URL(string: "https://github.com/OOIUa/hongguo-ios")!) {
-                    HStack {
-                        Text("上游开源项目（有个果）")
-                            .foregroundStyle(model.appearance.ink)
-                        Spacer()
-                        Text("OOIUa/hongguo-ios")
-                            .font(.caption)
-                            .foregroundStyle(model.appearance.muted)
-                    }
-                }
-                Link(destination: URL(string: "https://github.com/OOIUa/hongguo-android")!) {
-                    HStack {
-                        Text("Android 原项目")
-                            .foregroundStyle(model.appearance.ink)
-                        Spacer()
-                        Text("OOIUa/hongguo-android")
-                            .font(.caption)
-                            .foregroundStyle(model.appearance.muted)
-                    }
-                }
-                LabeledContent("开源许可", value: "GPL-3.0-only")
+                LabeledContent("应用名称", value: "程多短剧")
+                LabeledContent("版本", value: appVersionText)
+                LabeledContent("系统要求", value: "iOS 16.0 或更高版本")
             } header: {
-                Text("开源与许可")
+                Text("关于程多短剧")
             } footer: {
-                Text("程多短剧基于开源项目有个果（OOIUa/hongguo-ios，GPL-3.0-only）改版，保留上游出处与许可；分发版本须附对应源码。离线剧集独立于播放缓存，卸载会移除下载，未登录时的本地记录在卸载后移除。")
+                Text("程多短剧是一款短剧观看工具，支持账号登录、历史续播、收藏、点赞、评论与弹幕。本应用为非官方客户端，与内容平台无隶属关系；剧集内容与账号服务由相应平台提供。离线剧集独立于播放缓存，卸载会移除下载，未登录时的本地记录在卸载后移除。")
             }
         }
         .scrollContentBackground(.hidden)

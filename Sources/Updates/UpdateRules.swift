@@ -45,9 +45,9 @@ struct UpdateManifest: Decodable, Sendable {
         // Older beta assets used the stable filename. The release directory identifies the beta number.
         let tag = officialURL.deletingLastPathComponent().lastPathComponent
         if UpdateRules.validBetaTag(tag), tag.hasPrefix("v\(version)-beta.") {
-            return "Hongguo-iOS-\(tag.dropFirst())-unsigned.ipa"
+            return "Chengduo-\(tag.dropFirst())-unsigned.ipa"
         }
-        return "Hongguo-iOS-\(version)-\(build)-unsigned.ipa"
+        return "Chengduo-\(version)-\(build)-unsigned.ipa"
     }
     func assetURL(for route: UpdateRoute) -> URL {
         if let mirror = mirrors[route.rawValue], let url = URL(string: mirror) { return url }
@@ -124,7 +124,7 @@ enum UpdateRules {
     static func officialAsset(_ value: String) -> URL? {
         guard let url = secureURL(value), url.host?.lowercased() == "github.com", url.query == nil else { return nil }
         let path = url.path.split(separator: "/", omittingEmptySubsequences: false)
-        guard path.count == 7, path[0].isEmpty, path[1].lowercased() == "ooiua", path[2] == "hongguo-ios", path[3] == "releases", path[4] == "download",
+        guard path.count == 7, path[0].isEmpty, path[1].lowercased() == "cddbd", path[2] == "chengduo-hongguo", path[3] == "releases", path[4] == "download",
               safeComponent(String(path[5]), maximum: 128), safeComponent(String(path[6]), maximum: 200), path[6].lowercased().hasSuffix(".ipa") else { return nil }
         return url
     }
@@ -143,7 +143,7 @@ enum UpdateRules {
         switch route {
         case .github: return [direct]
         case .ghProxy: return [proxy]
-        // Only gh-proxy supports proxying api.github.com; asset proxies still apply to the manifest/IPA download.
+
         default: return [direct, proxy]
         }
     }

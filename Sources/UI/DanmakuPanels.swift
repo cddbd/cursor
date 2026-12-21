@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Ported from hongguo-android 0.9.2, DanmakuPanels.kt — the danmaku entry buttons in the
+
 // player's bottom bar and the upgraded two-tab settings sheet (style + blocklist).
 import SwiftUI
 

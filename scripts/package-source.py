@@ -14,7 +14,7 @@ if len(sys.argv) > 1:
     if not re.fullmatch(r'v' + re.escape(version) + r'(?:-beta\.[1-9][0-9]*)?', sys.argv[1]):
         sys.exit('Source tag must match Configuration/Release.json')
     version = sys.argv[1][1:]
-output = root / f'dist/Hongguo-iOS-{version}-source.zip'
+output = root / f'dist/Chengduo-{version}-source.zip'
 output.parent.mkdir(exist_ok=True)
 excluded = {'build', 'dist', 'node_modules', '.git', 'xcuserdata', '__pycache__', '.DS_Store', 'project.xcworkspace'}
 count = 0
@@ -25,7 +25,7 @@ with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as arch
             if filename in excluded or filename.endswith('.xcuserstate'): continue
             path = Path(directory) / filename
             if path.is_symlink(): continue
-            archive.write(path, 'hongguo-ios/' + path.relative_to(root).as_posix())
+            archive.write(path, 'chengduo-hongguo/' + path.relative_to(root).as_posix())
             count += 1
 digest = hashlib.sha256(output.read_bytes()).hexdigest()
 output.with_suffix(output.suffix + '.sha256').write_text(digest + '  ' + output.name + '\n')

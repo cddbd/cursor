@@ -779,7 +779,7 @@ import JavaScriptCore
             fatalError("A ByteVC2-only episode has no playable track")
         } catch { precondition(error.localizedDescription.contains("ByteVC2")) }
         // All-ByteVC2 episodes read the fallback, then codec_type=1 (h265, 2026-11-10 issue #3), then the older
-        // codec_type=0&force_codec=h264 (hongguoTV 0.1.20).
+
         final class Reads: @unchecked Sendable { var urls = [String]() }
         @Sendable func codecReply(_ codec: String, id: String = "v0vc2", duration: Double = 60) -> [String: Any] {
             ["video_info":["data":["video_id":id,"video_duration":duration,"video_list":["video_1":videoRow(codec,"https://v1.qznovelvod.com/\(codec).mp4",720)]]]]
@@ -909,7 +909,7 @@ import JavaScriptCore
             precondition(!(error is URLError))
         }
         precondition(allCalls.routes == DramaAPI.playbackRoutes && allCalls.identities == 1)
-        // Single-episode endpoint (2026-11-11): signatures match the GPL reference byte for byte (LiuWQ0809/hongguo-android e73ed41).
+
         let signQuery = "aid=8662&device_id=123456789", signBody = Data("{\"video_id\":\"123\"}".utf8), signNonce = Data((0...10).map { UInt8($0) })
         precondition(PlayerSign.gorgon(query: signQuery, body: signBody, timestamp: 1700000000) == "8404401c0000f27a76e6957ca1b97022103fad22c9d970977ebb")
         precondition(PlayerSign.ladon(timestamp: 1700000000, prefix: signNonce.subdata(in: 2..<6)) == "AgMEBVbVr6bCGXEl3RbL1aAkpFHJpdxRfjTl94yWLoz6K/SQ")

@@ -71,7 +71,7 @@ final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendabl
                 self.session = session
                 var request = URLRequest(url: address, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
                 request.httpShouldHandleCookies = false
-                request.setValue("Hongguo-iOS-Updater/1", forHTTPHeaderField: "User-Agent")
+                request.setValue("Chengduo-Updater/1", forHTTPHeaderField: "User-Agent")
                 request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
                 request.setValue("application/json, application/octet-stream;q=0.9, */*;q=0.1", forHTTPHeaderField: "Accept")
                 let task = session.dataTask(with: request); self.task = task

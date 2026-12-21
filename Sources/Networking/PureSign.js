@@ -1,5 +1,5 @@
-// Vendored from jackotom/hongguo-drama commit 5febca2e5fca0fff4f4a5f21db50f5de75cbeab6.
-// Source: https://github.com/jackotom/hongguo-drama/blob/5febca2e5fca0fff4f4a5f21db50f5de75cbeab6/src/native/app-source.js
+
+
 // iOS adaptations: native hash/random bridge, no Node/network dependencies, generic signed request entry.
 // SM3 (GB/T 32905), pure JavaScript: Electron's bundled crypto may omit SM3.
 function sm3(input) {
@@ -38,9 +38,9 @@ function sm3(input) {
   return digest;
 }
 // SPDX-License-Identifier: GPL-3.0-only
-// Signing and Spade algorithms adapted from woshishiq1/drpys
+
 // commit 22261adfa31435e3b3ef5a730b8a2a75bcaf1715, spider/js/红果果[短].js,
-// via N3urda/hongguoTV eea73e6a45569a2cbbb9440f7cd5290c459b0b70.
+
 // Changes: registered in-memory playback identity; pure JS SM3;
 // bounded HTTPS transport; exact episode matching; supported codec selection.
 // Crypto tables and SDK protocol constants below are not user credentials.
@@ -197,7 +197,6 @@ function hgSignExact(url, bodyBase64, deviceJSON) {
 }
 function hgBranch(url, bodyBase64) { return branchOf(url,bodyBase64===null?null:Buffer.from(bodyBase64,'base64'),Math.floor(Date.now()/1000)); }
 
-// International SMS only (hongguo-android 1e617a8, InternationalSms.kt). Keep the
 // full swaps isolated from the existing mainland and catalogue signer.
 function internationalSMSStream(data, key) {
     const s = Array.from({length: 256}, (_, i) => i);
