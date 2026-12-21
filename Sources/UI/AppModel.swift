@@ -173,6 +173,12 @@ final class AppModel: ObservableObject {
         portraitHideStatusBar = defaults.bool(forKey: "portraitHideStatusBar")
         preloadRecommend = defaults.object(forKey: "preloadRecommend") as? Bool ?? true
         // Default on: without it every episode boundary waits on a fresh track request + buffering.
+        // One-time migration: older builds could persist false before the default flipped;
+        // force it on once, then respect any later manual choice.
+        if !defaults.bool(forKey: "preloadNextDefaultOnV1") {
+            defaults.set(true, forKey: "preloadNextDefaultOnV1")
+            defaults.set(true, forKey: "preloadNext")
+        }
         preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? true
         let saved = defaults.float(forKey: "speed")
         speed = PlaybackSpeed.normalize(saved)

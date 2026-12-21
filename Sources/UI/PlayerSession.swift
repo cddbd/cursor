@@ -170,6 +170,7 @@ final class PlayerSession: ObservableObject {
     private var remoteCommandTokens: [(MPRemoteCommand, Any)] = []
     #endif
     private var prefetchStarted = false
+    private var lastPrefetchFailure = Date.distantPast
     private var stopped = false
     private var lastSave = Date.distantPast
     private var resumeAfterGesture = false
@@ -797,7 +798,7 @@ final class PlayerSession: ObservableObject {
         let length = nextItem.duration.seconds
         duration = (length.isFinite && length > 0) ? length : 0
         previewPosition = 0
-        preparing = false; buffering = false; error = nil
+        preparing = false; buffering = !nextItem.isPlaybackLikelyToKeepUp; error = nil
         rendered = false; endMessage = nil; holding = false; scrubbing = false; prefetchStarted = false; finished = false
         desiredAutoPlay = desiredAutoPlay && app.autoNext && !sleepTimer.blocksAutoAdvance
         let size = nextItem.presentationSize
@@ -849,12 +850,14 @@ final class PlayerSession: ObservableObject {
     private func ended() {
         if let qp = queuePlayer, let queued = queuedItem {
             if qp.currentItem === queued { adoptQueuedNext(); return }
-            // The end notification and currentItem KVO have no guaranteed order.
-            // Give .advance a chance before falling back to an ordinary load.
+            // The end notification and currentItem KVO have no guaranteed order, and
+            // waiting here is audible silence. Advance explicitly right away.
+            qp.advanceToNextItem()
+            if qp.currentItem === queued { adoptQueuedNext(); return }
             let ticket = playID
             queueRecovery?.cancel()
             queueRecovery = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(500))
+                try? await Task.sleep(for: .milliseconds(300))
                 guard !Task.isCancelled, let self, self.playID == ticket, !self.stopped else { return }
                 if qp.currentItem === queued { self.adoptQueuedNext() }
                 else { self.finishEpisode() }
@@ -911,17 +914,20 @@ final class PlayerSession: ObservableObject {
     }
 
     private func prefetchIfReady() {
-        guard !stopped, rendered, isPlaying, !prefetchStarted, index + 1 < detail.episodes.count else { return }
+        guard !stopped, rendered, isPlaying, !prefetchStarted, index + 1 < detail.episodes.count,
+              Date().timeIntervalSince(lastPrefetchFailure) > 10 else { return }
         // PiP and background playback need a queued next item near the end so audio continues seamlessly.
         let allowAutoNext = app.autoNext && !sleepTimer.blocksAutoAdvance
         let nearEnd = duration > 0 && duration - position <= 15 * Double(playbackRate)
         let streamNext = (pictureInPicture || app.backgroundPlayback) && allowAutoNext && nearEnd
-        // Start preparing the next episode in the second half instead of waiting for the
-        // current download to finish, but only while the current episode has enough
-        // downloaded cushion that sharing bandwidth cannot starve it.
+        // Warm the next episode early: short episodes end before a late start can
+        // buffer anything. Keep a small downloaded cushion so sharing bandwidth
+        // cannot starve the current episode.
         let downloadedAhead = duration > 0 ? progress * duration - position : 0
+        let remaining = duration > 0 ? duration - position : .infinity
         let inPreloadWindow = currentStream == nil || progress >= 0.999
-            || (duration > 0 && duration - position <= 60 * Double(playbackRate) && downloadedAhead >= 8)
+            || (downloadedAhead >= 4 && (remaining <= 90 * Double(playbackRate)
+                || (duration <= 180 && position >= duration * 0.4)))
         guard streamNext || (app.preloadNext && allowAutoNext && inPreloadWindow) else { return }
         prefetchStarted = true
         let next = detail.episodes[index + 1], ticket = playID, quality = app.playbackQuality
@@ -934,6 +940,7 @@ final class PlayerSession: ObservableObject {
             warmDefinition = definition
             warmTask = Task { [weak self] in
                 let item = AVPlayerItem(url: url)
+                item.preferredForwardBufferDuration = 10
                 await PlaybackAudioMix.install(on: item)
                 guard let self, !Task.isCancelled, self.playID == ticket, !self.stopped,
                       self.warmDownload == url, self.app.playbackQuality == quality else { return }
@@ -947,44 +954,51 @@ final class PlayerSession: ObservableObject {
         let source = Task { [seriesID = detail.drama.id] in
             try await DramaAPI.shared.track(episodeID: next.id, seriesID: seriesID, quality: quality)
         }
-        let streamTicket = streamNext ? UUID() : nil
+        // Always warm as a progressive stream (cached file when present): preparing
+        // the whole next episode file first routinely finished after this one ended,
+        // which is exactly the audible gap at the boundary.
+        let streamTicket = UUID()
         warmStreamTicket = streamTicket
         warmSource = source
         warmTask = Task { [weak self] in
             do {
                 let track = try await source.value
                 try Task.checkCancellation()
-                if let streamTicket {
-                    let stream = try await ProgressivePlayback.open(track: track, episodeID: next.id) { [weak self] _, fraction in
-                        Task { @MainActor in
-                            guard let self, self.playID == streamTicket, !self.stopped, fraction.isFinite else { return }
-                            self.progress = min(max(fraction, 0), 1)
-                        }
-                    }
-                    let item = AVPlayerItem(asset: stream.asset)
+                if let url = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: next.id) {
+                    await MediaPreparer.shared.pin(url)
+                    let item = AVPlayerItem(url: url)
                     item.preferredForwardBufferDuration = 10
                     await PlaybackAudioMix.install(on: item)
                     guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
-                          self.app.playbackQuality == quality else { stream.close(); return }
-                    self.warmStream = stream
+                          self.app.playbackQuality == quality else {
+                        await MediaPreparer.shared.unpin(url); return
+                    }
+                    self.warmURL = url
                     self.warmItem = item
+                    self.warmDefinition = track.definition
                     self.syncQueuedNextItem()
                     return
                 }
-                let url = try await MediaPreparer.shared.prepare(track: track, episodeID: next.id) { _, _ in }
-                try Task.checkCancellation()
-                await MediaPreparer.shared.pin(url)
-                let item = AVPlayerItem(url: url)
+                let stream = try await ProgressivePlayback.open(track: track, episodeID: next.id) { [weak self] _, fraction in
+                    Task { @MainActor in
+                        guard let self, self.playID == streamTicket, !self.stopped, fraction.isFinite else { return }
+                        self.progress = min(max(fraction, 0), 1)
+                    }
+                }
+                let item = AVPlayerItem(asset: stream.asset)
+                item.preferredForwardBufferDuration = 10
                 await PlaybackAudioMix.install(on: item)
                 guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
-                      self.app.preloadNext, self.app.playbackQuality == quality else {
-                    await MediaPreparer.shared.unpin(url); return
-                }
-                self.warmURL = url
+                      self.app.playbackQuality == quality else { stream.close(); return }
+                self.warmStream = stream
                 self.warmItem = item
-                self.warmDefinition = track.definition
                 self.syncQueuedNextItem()
-            } catch { }
+            } catch {
+                guard let self, self.playID == ticket, !Task.isCancelled else { return }
+                self.lastPrefetchFailure = Date()
+                self.prefetchStarted = false
+                self.warmEpisodeID = nil
+            }
         }
     }
 
