@@ -1,0 +1,43 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, chengduo-hongguo]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode
+        run: |
+          ls /Applications | grep -i xcode || true
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Restore icon assets (binary files travel as base64 text)
+        run: |
+          base64 -D -i Branding-chengduo/icon-1024.png.b64 -o /tmp/icon-1024.png
+          for f in AppIcon.png AppIcon-Dark.png AppIcon-Tinted.png; do
+            cp /tmp/icon-1024.png "Resources/Assets.xcassets/AppIcon.appiconset/$f"
+          done
+          sips -z 224 224 /tmp/icon-1024.png --out Resources/Assets.xcassets/BrandLogo.imageset/BrandLogo.png >/dev/null
+      - name: Account rules tests
+        run: bash scripts/test-account-rules.sh
+      - name: Build unsigned IPA
+        run: bash scripts/build-unsigned.sh
+      - name: Verify IPA
+        run: |
+          ls -lh dist/
+          python3 scripts/verify-ipa.py dist/ChengduoHongguo-*-unsigned.ipa
+          shasum -a 256 dist/*.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chengduo-hongguo-ipa
+          path: |
+            dist/*.ipa
+            dist/*.sha256
+          if-no-files-found: error
