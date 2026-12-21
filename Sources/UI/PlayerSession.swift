@@ -330,7 +330,7 @@ final class PlayerSession: ObservableObject {
                         guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else { stream.close(); return }
                         newStream = stream
                         item = AVPlayerItem(asset: stream.asset)
-                        item.preferredForwardBufferDuration = 3
+                        item.preferredForwardBufferDuration = 10
                     }
                 }
                 await PlaybackAudioMix.install(on: item)
@@ -444,6 +444,9 @@ final class PlayerSession: ObservableObject {
                          newStream: ProgressivePlayback?, newURL: URL?, quality: String, downloaded: String? = nil,
                          reusedPlayer: AVQueuePlayer? = nil) {
         item.audioTimePitchAlgorithm = .spectral
+        // Feed/recommendation items arrive with a 3s preview buffer; full-screen playback
+        // keeps a deeper cushion so brief network jitter does not stall mid-episode.
+        if newStream != nil { item.preferredForwardBufferDuration = 10 }
         let qp = ensureQueuePlayer(reusing: reusedPlayer)
         releaseActiveMedia(clearPlayerItem: false)
         currentStream = newStream
@@ -453,7 +456,7 @@ final class PlayerSession: ObservableObject {
         reusedFeedMedia = reusedPlayer != nil
         activeItem = item
         desiredAutoPlay = autoPlay
-        qp.automaticallyWaitsToMinimizeStalling = currentStream == nil
+        qp.automaticallyWaitsToMinimizeStalling = true
         qp.actionAtItemEnd = .pause
         preparing = false; buffering = autoPlay
         let currentTime = item.currentTime().seconds
@@ -770,7 +773,7 @@ final class PlayerSession: ObservableObject {
         desiredAutoPlay = desiredAutoPlay && app.autoNext && !sleepTimer.blocksAutoAdvance
         let size = nextItem.presentationSize
         if size.width > 0, size.height > 0 { videoSize = size }
-        qp.automaticallyWaitsToMinimizeStalling = stream == nil
+        qp.automaticallyWaitsToMinimizeStalling = true
         attachObservers(to: nextItem, ticket: ticket)
         // A nonzero rate can still be waiting indefinitely at the episode boundary.
         if desiredAutoPlay { qp.playImmediately(atRate: playbackRate) }
@@ -884,7 +887,13 @@ final class PlayerSession: ObservableObject {
         let allowAutoNext = app.autoNext && !sleepTimer.blocksAutoAdvance
         let nearEnd = duration > 0 && duration - position <= 15 * Double(playbackRate)
         let streamNext = (pictureInPicture || app.backgroundPlayback) && allowAutoNext && nearEnd
-        guard streamNext || (app.preloadNext && allowAutoNext && (currentStream == nil || progress >= 0.999)) else { return }
+        // Start preparing the next episode in the second half instead of waiting for the
+        // current download to finish, but only while the current episode has enough
+        // downloaded cushion that sharing bandwidth cannot starve it.
+        let downloadedAhead = duration > 0 ? progress * duration - position : 0
+        let inPreloadWindow = currentStream == nil || progress >= 0.999
+            || (duration > 0 && duration - position <= 60 * Double(playbackRate) && downloadedAhead >= 8)
+        guard streamNext || (app.preloadNext && allowAutoNext && inPreloadWindow) else { return }
         prefetchStarted = true
         let next = detail.episodes[index + 1], ticket = playID, quality = app.playbackQuality
         warmEpisodeID = next.id
@@ -924,7 +933,7 @@ final class PlayerSession: ObservableObject {
                         }
                     }
                     let item = AVPlayerItem(asset: stream.asset)
-                    item.preferredForwardBufferDuration = 3
+                    item.preferredForwardBufferDuration = 10
                     await PlaybackAudioMix.install(on: item)
                     guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
                           self.app.playbackQuality == quality else { stream.close(); return }
