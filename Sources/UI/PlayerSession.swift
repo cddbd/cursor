@@ -10,6 +10,32 @@ extension Notification.Name {
     static let hongguoPlaybackSeekCompleted = Notification.Name("HongguoPlaybackSeekCompleted")
 }
 
+/// Eases rate changes over ~180ms. A hard 1x->2x jump makes the audio time-pitch
+/// unit reset and the sound audibly cuts out for a moment; stepping the rate
+/// lets it track continuously instead.
+@MainActor
+final class PlaybackRateRamp {
+    private var task: Task<Void, Never>?
+    func cancel() { task?.cancel(); task = nil }
+    func ramp(_ player: AVPlayer, to target: Float) {
+        cancel()
+        let start = player.rate
+        guard start > 0, target > 0 else { return }
+        let delta = target - start
+        guard abs(delta) > 0.05 else { player.rate = target; return }
+        let steps = 6
+        task = Task { @MainActor in
+            for step in 1...steps {
+                if Task.isCancelled || player.rate <= 0 { return }
+                let fraction = Float(step) / Float(steps)
+                let eased = fraction * fraction * (3 - 2 * fraction)
+                player.rate = start + delta * eased
+                if step < steps { try? await Task.sleep(for: .milliseconds(30)) }
+            }
+        }
+    }
+}
+
 @MainActor
 struct FeedPlaybackMedia {
     let player: AVQueuePlayer
@@ -128,6 +154,7 @@ final class PlayerSession: ObservableObject {
     private var sceneActive = true
     private var watchToken: UUID?
     private var queueRecovery: Task<Void, Never>?
+    private let rateRamp = PlaybackRateRamp()
     private var initialSeekPending = false
     private var latestSeekTicket: UUID?
     private var currentURL: URL?
@@ -417,7 +444,7 @@ final class PlayerSession: ObservableObject {
         let waiting = qp.timeControlStatus == .waitingToPlayAtSpecifiedRate
         if playing != isPlaying { isPlaying = playing }
         if waiting != buffering { buffering = waiting }
-        if !playing { endHold() }
+        if !playing && !waiting { endHold() }
         if (surfaceDisplayed || pictureInPicture || app.backgroundPlayback), item.status == .readyToPlay, playing || !desiredAutoPlay {
             firstFrame(ticket: playID)
         }
@@ -443,7 +470,8 @@ final class PlayerSession: ObservableObject {
     private func install(item: AVPlayerItem, startAt: Double, autoPlay: Bool, ticket: UUID,
                          newStream: ProgressivePlayback?, newURL: URL?, quality: String, downloaded: String? = nil,
                          reusedPlayer: AVQueuePlayer? = nil) {
-        item.audioTimePitchAlgorithm = .spectral
+        // timeDomain tracks rate changes without the audible cut spectral causes on a jump.
+        item.audioTimePitchAlgorithm = .timeDomain
         // Feed/recommendation items arrive with a 3s preview buffer; full-screen playback
         // keeps a deeper cushion so brief network jitter does not stall mid-episode.
         if newStream != nil { item.preferredForwardBufferDuration = 10 }
@@ -595,7 +623,7 @@ final class PlayerSession: ObservableObject {
         let normalized = PlaybackSpeed.normalize(speed)
         guard speedPreview != normalized else { return }
         speedPreview = normalized
-        applyPlaybackRate()
+        applyPlaybackRate(ramped: false)
     }
 
     func cancelSpeedPreview() {
@@ -612,11 +640,12 @@ final class PlayerSession: ObservableObject {
         updateNowPlayingInfo()
     }
 
-    private func applyPlaybackRate() {
+    private func applyPlaybackRate(ramped: Bool = true) {
         if holding { holding = false }
         // A stale timeControlStatus after pausing must never resume playback.
         guard desiredAutoPlay, let player, player.rate > 0, player.rate != playbackRate else { return }
-        player.rate = playbackRate
+        if ramped { rateRamp.ramp(player, to: playbackRate) }
+        else { rateRamp.cancel(); player.rate = playbackRate }
     }
     func setQuality(_ quality: String) {
         if offlineOnly { showNotice("离线播放使用已下载的清晰度"); return }
@@ -637,8 +666,8 @@ final class PlayerSession: ObservableObject {
         prefetchStarted = false
         load(index: index, startAt: currentPos, autoPlay: shouldAutoPlay, seamless: true, checkQualityFallback: normalized)
     }
-    func beginHold() { guard isPlaying, rendered, !scrubbing, !holding else { return }; holding = true; player?.rate = holdSpeed; Haptics.holdSpeedBegan() }
-    func endHold() { guard holding else { return }; holding = false; if (player?.rate ?? 0) > 0 { player?.rate = playbackRate } }
+    func beginHold() { guard isPlaying, rendered, !scrubbing, !holding, let player else { return }; holding = true; rateRamp.ramp(player, to: holdSpeed); Haptics.holdSpeedBegan() }
+    func endHold() { guard holding else { return }; holding = false; if let player, player.rate > 0 { rateRamp.ramp(player, to: playbackRate) } }
     func setSeeking(_ editing: Bool) {
         defer { refreshWatchTime() }
         endHold()
@@ -972,7 +1001,7 @@ final class PlayerSession: ObservableObject {
               let current = activeItem, qp.currentItem === current,
               warmEpisodeID == detail.episodes[index + 1].id,
               warmQuality == app.playbackQuality, let nextItem = warmItem else { return }
-        nextItem.audioTimePitchAlgorithm = .spectral
+        nextItem.audioTimePitchAlgorithm = .timeDomain
         guard qp.canInsert(nextItem, after: current) else { return }
         queuedItem = nextItem
         qp.insert(nextItem, after: current)
