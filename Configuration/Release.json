@@ -1,0 +1,12 @@
+{
+  "version": "1.0.0",
+  "build": 1,
+  "repository": "cddbd/chengduo-hongguo",
+  "minimumOSVersion": "16.0",
+  "minimumBuildSDK": "17.0",
+  "releaseNotes": [
+    "程多短剧首个自有版本：基于开源项目有个果（OOIUa/hongguo-ios，GPL-3.0）改版。",
+    "新增单集点赞与发弹幕（登录红果账号后可用）。",
+    "保留扫码/短信登录、云历史续播、收藏、评论与弹幕显示。"
+  ]
+}

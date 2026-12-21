@@ -1,0 +1,138 @@
+# Sources and notices
+
+This Android application is distributed under GPL-3.0-only. See LICENSE.
+
+The protocol and media core are adapted from sunnysky123/hongguo-web:
+
+- Java baseline: v1.0.7, commit a54a5de88c77ea81b8d5d39bdfec51cecebb40c3.
+- Current behavior reference: v1.1.4, commit 71d25c2e23c2663d9bc7f1e52a4ed44fd878050b.
+- Source: https://github.com/sunnysky123/hongguo-web
+- Copyright (c) 2026 sunnysky123. The upstream MIT notice is preserved in app/src/main/assets/licenses/hongguo-web-MIT.txt.
+
+Upstream PureSign, Sm3 and WebSource identify jackotom/hongguo-drama as an implementation source under GPL-3.0. These attribution comments are preserved, and the GPL-3.0 text is included in app/src/main/assets/licenses/GPL-3.0.txt.
+
+- Source: https://github.com/jackotom/hongguo-drama
+
+Android adaptations replace desktop configuration, console handling, HTTP service routing, process launching and FFmpeg invocation. The Android application calls the protocol and media core in its own process and reads prepared media as local files.
+
+AndroidX, Kotlin, Kotlin Coroutines and Coil are used as build/runtime dependencies. Their original dependency metadata and license notices remain applicable. The Gradle wrapper is from Gradle 8.13.
+
+Complete application source, build scripts and modifications accompany the test APK in this project directory. No signing private key, local SDK configuration or build cache is part of the source distribution.
+
+## Personal account integration (0.6.0)
+
+The native account protocol in `app/src/main/java/com/hongguo/account/protocol/` is adapted from:
+
+- tsukiyo-zero/hongguoTV, commit `34c793055fa897075d9061dc7d62ee84031ef855` (2026-10-24), GPL-3.0-only.
+  https://github.com/tsukiyo-zero/hongguoTV/tree/34c793055fa897075d9061dc7d62ee84031ef855/kotlin-tv
+- Its original account device/login reference is charlie901208/HGTV, `feat/phone-login` (GPL-3.0-only), as identified in the upstream NOTICE.
+  https://github.com/charlie901208/HGTV/tree/feat/phone-login
+- Account endpoint and parsing references include pan8664716/HGTV, commit `ad69d589bbf472e72ce4f2e985a376f8a10bf99a` (GPL-3.0-only).
+  https://github.com/pan8664716/HGTV/tree/ad69d589bbf472e72ce4f2e985a376f8a10bf99a
+- The account request signer originated from the Kotlin port of woshishiq1/drpys, commit `22261adfa31435e3b3ef5a730b8a2a75bcaf1715`, GPL-3.0.
+  https://github.com/woshishiq1/drpys/tree/22261adfa31435e3b3ef5a730b8a2a75bcaf1715
+
+Original authors' copyrights and SPDX notices are retained. The Compose account UI, encrypted account state, lifecycle isolation and durable progress scheduling are adapted or implemented for this application. No private account samples, credentials, proprietary desktop binaries or unlicensed account implementations are bundled.
+
+Additional runtime dependencies: OkHttp 4.12.0 and Okio (Apache-2.0), Bouncy Castle bcprov-jdk18on 1.79 (MIT). The upstream notices and license texts are included under `app/src/main/assets/licenses/` and in corresponding source. org.json, MockWebServer and kotlinx-coroutines-test are used only for JVM tests; Android supplies its built-in JSON implementation.
+
+## Playback recovery (0.7.2)
+
+On 2026-10-27 the upstream playback endpoint began rejecting per-request synthetic device IDs and signed requests. `app/src/main/java/com/hongguo/api/service/PlaybackDevice.java` (anonymous device registration via ttEncrypt) and the unsigned playback request / inline `video_list` handling in `AppSource.java` were synchronized from:
+
+- tsukiyo-zero/hongguoTV, commit `388931852ddc614db8b00775a3dc54c5ede6307f` (2026-10-27), GPL-3.0-only — `kotlin-tv/core/.../DeviceRegister.kt` and `PlaybackDeviceSession.kt`.
+  https://github.com/tsukiyo-zero/hongguoTV/tree/388931852ddc614db8b00775a3dc54c5ede6307f/kotlin-tv
+- jackotom/hongguo-drama 3.9, commit `5febca2e5fca0fff4f4a5f21db50f5de75cbeab6` (2026-10-27), GPL-3.0-only — `src/native/playback-device.js` and `src/native/app-source.js`.
+  https://github.com/jackotom/hongguo-drama/tree/5febca2e5fca0fff4f4a5f21db50f5de75cbeab6
+- sunnysky123/hongguo-web 1.1.5, commit `79babdfefb6a80284e371b1ba14be897f7988c96` (2026-10-27), MIT — `server/src/service/playback-device.js` and `app-source.js`.
+  https://github.com/sunnysky123/hongguo-web/tree/79babdfefb6a80284e371b1ba14be897f7988c96
+
+Local changes: the registered identity (device_id / iid / cdid only) is kept in process memory and is fully separate from the personal account module; no device token, cookie or raw response is stored. Successful registration is shared by playback, prefetch and retries; a failed registration is reused only for a 30-second cooldown instead of until process restart, because an Android process may first play while offline and then stay resident.
+
+Signed recommendation feed and cell continuation (2026-11)
+
+- tsukiyo-zero/hongguoTV TV 0.1.26, commits `3d319a6` and `62910e0` (2026-11-06), GPL-3.0-only — `kotlin-tv/core/.../RecommendationFeed.kt` and `PlaybackDeviceSession.kt`.
+  https://github.com/tsukiyo-zero/hongguoTV/tree/70edaff/kotlin-tv
+
+`GuessFeed` signs recommendation requests with a registered anonymous identity shared by this process's recommendations and the 7.4.3.32 context, switches to `bookmall/cell/change/v1/` with the server's `next_offset` when the entry declares `bottom_unlimited` with template 7, and returns to the unsigned form on an explicit 110. Local changes: playback keeps registering a fresh identity per request; a failed registration falls back to the unsigned request; an empty signed reply drops the identity; `filter_ids` carries at most 120 recent ids; a refresh keeps the last 540 shown ids and reports when nothing new arrives. Anonymous live check on 2026-11-07: 10 pages, 86 distinct works; signed-in recommendations are not verified with a real account.
+
+ByteVC2 compatibility request (2026-11)
+
+- tsukiyo-zero/hongguoTV TV 0.1.20, commit `265472f2d310f1f979dfcbb325e9453c6582fc96` (2026-11-04, issue #56), GPL-3.0-only — `kotlin-tv/core/.../ContentRepository.kt`.
+  https://github.com/tsukiyo-zero/hongguoTV/tree/265472f2d310f1f979dfcbb325e9453c6582fc96/kotlin-tv
+
+When every rendition of the fallback model is ByteVC2, `DramaAPI.fallbackTrack` reads the same `fallback_api` once more with `codec_type=0&force_codec=h264`, the official player's compatibility parameters, which gave upstream HEVC for such episodes. Local changes: inline models whose rows are all ByteVC2 also go to the fallback; other query parameters are kept byte-for-byte; the answer is still filtered by its actual codec, and a replacement that declares another video id or a full duration more than 0.5 s apart is refused. Not verified against a live ByteVC2-only episode.
+
+Single-episode playback endpoint and player signature (2026-11-11)
+
+- LiuWQ0809/hongguo-android, commits `3eaf813` (`PlayerSign.java`), `675f895`, `10bda56` and `1765bfa` (2026-11-11), GPL-3.0-only — `app/src/main/java/com/hongguo/api/core/PlayerSign.java` and `service/AppSource.java`.
+  https://github.com/LiuWQ0809/hongguo-android/tree/1267cdb
+- Its signature algorithm cites Xanerix/guoapp, commit `ad8dc125` (2026-10-21), GPL-3.0.
+  https://github.com/Xanerix/guoapp
+
+From 2026-11-11 every multi-episode playback route (signed GET `video_tab`, signed POST, both hosts) answered 200 with an empty body. `PlayerSign.swift` computes the full x-gorgon, x-argus and x-ladon for `POST /novel/player/video_model/v1/` (7.3.5.32 profile, sorted query), and `DramaAPI.playbackTrack` tries that endpoint first with the request's registered identity before the earlier routes. Local changes: the Swift port includes its own SM3; signatures are checked byte for byte against the upstream test vectors; the single model goes through the same `modelTrack` rules (ByteVC2, fallback, undeclared plain rows), and an inline `video_list` may be an object map. Anonymous live check on 2026-11-11: 7 episodes from two series, including previously ByteVC2-only episodes, all answered by the single endpoint at 1080P and decoded.
+
+Comic ranking pagination (2026-11-14)
+
+- Reference: sunnysky123/hongguo-web, commit `1b00f06` (2026-11-13), MIT.
+  https://github.com/sunnysky123/hongguo-web/commit/1b00f06
+- `ComicRankPager.swift` follows the upstream observation that cell/change ignores offset: send recent series IDs through filter_ids, accumulate unique rows, and stop when no new works arrive. The Swift implementation bounds each page to three requests.
+
+Playback v5 model endpoint (2026-11-16)
+
+- N3urda/hongguoTV, commit 6672b55d5308ea1ec26d2fe0bc0b2401ef4aa0c3, GPL-3.0-only.
+  https://github.com/N3urda/hongguoTV/tree/6672b55d5308ea1ec26d2fe0bc0b2401ef4aa0c3/kotlin-tv
+- References: Signer.kt, AesV3.kt, V5Constants.kt, MobilePlayback.kt, SIGNING_V5.md,
+  signing-v5-f13.json and signing-v5-carrier.json. The earlier GPL algorithm cites drpys 22261ad.
+- Playback now prefers /novel/player/multi_video_model/player/v1 with gzip JSON and
+  Android v04.10.03 Medusa/Helios/Khronos. The exact final query and compressed body
+  are signed with the same timestamp and registered anonymous identity. device_level=1
+  requests platform-compatible renditions. Both flat and data.1004 response maps select
+  only the requested episode. No account cookie or native signing SDK is used.
+- Local adaptations retain the proven-identity cache, bounded empty-response recovery,
+  previous single/model fallback paths, refusal handling and cancellation. Existing
+  catalogue, search and account signing stays unchanged. SDK-derived synthetic digest
+  vectors and carrier vectors verify the pure-code ports; the referenced research VM
+  was not copied or included.
+
+Public guest episode playback (2026-11-23)
+
+- The web-player fallback in Sources/Networking/PublicEpisodeSource.swift follows
+  jackotom/hongguo-drama v8.0, src/native/hongguo.js, GPL-3.0-only.
+  https://github.com/jackotom/hongguo-drama/blob/8d14d07b3aaf99ecbe6b3ecb8ba2d0308261845d/src/native/hongguo.js
+- The iOS implementation checks the public episode page's guest availability and
+  declared duration before accepting complete media through the native player.
+
+Playback comments and public catalog (2026-11-27)
+
+- The iOS density settings, high-like badges and emoji mappings follow hongguo-android PR #16 (GPL-3.0-only), extending its PR #13 port from jycao2/hongguoTV.
+  https://github.com/OOIUa/hongguo-android/pull/16
+  https://github.com/jycao2/hongguoTV/tree/09019a35691fcbf054217eb7fcf039c7a8dc25e7
+- Actor rankings and read-only series reviews follow the response formats used by hongguo-android v0.8.2 (GPL-3.0-only).
+  https://github.com/OOIUa/hongguo-android/tree/v0.8.2/app/src/main/java/com/hongguo/android
+
+## iOS 单集播放
+
+单集请求与片源解析参考 OOIUa/hongguo-android v0.8.5（GPL-3.0-only）和 Amor5207/lvguo-core 1.1.7（GPL-3.0）。本应用沿用已有的本机播放组件。
+https://github.com/OOIUa/hongguo-android/commit/316e5f2
+https://github.com/Amor5207/lvguo-core/commit/59c02cc19c07a6aa740c02cd7a64e213ef75e6c8
+
+单集与批量接口的请求格式、尝试顺序和分集匹配参考 Amor5207/lvguo-core 1.1.9（GPL-3.0）。
+https://github.com/Amor5207/lvguo-core/commit/98e13a601012d70a87ef0aaf409e4c25f727148d
+
+## iOS 分集预加载接口
+
+请求体和分集索引选择参考 jackotom/hongguo-drama v9.9.2（GPL-3.0-only）。本应用每次只查当前分集，沿用本机播放会话、请求签名和解码器选择逻辑。
+https://github.com/jackotom/hongguo-drama/blob/v9.9.2/src/native/app-source.js#L282-L300
+https://github.com/jackotom/hongguo-drama/blob/v9.9.2/src/native/app-race-source.js#L341-L366
+
+## iOS 本集评论
+
+普通分集评论的读取、文本发布和回执字段参考 Amor5207/lvguo-core faa878c3（GPL-3.0），游标与分集匹配规则参考 tsukiyo-zero/hongguoTV（GPL-3.0-only）。iOS 端沿用本项目的账号会话和本机签名。发表请求只发送一次，并通过服务器回执确认结果。
+https://github.com/Amor5207/lvguo-core/tree/faa878c3c781b830c0781114751e5bb0f8dbbcdc/core/src
+https://github.com/tsukiyo-zero/hongguoTV/blob/e51038899efb559a8911f4ca7354a7b8767ecdf1/kotlin-tv/core/src/main/kotlin/com/hongguotv/core/AppCommentPages.kt
+
+## iOS 批量 video_tab 取源
+
+2026-12-16 集成 jackotom/hongguo-drama v9.9.2 的批量取源模块（GPL-3.0-only）。本应用仅保留本地构造请求的入口，沿用应用自身的 HTTP 发送和播放校验。上游署名包括 327044572/hongguo-downloader、N3urda/hongguoTV 和 drpys。打包脚本与修改说明在 scripts/upstream-tab/。buffer 6.0.3、base64-js 1.5.1 和 ieee754 1.2.1 的许可全文随 UpstreamVideoTab.js 一同分发。
+https://github.com/jackotom/hongguo-drama/tree/db3c1d1b94312e04f812cdfe00380e5c0498a5a3
