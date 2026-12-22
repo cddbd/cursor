@@ -76,14 +76,14 @@ extension AppStore {
                 }
                 state.authorized = true
                 state.round += 1
-                let results = executeToolCalls(calls, state: &state,
+                let results = await executeToolCalls(calls, state: &state,
                                                onEvent: onEvent)
                 history = AgentTools.appendingResults(
                     to: history, calls: calls, results: results)
 
             case .execute(let calls):
                 state.round += 1
-                let results = executeToolCalls(calls, state: &state,
+                let results = await executeToolCalls(calls, state: &state,
                                                onEvent: onEvent)
                 history = AgentTools.appendingResults(
                     to: history, calls: calls, results: results)
@@ -97,7 +97,7 @@ extension AppStore {
     private func executeToolCalls(
         _ calls: [ToolCallRequest], state: inout AgentLoopState,
         onEvent: @escaping @MainActor (AgentEvent) -> Void)
-        -> [ToolExecutionResult] {
+        async -> [ToolExecutionResult] {
         var results: [ToolExecutionResult] = []
         for call in calls {
             onEvent(.toolStarted(ToolCard(
@@ -105,10 +105,43 @@ extension AppStore {
                 label: AgentTools.label(for: call.name),
                 summary: "执行中…", status: "running")))
             var workspace = AgentWorkspace(projects: projects,
-                                           currentProjectID: currentProjectID)
-            let result = workspace.execute(call)
+                                           currentProjectID: currentProjectID,
+                                           channel: activeChannel,
+                                           skills: allSkills,
+                                           workflows: allWorkflows,
+                                           activeSkillID: activeSkillID,
+                                           mcpServerNames: mcpServers
+                                               .filter { $0.enabled }
+                                               .map { $0.name })
+            var result = workspace.execute(call)
+            // mcp_call is the one async tool: workspace validated
+            // the server, the real JSON-RPC call happens here and
+            // its text replaces the placeholder result.
+            if result.ok, let server = result.mcpServerName,
+               let tool = result.mcpToolName {
+                do {
+                    let text = try await callExternalMCP(
+                        serverName: server, tool: tool,
+                        argumentsJSON: result.mcpArgumentsJSON ?? "{}")
+                    result.summary = "MCP「\(server)」\(tool) 已返回"
+                    result.contentForModel = AgentTools.jsonString(
+                        ["ok": true, "result": String(text.prefix(4000))])
+                } catch {
+                    let message = (error as? LocalizedError)?
+                        .errorDescription ?? error.localizedDescription
+                    result.ok = false
+                    result.summary = message
+                    result.contentForModel = AgentTools.jsonString(
+                        ["ok": false, "error": message])
+                }
+            }
             projects = workspace.projects
             currentProjectID = workspace.currentProjectID
+            if let skillID = result.appliedSkillID {
+                setActiveSkill(id: skillID)
+            } else if result.skillCleared {
+                setActiveSkill(id: nil)
+            }
             save()
             if let created = result.createdProjectID {
                 state.createdProjectID = created
@@ -126,6 +159,25 @@ extension AppStore {
             }
             if let pid = result.exportProjectID {
                 exportTimeline(projectID: pid)
+            }
+            if let pid = result.packageProjectID {
+                prepareProjectExportShare(projectID: pid)
+            }
+            if let pid = result.subjectSaveProjectID,
+               let nid = result.subjectSaveNodeID {
+                Task { _ = await saveNodeAsSubject(
+                    projectID: pid, nodeID: nid) }
+            }
+            if let pid = result.workflowRunProjectID,
+               !result.workflowRunNodeIDs.isEmpty {
+                startWorkflowRun(projectID: pid,
+                                 nodeIDs: result.workflowRunNodeIDs)
+            }
+            if call.name == "apply_workflow", result.ok,
+               let pid = workspace.currentProjectID,
+               let project = project(id: pid) {
+                // Point the canvas at the freshly applied group.
+                requestCanvasFocus(ids: project.nodes.map { $0.id })
             }
             onEvent(.toolFinished(ToolCard(
                 id: call.id, toolName: call.name,

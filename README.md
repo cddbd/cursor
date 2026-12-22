@@ -23,3 +23,22 @@ markdown node （编辑+预览）, group node （虚线框、折叠、拖动带�
 canvas multi-select batch generation (concurrency 3, cancel/retry),
 agent tools create_storyboard/add_shot/update_shot/create_subject/batch_generate.
 1.1.0 projects.json migrates via decodeIfPresent defaults (CI self-tested).
+
+Phase 7 (unreleased, coordinator integrates; backend NOT deployed):
+backend-dependent features + 3D director + MCP. Server code in
+`server/` (stdlib-only Python: whisper transcribe, ffmpeg
+erase-subtitle/upscale/split-scenes/extract-audio/merge/loudness,
+vision review forwarding, file-backed project sync with revision
+CAS, MCP-over-HTTP tools list/get/push_project; honest 501
+capability_missing; `python3 -m unittest test_backend` in server/).
+Client: backend settings + capability test, per-project cloud sync
+with conflict resolution, auto subtitles (backend whisper ->
+on-device SFSpeechRecognizer fallback), 审片 (backend vision ->
+direct channel), backend media tools creating nodes, director node
+(SceneKit stage, 7 templates, characters/props/cameras, snapshot +
+first-frame prompt + multi-camera export, create_director agent
+tool), MCP config export + external MCP servers (mcp_call agent
+tool, gated). Director/Backend pure logic in CI self-tests.
+
+## 2.0.0 全功能版
+Phase 2-7 全部集成：分镜脚本/音频/主体卡/Markdown/分组/导演台节点、批量生成、时间线多轨剪辑导出、多渠道模型与报价、媒体工具、资产库、项目导入导出与桌面互通、Skills/工作流/案例、后端服务（server/，需自行部署）、3D 导演台、MCP 配置导出与外部 MCP 调用。

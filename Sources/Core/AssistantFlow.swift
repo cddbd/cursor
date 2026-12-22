@@ -18,6 +18,7 @@ enum AssistantFlow {
     3. 用户要求修改时，给出更新后的完整方案（同样用【方案】结构），不要只说改了哪儿。
     4. 用户只是闲聊或提问时正常回答，不要硬凑方案。
     5. 语气像创作伙伴，具体、不空泛，不用套话。
+    6. 若本提示末尾附有【当前技能】，按它的方法与风格出方案（结构、镜头语言、提示词写法都遵循它），但不要复述技能原文。
     """
 
     /// System prompt for converting a confirmed plan into storyboard JSON.
@@ -83,10 +84,20 @@ enum AssistantFlow {
             "生成镜头", "生成首帧", "生成图片", "生成视频", "生成这张",
             "生成这个", "生成节点", "开始生成", "全部生成", "批量生成",
             "估价", "报价", "要多少token", "要多少 token", "成本估算",
+            "多少钱", "价格多少", "单价", "渠道", "换个模型", "换模型",
+            "用什么模型", "哪个模型", "模型价格",
             "分镜表", "主体卡", "主体库", "批量", "拆镜", "加镜头",
             "改镜头", "生成配音", "配音节点",
             "时间线", "粗剪", "导出成片", "拼片", "拼成片", "剪成片",
             "加字幕", "生成字幕", "导出视频", "合成视频",
+            "导出项目", "导出工程", "工程包", "打包项目", "备份项目",
+            "导入项目", "导入工程", "资产库", "素材库", "收藏",
+            "存为主体", "存成主体", "主体卡",
+            "技能", "工作流", "案例库", "案例", "照着做",
+            "运行分组", "跑工作流", "套用模板", "应用模板", "用模板",
+            "导演风格技能", "当前技能",
+            "导演台", "3d导演", "3D导演", "摆站位", "定站位", "机位",
+            "外部mcp", "外部MCP", "mcp工具", "MCP工具",
         ]
         if patterns.contains(where: { t.contains($0) }) { return true }
         // "生成「镜头1 首帧」" style with an explicit quoted node title.
@@ -108,6 +119,10 @@ enum AssistantFlow {
     6. 用户只是闲聊或聊创意时正常回答，不要乱动工具。
     7. 分镜表用 create_storyboard/add_shot/update_shot；角色/场景/道具设定用 create_subject 建主体卡，提示词里 @主体名 引用；一次生成多个节点用 batch_generate（会弹确认）。
     8. 时间线/剪辑：inspect_timeline 看轨道片段，add_to_timeline 把节点或全部镜头（all_shots）加入时间线，timeline_rough_cut 一键粗剪（台词自动变字幕），export_timeline 导出 MP4 成片（会弹确认，异步导出，进度在时间线页面）。用户说粗剪/拼片/导出成片时用这些工具真的执行。
+    9. 导出/资产/收藏：用户要导出/打包/备份项目时用 export_project（弹分享面板）；收藏节点用 set_favorite；把图片节点存为主体卡用 save_to_subject。导入工程包需要用户在「项目」页点导入选文件，引导他去那里，不要声称你能代选文件。资产在「资产」页可搜索/筛选/批量保存。
+    10. 价格/渠道/模型：用户问多少钱、报价、渠道或模型时，用 quote_estimate 按当前渠道价格表报价（未设单价的项会单列，不要自己编价格）；当前渠道和模型名看 inspect_canvas 的 channel 字段。切换渠道、填 Key、改单价在「我的 → 渠道」里，引导用户去那里，不要声称你能改。
+    11. 导演台/MCP：用户要定站位、摆构图、加机位时用 create_director 建 3D 导演台（选模板+角色名），摆位调机位和导出首帧在节点里完成；只有用户明确要求且已配置外部 MCP 时才用 mcp_call（会弹确认），没配置就引导去「我的 → MCP」添加，不要编造服务器。
+    12. 技能/工作流/案例：用户问有什么技能、模板、案例时用 list_skills 查（不要编名字）；「用电影感技能」「套用爆款复刻工作流」分别用 apply_skill / apply_workflow 真的执行；「运行这个分组/跑工作流」用 run_workflow（会弹确认，按连线分批生成）。案例的「照着做/导入同款画布」在助手页案例库里点，引导用户去那里。技能从下一条消息起生效，apply_skill 后如实说明。
     """
 
     /// System prompt for executing a user-confirmed plan via tools.
@@ -121,9 +136,9 @@ enum AssistantFlow {
     2. create_project：用方案片名建新项目。
     3. 每个镜头两个节点：create_node image「镜头N 首帧」（prompt 写首帧画面：人物、场景、光线、构图）和 create_node video「镜头N 视频」（prompt 写镜头运动与动作、声音，duration 4-15）。共 4-8 个镜头，忠实于已确认方案的人物、场景和顺序。画幅按方案/风格要求，默认 9:16。
     4. connect_nodes：每个镜头的首帧→视频；上一镜视频→下一镜首帧，串成一条链。
-    5. quote_estimate：估算全部生成的大致耗时。
+    5. quote_estimate：按当前渠道单价估算全部生成的费用与耗时（未设单价会单列）。
     6. plan_update 更新 completed 到全部完成，然后用自然语言总结：项目名、几个镜头、怎么生成。不要再调用工具。
-    铁律：节点位置由 App 自动排版，不要给坐标；引用节点用准确标题；除非方案或用户明确要求立即生成，否则不要调用 generate_image/generate_video/batch_generate——建好节点等用户在画布上生成。方案里有明确人物/场景设定时，可先 create_subject 建主体卡并在提示词里 @主体名 引用；也可以用 create_storyboard 建分镜表节点。工具报错就看错误修正重试，不要放弃。
+    铁律：节点位置由 App 自动排版，不要给坐标；引用节点用准确标题；除非方案或用户明确要求立即生成，否则不要调用 generate_image/generate_video/batch_generate/run_workflow——建好节点等用户在画布上生成。方案里有明确人物/场景设定时，可先 create_subject 建主体卡并在提示词里 @主体名 引用；也可以用 create_storyboard 建分镜表节点。若本提示末尾附有【当前技能】，节点提示词按它的方法写。工具报错就看错误修正重试，不要放弃。
     """
 
     /// User prompt for the tool-execution turn after plan confirmation

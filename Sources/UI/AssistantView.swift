@@ -56,7 +56,14 @@ struct AssistantView: View {
     @State private var planMessageID: UUID? = nil
     @State private var pendingConfirmID: UUID? = nil
     @State private var confirmContinuation: CheckedContinuation<Bool, Never>? = nil
+    @State private var showSkills = false
+    @State private var skillsInitialTab = 0
     @FocusState private var inputFocused: Bool
+
+    /// Active skill prompt appended to every system prompt.
+    private var skillSuffix: String {
+        store.activeSkillPrompt.map { "\n\n" + $0 } ?? ""
+    }
 
     private var latestPlanID: UUID? {
         guard let i = AssistantFlow.latestPlanIndex(in: messages) else { return nil }
@@ -111,6 +118,44 @@ struct AssistantView: View {
                         .disabled(!canSend)
                 }
                 .foregroundColor(Theme.muted)
+                if let skill = store.activeSkill {
+                    HStack(spacing: 6) {
+                        Button {
+                            skillsInitialTab = 0
+                            showSkills = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "wand.and.stars")
+                                    .font(.caption)
+                                Text("技能：\(skill.name)")
+                                    .font(.caption).fontWeight(.semibold)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Theme.accent.opacity(0.18))
+                            .foregroundColor(Theme.accent)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        Button {
+                            store.setActiveSkill(id: nil)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption).foregroundColor(Theme.muted)
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                    }
+                }
+                if let channel = store.activeChannel,
+                   channel.protocolKind != "openai" {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle").font(.caption)
+                        Text("当前渠道「\(channel.name)」是 \(ModelChannel.protocolLabel(channel.protocolKind)) 协议，只能聊天；助手工具需 OpenAI 兼容渠道（我的 → 渠道切换）")
+                            .font(.caption).lineLimit(2)
+                        Spacer()
+                    }
+                    .foregroundColor(Theme.accent)
+                }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(AssistantPresets.styles, id: \.self) { style in
@@ -144,6 +189,12 @@ struct AssistantView: View {
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
+                    skillsInitialTab = 0
+                    showSkills = true
+                } label: {
+                    Label("技能", systemImage: "graduationcap")
+                }
+                Button {
                     newProjectName = ""
                     showNewProject = true
                 } label: {
@@ -157,6 +208,18 @@ struct AssistantView: View {
                     input = ""
                 } label: { Image(systemName: "square.and.pencil") }
             }
+        }
+        .sheet(isPresented: $showSkills) {
+            NavigationStack {
+                SkillsView(initialTab: skillsInitialTab,
+                           openProject: openProject,
+                           onClose: { showSkills = false })
+                    .environmentObject(store)
+            }
+        }
+        .onAppear { consumePendingInput() }
+        .onChange(of: store.pendingAssistantInput) { _ in
+            consumePendingInput()
         }
         .alert("新建项目", isPresented: $showNewProject) {
             TextField("项目名（可留空）", text: $newProjectName)
@@ -172,8 +235,54 @@ struct AssistantView: View {
         }
     }
 
+    /// 案例「让 Agent 照着做」: adopt the pending idea into the
+    /// composer (never auto-send — discuss first).
+    private func consumePendingInput() {
+        guard let pending = store.pendingAssistantInput,
+              !pending.isEmpty else { return }
+        store.pendingAssistantInput = nil
+        input = pending
+        inputFocused = true
+    }
+
     private var presetSection: some View {
         VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    skillsInitialTab = 2
+                    showSkills = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "play.rectangle")
+                        Text("案例库").fontWeight(.semibold)
+                        Text("照着做 / 同款画布").font(.caption)
+                            .foregroundColor(Theme.muted)
+                    }
+                    .font(.subheadline).foregroundColor(Theme.accent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(Theme.card).cornerRadius(14)
+                    .overlay(RoundedRectangle(cornerRadius: 14)
+                        .stroke(Theme.cardBorder, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                Button {
+                    skillsInitialTab = 0
+                    showSkills = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "graduationcap")
+                        Text("技能与工作流").fontWeight(.semibold)
+                    }
+                    .font(.subheadline).foregroundColor(Theme.accent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(Theme.card).cornerRadius(14)
+                    .overlay(RoundedRectangle(cornerRadius: 14)
+                        .stroke(Theme.cardBorder, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
             Text("灵感起点，点一个填进输入框，先聊再建")
                 .font(.subheadline).fontWeight(.semibold).foregroundColor(Theme.muted)
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
@@ -378,7 +487,7 @@ struct AssistantView: View {
         inputFocused = false
         messages.append(ChatMessage(role: "user", text: text))
         var history: [[String: String]] = [
-            ["role": "system", "content": AssistantFlow.planSystemPrompt]
+            ["role": "system", "content": AssistantFlow.planSystemPrompt + skillSuffix]
         ]
         history += messages
             .filter { $0.role == "user" || $0.role == "assistant" }
@@ -451,7 +560,9 @@ struct AssistantView: View {
         let gated = calls.filter { AgentTools.isGated($0.name) }
         let lines = gated.map { call -> String in
             let args = (try? AgentTools.parseArguments(call.argumentsJSON)) ?? [:]
-            let target = AgentTools.optString(args, "node") ?? ""
+            let target = AgentTools.optString(args, "node")
+                ?? AgentTools.optString(args, "group")
+                ?? AgentTools.optString(args, "workflow") ?? ""
             return "· \(AgentTools.label(for: call.name))「\(target)」"
         }
         let msg = ChatMessage(
@@ -481,7 +592,7 @@ struct AssistantView: View {
         planMessageID = nil
         messages.append(ChatMessage(role: "user", text: raw))
         var history: [[String: Any]] = [
-            ["role": "system", "content": AssistantFlow.agentChatSystemPrompt]
+            ["role": "system", "content": AssistantFlow.agentChatSystemPrompt + skillSuffix]
         ]
         history += messages
             .filter { $0.role == "user" || $0.role == "assistant" }
@@ -520,7 +631,7 @@ struct AssistantView: View {
         statusText = "正在按方案建项目、拆分镜…"
         let history: [[String: Any]] = [
             ["role": "system",
-             "content": AssistantFlow.agentExecuteSystemPrompt],
+             "content": AssistantFlow.agentExecuteSystemPrompt + skillSuffix],
             ["role": "user",
              "content": AssistantFlow.executionPrompt(
                 plan: plan, conversation: conversation, styles: planStyles)],

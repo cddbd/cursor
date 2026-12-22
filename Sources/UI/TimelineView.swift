@@ -26,6 +26,7 @@ struct TimelineView: View {
     @State private var showTextEditor = false
     @State private var shareURL: URL? = nil
     @State private var savingToPhotos = false
+    @State private var transcribing = false
 
     private var project: Project? { store.project(id: projectID) }
     private var doc: TimelineDoc { project?.timeline ?? .default }
@@ -212,10 +213,24 @@ struct TimelineView: View {
                     store.subtitlesFromDialogue(projectID: projectID)
                     notice = TimelineOps.subtitleClips(doc).isEmpty
                         ? "分镜里还没有台词，先在分镜表里写台词"
-                        : "已从台词生成字幕（自动转写在后续版本）"
+                        : "已从台词生成字幕"
                 } label: {
                     Label("从台词生成字幕", systemImage: "captions.bubble")
                 }
+                Button {
+                    autoSubtitles()
+                } label: {
+                    if transcribing {
+                        HStack(spacing: 6) {
+                            ProgressView().scaleEffect(0.8)
+                            Text("转写中…")
+                        }
+                    } else {
+                        Label("自动字幕（转写人声）",
+                              systemImage: "waveform.badge.mic")
+                    }
+                }
+                .disabled(transcribing)
                 addMenu
                 Menu {
                     ForEach(AspectOption.all, id: \.self) { aspect in
@@ -311,6 +326,20 @@ struct TimelineView: View {
         if let newID {
             selectedClipID = newID
             openTextEditor(clipID: newID)
+        }
+    }
+
+    private func autoSubtitles() {
+        transcribing = true
+        Task {
+            do {
+                notice = try await store.autoSubtitles(
+                    projectID: projectID)
+            } catch {
+                notice = (error as? LocalizedError)?.errorDescription
+                    ?? error.localizedDescription
+            }
+            transcribing = false
         }
     }
 

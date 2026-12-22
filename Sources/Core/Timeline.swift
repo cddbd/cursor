@@ -192,6 +192,10 @@ struct TimelineDoc: Codable, Equatable {
         case "4:3": return (960, 720)
         case "3:4": return (720, 960)
         case "21:9": return (1280, 548)
+        case "2:3": return (720, 1080)
+        case "3:2": return (1080, 720)
+        case "4:5": return (864, 1080)
+        case "5:4": return (1080, 864)
         default: return (720, 1280)   // 9:16
         }
     }
@@ -758,13 +762,14 @@ enum TimelineFactory {
             return TimelineClip(
                 trackID: track.id, nodeID: node.id, title: node.title,
                 start: start, duration: Double(max(1, node.duration)),
-                sourceURL: node.resultURL)
+                sourceURL: node.resultURL,
+                sourceFile: node.localResultFile)
         case .image:
             guard let track = doc.firstTrack(kind: .video) else { return nil }
             return TimelineClip(
                 trackID: track.id, nodeID: node.id, title: node.title,
                 start: start, duration: 3, sourceURL: node.resultURL,
-                sourceFile: node.referenceFile)
+                sourceFile: node.localResultFile ?? node.referenceFile)
         case .audio:
             guard let track = doc.voiceTrack else { return nil }
             return TimelineClip(
@@ -781,7 +786,7 @@ enum TimelineFactory {
                 start: start,
                 duration: estimateSpeechDuration(body),
                 text: body.isEmpty ? node.title : body)
-        case .storyboard, .subject, .group:
+        case .storyboard, .subject, .group, .director:
             return nil
         }
     }

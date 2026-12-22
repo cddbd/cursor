@@ -18,4 +18,5 @@
  <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><false/></dict>
  <key>NSPhotoLibraryAddUsageDescription</key><string>用于把生成好的图片和视频保存到相册。</string>
  <key>NSMicrophoneUsageDescription</key><string>用于在音频节点里录制配音。</string>
+ <key>NSSpeechRecognitionUsageDescription</key><string>用于把配音/视频人声转成字幕（自动字幕）。</string>
 </dict></plist>

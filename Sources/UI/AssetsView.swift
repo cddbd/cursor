@@ -3,83 +3,357 @@ import AVKit
 import Photos
 
 struct AssetItem: Identifiable {
-    var id: UUID { node.id }
+    /// Node id + result key, so count>1 extras and local tool
+    /// outputs are separate assets.
+    var id: String { "\(node.id.uuidString)-\(resultKey)" }
+    var projectID: UUID
     var projectName: String
     var node: CanvasNode
+    /// "local" for localResultFile, else index into allResultURLs,
+    /// "audio" for audioFile.
+    var resultKey: String = "0"
+    var isLocal: Bool { resultKey == "local" }
+    var resultIndex: Int { Int(resultKey) ?? 0 }
+    var remoteURL: String? {
+        let urls = node.allResultURLs
+        return urls.indices.contains(resultIndex) ? urls[resultIndex] : nil
+    }
+    func displayURL(refsDir: URL) -> URL? {
+        if isLocal, let file = node.localResultFile {
+            return refsDir.appendingPathComponent(file)
+        }
+        if node.kind == .audio, let file = node.audioFile {
+            return refsDir.appendingPathComponent(file)
+        }
+        if let remoteURL { return URL(string: remoteURL) }
+        return nil
+    }
+    var title: String {
+        if isLocal { return "\(node.title) · 本地处理" }
+        if resultIndex > 0 { return "\(node.title) · 第\(resultIndex + 1)张" }
+        return node.title
+    }
 }
 
 struct AssetsView: View {
     @EnvironmentObject var store: AppStore
+    var openProject: (UUID) -> Void = { _ in }
     @State private var filter: NodeKind? = nil
     @State private var currentOnly = true
+    @State private var favoritesOnly = false
+    @State private var search = ""
+    @State private var sort = "newest"      // newest / oldest / title
+    @State private var groupByProject = false
     @State private var selected: AssetItem? = nil
+    @State private var multiSelect = false
+    @State private var selectedIDs: Set<String> = []
+    @State private var notice: String? = nil
+    @State private var busy = false
+    @State private var shareItems: [Any]? = nil
+    @State private var showDeleteConfirm = false
+    @State private var subjectProjectID: UUID? = nil
 
     private var assets: [AssetItem] {
-        let scope = currentOnly ? store.projects.filter { $0.id == store.currentProject?.id }
-                                : store.projects
-        return scope.flatMap { p in
-            p.nodes.filter {
-                (($0.kind == .image || $0.kind == .video) && $0.resultURL != nil)
-                    || ($0.kind == .audio && $0.audioFile != nil)
+        let scope = currentOnly
+            ? store.projects.filter { $0.id == store.currentProject?.id }
+            : store.projects
+        var list = scope.flatMap { project in
+            project.nodes.flatMap { node -> [AssetItem] in
+                if node.kind == .audio {
+                    return node.audioFile != nil
+                        ? [AssetItem(projectID: project.id,
+                                     projectName: project.name,
+                                     node: node, resultKey: "audio")]
+                        : []
+                }
+                guard node.kind == .image || node.kind == .video
+                else { return [] }
+                var items: [AssetItem] = []
+                if node.localResultFile != nil {
+                    items.append(AssetItem(
+                        projectID: project.id,
+                        projectName: project.name,
+                        node: node, resultKey: "local"))
+                }
+                items += node.allResultURLs.indices.map { index in
+                    AssetItem(projectID: project.id,
+                              projectName: project.name,
+                              node: node, resultKey: String(index))
+                }
+                return items
             }
-                .map { AssetItem(projectName: p.name, node: $0) }
         }
-        .filter { filter == nil || $0.node.kind == filter }
-        .sorted { $0.node.createdAt > $1.node.createdAt }
+        if let filter {
+            list = list.filter { $0.node.kind == filter }
+        }
+        if favoritesOnly {
+            list = list.filter { $0.node.favorite }
+        }
+        let query = search.trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        if !query.isEmpty {
+            list = list.filter {
+                $0.node.title.lowercased().contains(query)
+                    || $0.node.prompt.lowercased().contains(query)
+                    || $0.projectName.lowercased().contains(query)
+            }
+        }
+        switch sort {
+        case "oldest":
+            list.sort { $0.node.createdAt < $1.node.createdAt }
+        case "title":
+            list.sort { $0.title < $1.title }
+        default:
+            list.sort { $0.node.createdAt > $1.node.createdAt }
+        }
+        return list
     }
-    private let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10),
+
+    private var groupedAssets: [(project: String, items: [AssetItem])] {
+        var order: [String] = []
+        var groups: [String: [AssetItem]] = [:]
+        for asset in assets {
+            if groups[asset.projectName] == nil {
+                order.append(asset.projectName)
+            }
+            groups[asset.projectName, default: []].append(asset)
+        }
+        return order.map { ($0, groups[$0] ?? []) }
+    }
+
+    private var allSubjects: [(project: Project, card: SubjectCard)] {
+        store.projects.flatMap { project in
+            project.subjects.map { (project, $0) }
+        }
+    }
+
+    private let cols = [GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10),
                         GridItem(.flexible(), spacing: 10)]
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    scopeChip("当前项目", active: currentOnly) { currentOnly = true }
-                    scopeChip("全部项目", active: !currentOnly) { currentOnly = false }
-                    Spacer()
-                    Text(store.currentProject?.name ?? "").font(.caption)
-                        .foregroundColor(Theme.muted).lineLimit(1)
+                controls
+                if let notice {
+                    Text(notice).font(.caption)
+                        .foregroundColor(Theme.accent)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14).padding(.bottom, 6)
                 }
-                .padding(.horizontal, 14).padding(.top, 12)
-                Picker("类型", selection: $filter) {
-                    Text("全部").tag(NodeKind?.none)
-                    Text("图片").tag(NodeKind?.some(.image))
-                    Text("视频").tag(NodeKind?.some(.video))
-                    Text("音频").tag(NodeKind?.some(.audio))
-                }
-                .pickerStyle(.segmented)
-                .padding(14)
-                if assets.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "photo.stack").font(.largeTitle)
-                        Text(currentOnly ? "当前项目还没有生成好的素材\n去画布点「生成」，成品会出现在这里"
-                                     : "还没有生成好的素材\n去画布点「生成」，成品会出现在这里")
-                            .multilineTextAlignment(.center).font(.subheadline)
-                    }
-                    .foregroundColor(Theme.muted)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: cols, spacing: 10) {
-                            ForEach(assets) { asset in
-                                thumb(asset).onTapGesture { selected = asset }
-                            }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if !allSubjects.isEmpty && search.isEmpty {
+                            subjectSection
                         }
-                        .padding(.horizontal, 14).padding(.bottom, 96)
+                        if assets.isEmpty {
+                            emptyState
+                        } else if groupByProject {
+                            ForEach(groupedAssets, id: \.project) { group in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text(group.project).font(.headline)
+                                        .foregroundColor(.white)
+                                    grid(group.items)
+                                }
+                            }
+                        } else {
+                            grid(assets)
+                        }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, multiSelect ? 120 : 96)
+                }
+                if multiSelect {
+                    multiSelectBar
                 }
             }
             .background(Theme.bg)
             .navigationTitle("资产")
+            .searchable(text: $search, prompt: "搜索标题 / 提示词 / 项目")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(multiSelect ? "完成" : "多选") {
+                        multiSelect.toggle()
+                        if !multiSelect { selectedIDs = [] }
+                    }
+                    .foregroundColor(Theme.accent)
+                }
+            }
             .sheet(item: $selected) { asset in
-                AssetDetailView(asset: asset)
+                AssetDetailView(asset: asset, openProject: openProject)
+                    .environmentObject(store)
+            }
+            .sheet(isPresented: Binding(
+                get: { shareItems != nil },
+                set: { if !$0 { shareItems = nil } })) {
+                if let shareItems {
+                    ShareSheet(items: shareItems)
+                }
+            }
+            .sheet(item: Binding(
+                get: { subjectProjectID.map { SubjectSheetID(id: $0) } },
+                set: { subjectProjectID = $0?.id })) { item in
+                SubjectLibraryView(projectID: item.id)
+                    .environmentObject(store)
+            }
+            .confirmationDialog(
+                "删除选中的 \(selectedIDs.count) 个素材结果？节点本身保留。",
+                isPresented: $showDeleteConfirm,
+                titleVisibility: .visible) {
+                Button("删除结果", role: .destructive) {
+                    deleteSelected()
+                }
+                Button("取消", role: .cancel) {}
             }
         }
     }
 
-    private func scopeChip(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private struct SubjectSheetID: Identifiable { var id: UUID }
+
+    private var controls: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                scopeChip("当前项目", active: currentOnly) {
+                    currentOnly = true
+                }
+                scopeChip("全部项目", active: !currentOnly) {
+                    currentOnly = false
+                }
+                scopeChip("收藏", active: favoritesOnly) {
+                    favoritesOnly.toggle()
+                }
+                Spacer()
+                Menu {
+                    Picker("排序", selection: $sort) {
+                        Text("最新").tag("newest")
+                        Text("最早").tag("oldest")
+                        Text("标题").tag("title")
+                    }
+                    Toggle("按项目分组", isOn: $groupByProject)
+                } label: {
+                    Label("排序", systemImage: "arrow.up.arrow.down")
+                        .font(.subheadline).foregroundColor(Theme.accent)
+                }
+            }
+            Picker("类型", selection: $filter) {
+                Text("全部").tag(NodeKind?.none)
+                Text("图片").tag(NodeKind?.some(.image))
+                Text("视频").tag(NodeKind?.some(.video))
+                Text("音频").tag(NodeKind?.some(.audio))
+            }
+            .pickerStyle(.segmented)
+        }
+        .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 10)
+    }
+
+    private var subjectSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("主体卡（全部项目）").font(.headline)
+                .foregroundColor(.white)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(allSubjects, id: \.card.id) { entry in
+                        Button {
+                            subjectProjectID = entry.project.id
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if let file = entry.card.refFiles.first {
+                                    AsyncImage(url: store.refsDir
+                                        .appendingPathComponent(file)) {
+                                        phase in
+                                        if let image = phase.image {
+                                            image.resizable()
+                                                .scaledToFill()
+                                        } else {
+                                            Image(systemName:
+                                                "person.crop.rectangle")
+                                                .foregroundColor(Theme.muted)
+                                        }
+                                    }
+                                    .frame(width: 92, height: 92)
+                                    .cornerRadius(12).clipped()
+                                } else {
+                                    Image(systemName:
+                                        "person.crop.rectangle")
+                                        .font(.title)
+                                        .foregroundColor(Theme.accent)
+                                        .frame(width: 92, height: 92)
+                                        .background(Theme.card)
+                                        .cornerRadius(12)
+                                }
+                                Text("@\(entry.card.name)")
+                                    .font(.caption).fontWeight(.semibold)
+                                    .foregroundColor(.white).lineLimit(1)
+                                Text("\(entry.card.kind) · \(entry.project.name)")
+                                    .font(.caption2)
+                                    .foregroundColor(Theme.muted)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 92, alignment: .leading)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "photo.stack").font(.largeTitle)
+            Text(search.isEmpty
+                 ? (currentOnly
+                    ? "当前项目还没有生成好的素材\n去画布点「生成」，成品会出现在这里"
+                    : "还没有生成好的素材\n去画布点「生成」，成品会出现在这里")
+                 : "没有匹配「\(search)」的素材")
+                .multilineTextAlignment(.center).font(.subheadline)
+        }
+        .foregroundColor(Theme.muted)
+        .frame(maxWidth: .infinity).padding(.top, 70)
+    }
+
+    private func grid(_ items: [AssetItem]) -> some View {
+        LazyVGrid(columns: cols, spacing: 10) {
+            ForEach(items) { asset in
+                thumb(asset).onTapGesture {
+                    if multiSelect {
+                        if selectedIDs.contains(asset.id) {
+                            selectedIDs.remove(asset.id)
+                        } else {
+                            selectedIDs.insert(asset.id)
+                        }
+                    } else {
+                        selected = asset
+                    }
+                }
+            }
+        }
+    }
+
+    private var multiSelectBar: some View {
+        HStack(spacing: 14) {
+            Text("已选 \(selectedIDs.count)")
+                .font(.subheadline).fontWeight(.semibold)
+                .foregroundColor(.white)
+            Spacer()
+            Button("存相册") { Task { await saveSelectedToPhotos() } }
+                .disabled(selectedIDs.isEmpty || busy)
+            Button("分享") { shareSelected() }
+                .disabled(selectedIDs.isEmpty)
+            Button("删除", role: .destructive) {
+                showDeleteConfirm = true
+            }
+            .disabled(selectedIDs.isEmpty)
+        }
+        .font(.subheadline).foregroundColor(Theme.accent)
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(Theme.card)
+    }
+
+    private func scopeChip(_ label: String, active: Bool,
+                           action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(label).font(.subheadline).fontWeight(active ? .semibold : .regular)
+            Text(label).font(.subheadline)
+                .fontWeight(active ? .semibold : .regular)
                 .padding(.horizontal, 14).padding(.vertical, 7)
                 .background(active ? Theme.accent : Theme.card)
                 .foregroundColor(.white).cornerRadius(999)
@@ -89,18 +363,24 @@ struct AssetsView: View {
     private func thumb(_ asset: AssetItem) -> some View {
         ZStack(alignment: .bottomLeading) {
             Rectangle().fill(Theme.card)
-            if asset.node.kind == .image, let s = asset.node.resultURL, let url = URL(string: s) {
+            if asset.node.kind == .image,
+               let url = asset.displayURL(refsDir: store.refsDir) {
                 AsyncImage(url: url) { phase in
-                    if let image = phase.image { image.resizable().scaledToFill() }
-                    else { Image(systemName: "photo").foregroundColor(Theme.muted) }
+                    if let image = phase.image {
+                        image.resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "photo")
+                            .foregroundColor(Theme.muted)
+                    }
                 }
             } else {
                 VStack(spacing: 6) {
                     Image(systemName: asset.node.kind == .audio
                           ? "waveform" : "play.circle.fill")
                         .font(.title).foregroundColor(Theme.accent)
-                    Text(asset.node.title).font(.caption2).lineLimit(2)
-                        .multilineTextAlignment(.center).padding(.horizontal, 6)
+                    Text(asset.title).font(.caption2).lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 6)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -112,92 +392,210 @@ struct AssetsView: View {
             .padding(.horizontal, 7).padding(.vertical, 4)
             .background(Color.black.opacity(0.55)).cornerRadius(8)
             .padding(6)
+            VStack {
+                HStack {
+                    if multiSelect {
+                        Image(systemName: selectedIDs.contains(asset.id)
+                              ? "checkmark.circle.fill" : "circle")
+                            .foregroundColor(selectedIDs.contains(asset.id)
+                                             ? Theme.accent : .white)
+                            .background(Circle()
+                                .fill(Color.black.opacity(0.4)))
+                    }
+                    Spacer()
+                    Button {
+                        store.updateNode(projectID: asset.projectID,
+                                         nodeID: asset.node.id) {
+                            $0.favorite.toggle()
+                        }
+                    } label: {
+                        Image(systemName: asset.node.favorite
+                              ? "star.fill" : "star")
+                            .foregroundColor(asset.node.favorite
+                                             ? .yellow : .white)
+                            .padding(6)
+                            .background(Circle()
+                                .fill(Color.black.opacity(0.45)))
+                    }
+                }
+                Spacer()
+            }
+            .padding(6)
         }
         .aspectRatio(0.75, contentMode: .fit)
         .cornerRadius(12).clipped()
+        .overlay(RoundedRectangle(cornerRadius: 12)
+            .stroke(selectedIDs.contains(asset.id)
+                    ? Theme.accent : Color.clear, lineWidth: 2))
+    }
+
+    // MARK: Batch actions
+
+    private var selectedAssets: [AssetItem] {
+        assets.filter { selectedIDs.contains($0.id) }
+    }
+
+    private func shareSelected() {
+        let urls = selectedAssets.compactMap {
+            $0.displayURL(refsDir: store.refsDir)
+        }
+        if !urls.isEmpty { shareItems = urls }
+    }
+
+    private func saveSelectedToPhotos() async {
+        busy = true
+        var saved = 0
+        var skipped = 0
+        for asset in selectedAssets {
+            guard asset.node.kind == .image
+                    || asset.node.kind == .video,
+                  let url = asset.displayURL(refsDir: store.refsDir)
+            else {
+                skipped += 1
+                continue
+            }
+            do {
+                let data: Data
+                if url.isFileURL {
+                    data = try Data(contentsOf: url)
+                } else {
+                    data = try await URLSession.shared.data(from: url).0
+                }
+                if asset.node.kind == .image {
+                    guard let image = UIImage(data: data) else {
+                        skipped += 1
+                        continue
+                    }
+                    try await PHPhotoLibrary.shared().performChanges {
+                        PHAssetChangeRequest
+                            .creationRequestForAsset(from: image)
+                    }
+                } else {
+                    let tmp = FileManager.default.temporaryDirectory
+                        .appendingPathComponent(
+                            "beeftv-\(UUID().uuidString).mp4")
+                    try data.write(to: tmp)
+                    try await PHPhotoLibrary.shared().performChanges {
+                        PHAssetChangeRequest
+                            .creationRequestForAssetFromVideo(
+                                atFileURL: tmp)
+                    }
+                }
+                saved += 1
+            } catch {
+                skipped += 1
+            }
+        }
+        notice = "已保存 \(saved) 个到相册"
+            + (skipped > 0 ? "，\(skipped) 个跳过（音频/下载失败）" : "")
+        busy = false
+    }
+
+    /// Delete results only; nodes (and prompts) stay on the canvas.
+    private func deleteSelected() {
+        for asset in selectedAssets {
+            store.updateNode(projectID: asset.projectID,
+                             nodeID: asset.node.id) { node in
+                if asset.isLocal {
+                    node.localResultFile = nil
+                } else if node.kind == .audio {
+                    node.audioFile = nil
+                } else if let url = asset.remoteURL {
+                    if node.resultURL == url {
+                        node.resultURL = node.resultURLs.first
+                        if !node.resultURLs.isEmpty {
+                            node.resultURLs.removeFirst()
+                        }
+                    } else {
+                        node.resultURLs.removeAll { $0 == url }
+                    }
+                }
+                if !node.hasResult { node.status = .idle }
+            }
+        }
+        notice = "已删除 \(selectedIDs.count) 个素材结果（节点保留）"
+        selectedIDs = []
+        multiSelect = false
     }
 }
 
 struct AssetDetailView: View {
     var asset: AssetItem
+    var openProject: (UUID) -> Void = { _ in }
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
     @StateObject private var playback = AudioPlayback()
     @State private var saving = false
     @State private var notice: String? = nil
+    @State private var showMediaTools = false
+
+    private var liveNode: CanvasNode {
+        store.node(projectID: asset.projectID, nodeID: asset.node.id)
+            ?? asset.node
+    }
+
+    private var modelText: String {
+        let channel = store.activeChannel
+        let model: String
+        switch asset.node.kind {
+        case .image: model = store.imageModel
+        case .video: model = store.videoModel
+        case .audio: model = store.audioModel.isEmpty
+            ? "本机语音合成" : store.audioModel
+        default: model = store.textModel
+        }
+        return "\(model)（当前渠道：\(channel?.name ?? "未配置")）"
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                if asset.node.kind == .audio, let file = asset.node.audioFile {
-                    Image(systemName: "waveform").font(.system(size: 64))
-                        .foregroundColor(Theme.accent)
-                        .padding(.top, 40)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    media
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(asset.node.title).font(.headline)
-                        Text("\(asset.projectName) · \(asset.node.voice) · \(asset.node.emotion)")
-                            .font(.subheadline).foregroundColor(Theme.muted)
+                        HStack {
+                            Text(asset.title).font(.headline)
+                                .foregroundColor(.white)
+                            Spacer()
+                            Button {
+                                store.updateNode(
+                                    projectID: asset.projectID,
+                                    nodeID: asset.node.id) {
+                                    $0.favorite.toggle()
+                                }
+                            } label: {
+                                Image(systemName: liveNode.favorite
+                                      ? "star.fill" : "star")
+                                    .foregroundColor(liveNode.favorite
+                                                     ? .yellow
+                                                     : Theme.muted)
+                                    .font(.title3)
+                            }
+                        }
+                        infoRow("项目", asset.projectName)
+                        infoRow("节点", "\(asset.node.title)（\(asset.node.kind.label)）")
+                        infoRow("模型", modelText)
+                        infoRow("创建时间", asset.node.createdAt.formatted(
+                            date: .abbreviated, time: .shortened))
+                        if asset.node.kind == .image
+                            || asset.node.kind == .video {
+                            infoRow("画幅", asset.node.aspectRatio)
+                        }
                         if !asset.node.prompt.isEmpty {
+                            Text("提示词").font(.caption)
+                                .foregroundColor(Theme.muted)
                             Text(asset.node.prompt).font(.subheadline)
-                                .foregroundColor(Theme.muted).lineLimit(4)
+                                .foregroundColor(.white)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 12) {
-                        PrimaryButton(
-                            title: playback.playingKey == asset.node.id.uuidString
-                                ? "停止" : "播放",
-                            icon: playback.playingKey == asset.node.id.uuidString
-                                ? "stop.circle.fill" : "play.circle.fill") {
-                            playback.toggle(
-                                url: store.refsDir.appendingPathComponent(file),
-                                key: asset.node.id.uuidString)
-                        }
-                        ShareLink(item: store.refsDir.appendingPathComponent(file)) {
-                            Label("分享 / 保存", systemImage: "square.and.arrow.up")
-                                .fontWeight(.semibold)
-                                .frame(maxWidth: .infinity).padding(.vertical, 13)
-                                .background(Theme.card).foregroundColor(.white).cornerRadius(14)
-                        }
-                    }
-                } else if let s = asset.node.resultURL, let url = URL(string: s) {
-                    if asset.node.kind == .image {
-                        AsyncImage(url: url) { phase in
-                            if let image = phase.image {
-                                image.resizable().scaledToFit()
-                            } else { ProgressView() }
-                        }
-                        .frame(maxHeight: 520)
-                    } else {
-                        VideoPlayer(player: AVPlayer(url: url)).frame(height: 480)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(asset.node.title).font(.headline)
-                        Text("\(asset.projectName) · \(asset.node.aspectRatio)")
-                            .font(.subheadline).foregroundColor(Theme.muted)
-                        if !asset.node.prompt.isEmpty {
-                            Text(asset.node.prompt).font(.subheadline)
-                                .foregroundColor(Theme.muted).lineLimit(4)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 12) {
-                        PrimaryButton(title: "保存到相册", icon: "square.and.arrow.down",
-                                      busy: saving) { save(url: url) }
-                        ShareLink(item: url) {
-                            Label("分享", systemImage: "square.and.arrow.up")
-                                .fontWeight(.semibold)
-                                .frame(maxWidth: .infinity).padding(.vertical, 13)
-                                .background(Theme.card).foregroundColor(.white).cornerRadius(14)
-                        }
-                    }
+                    actions
                     if let notice {
-                        Text(notice).font(.subheadline).foregroundColor(Theme.accent)
+                        Text(notice).font(.subheadline)
+                            .foregroundColor(Theme.accent)
                     }
                 }
-                Spacer()
+                .padding(16)
             }
-            .padding(16)
             .background(Theme.bg)
             .navigationTitle(asset.node.kind.label)
             .navigationBarTitleDisplayMode(.inline)
@@ -207,27 +605,180 @@ struct AssetDetailView: View {
                     Button("完成") { dismiss() }
                 }
             }
+            .sheet(isPresented: $showMediaTools) {
+                MediaToolsView(projectID: asset.projectID,
+                               nodeID: asset.node.id)
+                    .environmentObject(store)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var media: some View {
+        if asset.node.kind == .audio, let file = asset.node.audioFile {
+            VStack(spacing: 14) {
+                Image(systemName: "waveform").font(.system(size: 64))
+                    .foregroundColor(Theme.accent)
+                Text("\(asset.node.voice) · \(asset.node.emotion)")
+                    .font(.subheadline).foregroundColor(Theme.muted)
+            }
+            .frame(maxWidth: .infinity).padding(.top, 24)
+        } else if let url = asset.displayURL(refsDir: store.refsDir) {
+            if asset.node.kind == .image {
+                AsyncImage(url: url) { phase in
+                    if let image = phase.image {
+                        image.resizable().scaledToFit()
+                    } else { ProgressView() }
+                }
+                .frame(maxWidth: .infinity, maxHeight: 460)
+                .cornerRadius(14)
+            } else {
+                VideoPlayer(player: AVPlayer(url: url))
+                    .frame(height: 440).cornerRadius(14)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        VStack(spacing: 10) {
+            if asset.node.kind == .audio, let file = asset.node.audioFile {
+                HStack(spacing: 12) {
+                    PrimaryButton(
+                        title: playback.playingKey
+                            == asset.node.id.uuidString ? "停止" : "播放",
+                        icon: playback.playingKey
+                            == asset.node.id.uuidString
+                            ? "stop.circle.fill" : "play.circle.fill") {
+                        playback.toggle(
+                            url: store.refsDir.appendingPathComponent(file),
+                            key: asset.node.id.uuidString)
+                    }
+                    ShareLink(item: store.refsDir
+                        .appendingPathComponent(file)) {
+                        shareLabel("分享 / 保存")
+                    }
+                }
+            } else if let url = asset.displayURL(refsDir: store.refsDir) {
+                HStack(spacing: 12) {
+                    PrimaryButton(title: "保存到相册",
+                                  icon: "square.and.arrow.down",
+                                  busy: saving) { save(url: url) }
+                    ShareLink(item: url) { shareLabel("分享") }
+                }
+            }
+            HStack(spacing: 12) {
+                Button {
+                    store.currentProjectID = asset.projectID
+                    store.requestCanvasFocus(ids: [asset.node.id])
+                    dismiss()
+                    openProject(asset.projectID)
+                } label: {
+                    Label("打开节点", systemImage: "square.grid.3x3")
+                        .fontWeight(.semibold)
+                        .frame(maxWidth: .infinity).padding(.vertical, 13)
+                        .background(Theme.card).foregroundColor(.white)
+                        .cornerRadius(14)
+                }
+                if asset.node.kind == .image
+                    || asset.node.kind == .video {
+                    Button { showMediaTools = true } label: {
+                        Label("媒体工具", systemImage: "wand.and.rays")
+                            .fontWeight(.semibold)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(Theme.card)
+                            .foregroundColor(.white).cornerRadius(14)
+                    }
+                }
+            }
+            HStack(spacing: 12) {
+                Button {
+                    UIPasteboard.general.string = asset.node.prompt
+                    notice = "提示词已复制"
+                } label: {
+                    Label("复制提示词", systemImage: "doc.on.doc")
+                        .font(.subheadline).foregroundColor(Theme.accent)
+                }
+                if asset.node.kind.isGeneratable {
+                    Button {
+                        store.generate(projectID: asset.projectID,
+                                       nodeID: asset.node.id)
+                        notice = "已开始重新生成（原结果进生成历史）"
+                    } label: {
+                        Label("重新生成", systemImage: "arrow.clockwise")
+                            .font(.subheadline)
+                            .foregroundColor(Theme.accent)
+                    }
+                }
+                if asset.node.kind == .image {
+                    Button {
+                        Task {
+                            if let card = await store.saveNodeAsSubject(
+                                projectID: asset.projectID,
+                                nodeID: asset.node.id) {
+                                notice = "已存为主体卡 @\(card.name)"
+                            } else {
+                                notice = "存主体卡失败：节点没有可用图片"
+                            }
+                        }
+                    } label: {
+                        Label("存为主体卡",
+                              systemImage: "person.crop.rectangle")
+                            .font(.subheadline)
+                            .foregroundColor(Theme.accent)
+                    }
+                }
+                Spacer()
+            }
+        }
+    }
+
+    private func shareLabel(_ text: String) -> some View {
+        Label(text, systemImage: "square.and.arrow.up")
+            .fontWeight(.semibold)
+            .frame(maxWidth: .infinity).padding(.vertical, 13)
+            .background(Theme.card).foregroundColor(.white)
+            .cornerRadius(14)
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(label).font(.caption).foregroundColor(Theme.muted)
+                .frame(width: 64, alignment: .leading)
+            Text(value).font(.subheadline).foregroundColor(.white)
+            Spacer()
         }
     }
 
     private func save(url: URL) {
-        saving = true; notice = nil
+        saving = true
+        notice = nil
         Task {
             do {
-                let (data, _) = try await URLSession.shared.data(from: url)
+                let data: Data
+                if url.isFileURL {
+                    data = try Data(contentsOf: url)
+                } else {
+                    data = try await URLSession.shared.data(from: url).0
+                }
                 if asset.node.kind == .image {
                     guard let image = UIImage(data: data) else {
                         throw APIError(message: "图片下载下来不是有效图片")
                     }
                     try await PHPhotoLibrary.shared().performChanges {
-                        PHAssetChangeRequest.creationRequestForAsset(from: image)
+                        PHAssetChangeRequest
+                            .creationRequestForAsset(from: image)
                     }
                 } else {
                     let tmp = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("beeftv-\(UUID().uuidString).mp4")
+                        .appendingPathComponent(
+                            "beeftv-\(UUID().uuidString).mp4")
                     try data.write(to: tmp)
                     try await PHPhotoLibrary.shared().performChanges {
-                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: tmp)
+                        PHAssetChangeRequest
+                            .creationRequestForAssetFromVideo(
+                                atFileURL: tmp)
                     }
                 }
                 notice = "已保存到相册"

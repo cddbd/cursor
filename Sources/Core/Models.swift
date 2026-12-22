@@ -1,7 +1,7 @@
 import Foundation
 
 enum NodeKind: String, Codable, CaseIterable {
-    case text, image, video, storyboard, audio, subject, markdown, group
+    case text, image, video, storyboard, audio, subject, markdown, group, director
 
     var label: String {
         switch self {
@@ -13,6 +13,7 @@ enum NodeKind: String, Codable, CaseIterable {
         case .subject: return "主体卡"
         case .markdown: return "Markdown"
         case .group: return "分组"
+        case .director: return "导演台"
         }
     }
     var icon: String {
@@ -25,6 +26,7 @@ enum NodeKind: String, Codable, CaseIterable {
         case .subject: return "person.crop.rectangle"
         case .markdown: return "doc.richtext"
         case .group: return "square.dashed"
+        case .director: return "cube.transparent"
         }
     }
     /// Only these kinds have a 生成 action (image / video / audio TTS).
@@ -75,6 +77,23 @@ struct CanvasNode: Identifiable, Codable, Equatable {
     var speed: Double = 1.0            // audio TTS speed 0.5-2
     var emotion: String = "自然"        // audio TTS emotion preset
     var audioFile: String? = nil       // audio result, filename in Documents/refs
+    // Phase 4 generation parameters (all defaulted; old projects.json
+    // decodes via the custom init below). Sanitized by ParamCompat.
+    var imageSize: String = "2K"       // 0.5K/1K/2K/4K/8K
+    var count: Int = 1                 // images per generation, 1-9
+    var seed: Int? = nil               // nil = random
+    var negativePrompt: String = ""
+    var referenceMode: String = "reference"  // none/reference/first_frame/last_frame/first_last/full
+    var lastFrameFile: String? = nil   // filename in Documents/refs
+    var cameraMove: String = ""        // 固定/推近/拉远/左摇/右摇/环绕/升降
+    var focalLength: String = ""       // free text, e.g. "35mm f/1.8"
+    var resultURLs: [String] = []      // extra results when count > 1
+    // Phase 5 fields (defaulted; old projects.json decodes below)
+    var favorite: Bool = false
+    var historyURLs: [String] = []     // previous primary results, newest last
+    var localResultFile: String? = nil // media-tool output, filename in Documents/refs; wins over resultURL for display
+    // Phase 7 director node: DirectorScene JSON (Director.swift).
+    var directorJSON: String = ""
 
     init(id: UUID = UUID(), kind: NodeKind, title: String,
          prompt: String = "", x: Double, y: Double,
@@ -87,7 +106,14 @@ struct CanvasNode: Identifiable, Codable, Equatable {
          groupID: UUID? = nil, collapsed: Bool = false,
          groupW: Double = 520, groupH: Double = 420,
          voice: String = "默认", speed: Double = 1.0,
-         emotion: String = "自然", audioFile: String? = nil) {
+         emotion: String = "自然", audioFile: String? = nil,
+         imageSize: String = "2K", count: Int = 1, seed: Int? = nil,
+         negativePrompt: String = "",
+         referenceMode: String = "reference",
+         lastFrameFile: String? = nil, cameraMove: String = "",
+         focalLength: String = "", resultURLs: [String] = [],
+         favorite: Bool = false, historyURLs: [String] = [],
+         localResultFile: String? = nil, directorJSON: String = "") {
         self.id = id; self.kind = kind; self.title = title
         self.prompt = prompt; self.x = x; self.y = y
         self.aspectRatio = aspectRatio; self.duration = duration
@@ -100,6 +126,19 @@ struct CanvasNode: Identifiable, Codable, Equatable {
         self.groupW = groupW; self.groupH = groupH
         self.voice = voice; self.speed = speed
         self.emotion = emotion; self.audioFile = audioFile
+        self.imageSize = ParamCompat.sanitizeImageSize(imageSize)
+        self.count = ParamCompat.clampCount(count)
+        self.seed = seed
+        self.negativePrompt = negativePrompt
+        self.referenceMode = ParamCompat.sanitizeReferenceMode(referenceMode)
+        self.lastFrameFile = lastFrameFile
+        self.cameraMove = ParamCompat.sanitizeCameraMove(cameraMove)
+        self.focalLength = focalLength
+        self.resultURLs = resultURLs
+        self.favorite = favorite
+        self.historyURLs = historyURLs
+        self.localResultFile = localResultFile
+        self.directorJSON = directorJSON
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -107,7 +146,10 @@ struct CanvasNode: Identifiable, Codable, Equatable {
         case generateAudio, status, progress, resultURL, errorMessage
         case referenceFile, createdAt, shots, scriptText, subjectID
         case groupID, collapsed, groupW, groupH, voice, speed, emotion
-        case audioFile
+        case audioFile, imageSize, count, seed, negativePrompt
+        case referenceMode, lastFrameFile, cameraMove, focalLength
+        case resultURLs, favorite, historyURLs, localResultFile
+        case directorJSON
     }
 
     /// decodeIfPresent for every field so 1.1.0 projects.json (which has
@@ -141,6 +183,37 @@ struct CanvasNode: Identifiable, Codable, Equatable {
         speed = (try? c.decodeIfPresent(Double.self, forKey: .speed)) ?? nil ?? 1.0
         emotion = (try? c.decodeIfPresent(String.self, forKey: .emotion)) ?? nil ?? "自然"
         audioFile = (try? c.decodeIfPresent(String.self, forKey: .audioFile)) ?? nil
+        imageSize = ParamCompat.sanitizeImageSize(
+            (try? c.decodeIfPresent(String.self, forKey: .imageSize)) ?? nil ?? "2K")
+        count = ParamCompat.clampCount(
+            (try? c.decodeIfPresent(Int.self, forKey: .count)) ?? nil ?? 1)
+        seed = (try? c.decodeIfPresent(Int.self, forKey: .seed)) ?? nil
+        negativePrompt = (try? c.decodeIfPresent(String.self, forKey: .negativePrompt)) ?? nil ?? ""
+        referenceMode = ParamCompat.sanitizeReferenceMode(
+            (try? c.decodeIfPresent(String.self, forKey: .referenceMode)) ?? nil ?? "reference")
+        lastFrameFile = (try? c.decodeIfPresent(String.self, forKey: .lastFrameFile)) ?? nil
+        cameraMove = ParamCompat.sanitizeCameraMove(
+            (try? c.decodeIfPresent(String.self, forKey: .cameraMove)) ?? nil ?? "")
+        focalLength = (try? c.decodeIfPresent(String.self, forKey: .focalLength)) ?? nil ?? ""
+        resultURLs = (try? c.decodeIfPresent([String].self, forKey: .resultURLs)) ?? nil ?? []
+        favorite = (try? c.decodeIfPresent(Bool.self, forKey: .favorite)) ?? nil ?? false
+        historyURLs = (try? c.decodeIfPresent([String].self, forKey: .historyURLs)) ?? nil ?? []
+        localResultFile = (try? c.decodeIfPresent(String.self, forKey: .localResultFile)) ?? nil
+        directorJSON = (try? c.decodeIfPresent(String.self, forKey: .directorJSON)) ?? nil ?? ""
+    }
+
+    var hasResult: Bool {
+        localResultFile != nil || resultURL != nil || audioFile != nil
+    }
+
+    /// Every generated result URL (primary first, extras after).
+    var allResultURLs: [String] {
+        var urls: [String] = []
+        if let resultURL, !resultURL.isEmpty { urls.append(resultURL) }
+        for u in resultURLs where !u.isEmpty && !urls.contains(u) {
+            urls.append(u)
+        }
+        return urls
     }
 }
 
@@ -221,5 +294,6 @@ struct ChatMessage: Identifiable, Equatable {
 }
 
 enum AspectOption {
-    static let all = ["9:16", "16:9", "1:1", "4:3", "3:4", "21:9"]
+    /// Phase 4 extended set; single source of truth in ParamCompat.
+    static let all = ParamCompat.aspectOptions
 }

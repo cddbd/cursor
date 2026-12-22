@@ -47,12 +47,43 @@ struct RootView: View {
             }
             .tabItem { Label("项目", systemImage: "folder") }.tag(1)
 
-            AssetsView()
+            AssetsView(openProject: { id in
+                store.currentProjectID = id
+                projectPath = [id]
+                tab = 1
+            })
                 .tabItem { Label("资产", systemImage: "photo.on.rectangle.angled") }.tag(2)
             SettingsView()
                 .tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(3)
         }
         .background(Theme.bg)
+        .onChange(of: store.pendingAssistantInput) { pending in
+            // 案例「让 Agent 照着做」from any tab: land on the
+            // assistant composer (AssistantView consumes the text).
+            if pending != nil {
+                assistantPath = []
+                tab = 0
+            }
+        }
+        .onChange(of: store.pendingOpenProjectID) { projectID in
+            // 导入同款画布 / 应用工作流 from a tab without a path.
+            if let projectID {
+                store.currentProjectID = projectID
+                projectPath = [projectID]
+                tab = 1
+                store.pendingOpenProjectID = nil
+            }
+        }
+        .sheet(item: Binding(
+            get: { store.pendingShareURL.map { ShareItem(url: $0) } },
+            set: { if $0 == nil { store.pendingShareURL = nil } })) { item in
+            ShareSheet(items: [item.url])
+        }
+    }
+
+    private struct ShareItem: Identifiable {
+        var url: URL
+        var id: String { url.absoluteString }
     }
 
     private func goAssistant() {

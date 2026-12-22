@@ -34,6 +34,16 @@ struct ToolExecutionResult {
     var batchProjectID: UUID? = nil        // set by batch_generate
     var batchNodeIDs: [UUID] = []
     var exportProjectID: UUID? = nil       // set by export_timeline
+    var packageProjectID: UUID? = nil      // set by export_project (share sheet)
+    var subjectSaveProjectID: UUID? = nil  // set by save_to_subject
+    var subjectSaveNodeID: UUID? = nil
+    var appliedSkillID: String? = nil      // set by apply_skill
+    var skillCleared: Bool = false         // set by apply_skill clear
+    var workflowRunProjectID: UUID? = nil  // set by run_workflow
+    var workflowRunNodeIDs: [UUID] = []
+    var mcpServerName: String? = nil       // set by mcp_call (async)
+    var mcpToolName: String? = nil
+    var mcpArgumentsJSON: String? = nil
 }
 
 // MARK: - Tool registry
@@ -46,14 +56,19 @@ enum AgentTools {
                            "update_shot", "create_subject", "batch_generate",
                            "inspect_timeline", "add_to_timeline",
                            "timeline_rough_cut", "export_timeline",
-                           "quote_estimate"]
+                           "quote_estimate", "export_project",
+                           "set_favorite", "save_to_subject",
+                           "list_skills", "apply_skill",
+                           "apply_workflow", "run_workflow",
+                           "create_director", "mcp_call"]
 
     /// Tools that spend generation quota or destroy work: they need the
     /// confirm gate (plan confirmation authorizes them for that plan;
     /// ad-hoc requests show an inline confirm card first).
     static let gatedNames: Set<String> = ["generate_image", "generate_video",
                                           "delete_node", "batch_generate",
-                                          "export_timeline"]
+                                          "export_timeline", "run_workflow",
+                                          "mcp_call"]
     static func isGated(_ name: String) -> Bool { gatedNames.contains(name) }
 
     static func label(for name: String) -> String {
@@ -77,6 +92,15 @@ enum AgentTools {
         case "add_to_timeline": return "加入时间线"
         case "timeline_rough_cut": return "一键粗剪"
         case "export_timeline": return "导出成片"
+        case "export_project": return "导出工程包"
+        case "set_favorite": return "收藏"
+        case "save_to_subject": return "存为主体卡"
+        case "list_skills": return "查看技能"
+        case "apply_skill": return "应用技能"
+        case "apply_workflow": return "应用工作流"
+        case "run_workflow": return "运行工作流"
+        case "create_director": return "新建导演台"
+        case "mcp_call": return "调用外部 MCP"
         default: return name
         }
     }
@@ -102,6 +126,15 @@ enum AgentTools {
         case "add_to_timeline": return "plus.rectangle.on.rectangle"
         case "timeline_rough_cut": return "scissors"
         case "export_timeline": return "film.stack"
+        case "export_project": return "shippingbox"
+        case "set_favorite": return "star"
+        case "save_to_subject": return "person.crop.rectangle.badge.plus"
+        case "list_skills": return "graduationcap"
+        case "apply_skill": return "wand.and.stars"
+        case "apply_workflow": return "square.stack.3d.up"
+        case "run_workflow": return "play.circle"
+        case "create_director": return "cube.transparent"
+        case "mcp_call": return "puzzlepiece.extension"
         default: return "wrench.and.screwdriver"
         }
     }
@@ -135,15 +168,27 @@ enum AgentTools {
                  ["kind": str("节点类型：text / image / video"),
                   "title": str("节点标题，如「镜头1 首帧」「镜头1 视频」"),
                   "prompt": str("提示词：图片写画面（人物/场景/光线/构图），视频写镜头运动与动作、声音"),
-                  "aspect_ratio": str("画幅：9:16 / 16:9 / 1:1 / 4:3 / 3:4 / 21:9，默认 9:16"),
-                  "duration": int("视频时长秒，4-15，默认 6")],
+                  "aspect_ratio": str("画幅：9:16 / 16:9 / 1:1 / 4:3 / 3:4 / 21:9 / 2:3 / 3:2 / 4:5 / 5:4，默认 9:16"),
+                  "duration": int("视频时长秒，4-15，默认 6"),
+                  "image_size": str("图片尺寸档位：0.5K / 1K / 2K / 4K / 8K，默认 2K"),
+                  "count": int("一次生成图片张数，1-9，默认 1"),
+                  "seed": int("随机种子（可选，固定后可复现）"),
+                  "negative_prompt": str("负面提示词（可选）"),
+                  "reference_mode": str("参考模式：none / reference / first_frame / last_frame / first_last / full，默认 reference"),
+                  "camera_move": str("视频运镜：固定 / 推近 / 拉远 / 左摇 / 右摇 / 环绕 / 升降（可选）")],
                  required: ["kind", "title", "prompt"]),
-            tool("update_node", "修改已有节点的标题/提示词/画幅/时长，只传要改的字段。",
+            tool("update_node", "修改已有节点的标题/提示词/画幅/时长/生成参数，只传要改的字段。",
                  ["node": nodeRef,
                   "title": str("新标题"),
                   "prompt": str("新提示词"),
                   "aspect_ratio": str("新画幅"),
-                  "duration": int("新时长秒，4-15")],
+                  "duration": int("新时长秒，4-15"),
+                  "image_size": str("图片尺寸档位：0.5K / 1K / 2K / 4K / 8K"),
+                  "count": int("一次生成图片张数，1-9"),
+                  "seed": int("随机种子"),
+                  "negative_prompt": str("负面提示词"),
+                  "reference_mode": str("参考模式：none / reference / first_frame / last_frame / first_last / full"),
+                  "camera_move": str("视频运镜：固定 / 推近 / 拉远 / 左摇 / 右摇 / 环绕 / 升降")],
                  required: ["node"]),
             tool("connect_nodes", "把两个节点连起来（上游结果喂给下游，如首帧图→视频）。",
                  ["from": nodeRef, "to": nodeRef], required: ["from", "to"]),
@@ -210,10 +255,57 @@ enum AgentTools {
                  "把时间线导出成 MP4 成片（异步，进度和分享在时间线页面）。时间线为空时先 timeline_rough_cut。",
                  [:]),
             tool("quote_estimate",
-                 "估算生成成本与耗时（估算值，非实际计费）。不传数量时按当前项目未生成的图片/视频节点数估算。",
+                 "按当前渠道的价格表估算生成成本与耗时（渠道未设单价时给 token/耗时估算并单列未计价项；估算值，非实际账单）。不传数量时按当前项目未生成的图片/视频节点数估算。用户问价格/多少钱/渠道模型时用它。",
                  ["images": int("要生成的图片张数"),
                   "videos": int("要生成的视频条数"),
                   "avg_video_seconds": int("平均每条视频时长秒，默认 6")]),
+            tool("export_project",
+                 "把当前项目导出成工程包（.zip，含节点/主体卡/时间线/本地素材），弹出系统分享面板让用户保存或发送。导入工程包在「项目」页点导入按钮（需要用户选文件，你不能代选）。",
+                 [:]),
+            tool("set_favorite",
+                 "收藏/取消收藏一个节点（资产库可按收藏筛选）。不传 favorite 时切换当前状态。",
+                 ["node": nodeRef,
+                  "favorite": ["type": "boolean",
+                               "description": "true 收藏 / false 取消收藏（可选）"] as [String: Any]],
+                 required: ["node"]),
+            tool("save_to_subject",
+                 "把一个已有图片结果的图片节点存为主体卡（角色参考图 + 设定），之后提示词里 @节点标题 引用。节点还没有图片时先生成。",
+                 ["node": nodeRef], required: ["node"]),
+            tool("list_skills",
+                 "查看可用技能（画布方法/导演风格/模型提示词/爆款复刻/制作流程）和工作流模板、案例库概览。用户问技能、工作流、模板、案例时先用它，不要编造名字。",
+                 ["category": str("只看某个分类（可选），如 导演风格")]),
+            tool("apply_skill",
+                 "把一个技能设为当前技能，之后你的方案和提示词按它的方法工作（下一条消息起生效）。clear=true 时取消当前技能。",
+                 ["skill": str("技能名或 id，如「电影感」「钩子结构」"),
+                  "clear": ["type": "boolean",
+                            "description": "true 时取消当前技能（忽略 skill）"] as [String: Any]]),
+            tool("apply_workflow",
+                 "把一个工作流模板套用到画布：整组节点+连线一次建好（不触发生成）。默认套到当前项目下方，new_project=true 时新建项目再套。",
+                 ["workflow": str("工作流名或 id，如「爆款复刻」「首帧→视频标准链」"),
+                  "new_project": ["type": "boolean",
+                                  "description": "true 时新建项目（默认 false）"] as [String: Any],
+                  "project_name": str("new_project 时的项目名（可选）")],
+                 required: ["workflow"]),
+            tool("run_workflow",
+                 "运行工作流：按连线拓扑分批生成（无连线并行，上游失败跳过下游）。group 传分组节点标题只跑该组；nodes 传节点标题数组只跑这些；都不传跑当前项目全部可生成节点。异步执行，画布上看进度。",
+                 ["group": str("分组节点标题或短 id（可选）"),
+                  "nodes": ["type": "array",
+                            "description": "节点标题数组（可选）",
+                            "items": ["type": "string"]] as [String: Any]]),
+            tool("create_director",
+                 "新建 3D 导演台节点：选片场模板、放角色、预置全景/中景机位，用户在节点里摆位调机位后可导出首帧参考图和分镜表。需要先定站位/构图再生成时用它。",
+                 ["title": str("节点标题，如「导演台 · 客厅对峙」"),
+                  "template": str("片场模板：客厅 / 办公室 / 街道 / 教室 / 咖啡馆 / 舞台 / 空场，默认客厅"),
+                  "characters": ["type": "array",
+                                 "description": "角色名数组，如 [\"少年\", \"陌生人\"]",
+                                 "items": ["type": "string"]] as [String: Any]]),
+            tool("mcp_call",
+                 "调用用户已配置的外部 MCP 服务器工具（在「我的 → MCP」里配置）。只有用户明确要求用外部工具时才调用；没配置会报错，不要编造服务器名。",
+                 ["server": str("MCP 服务器名（用户配置的名字）"),
+                  "tool": str("工具名"),
+                  "arguments": ["type": "object",
+                                "description": "工具参数对象"] as [String: Any]],
+                 required: ["server", "tool"]),
         ]
     }
 
@@ -345,6 +437,18 @@ struct QuoteEstimate: Equatable {
 struct AgentWorkspace {
     var projects: [Project]
     var currentProjectID: UUID?
+    /// Active channel for pricing / channel questions (Phase 4).
+    /// Optional so pure-logic tests can run without one.
+    var channel: ModelChannel? = nil
+    /// Phase 6 skills / workflows. Defaults are the builtin
+    /// catalogs; AppStore passes merged custom state and reads
+    /// activeSkillID back after apply_skill.
+    var skills: [SkillDef] = SkillCatalog.builtin
+    var workflows: [WorkflowTemplate] = WorkflowCatalog.builtin
+    var activeSkillID: String? = nil
+    /// Phase 7 external MCP servers the user configured (names only;
+    /// the actual call is async and runs in AgentRunner).
+    var mcpServerNames: [String] = []
 
     var currentIndex: Int? {
         if let id = currentProjectID,
@@ -389,7 +493,7 @@ struct AgentWorkspace {
         let sameKind = project.nodes.filter { $0.kind == kind }.count
         let x: Double
         switch kind {
-        case .image, .storyboard, .group: x = 40
+        case .image, .storyboard, .group, .director: x = 40
         case .video: x = 300
         case .text, .markdown, .subject: x = 560
         case .audio: x = 820
@@ -410,7 +514,9 @@ struct AgentWorkspace {
             "status": n.status.rawValue, "aspect_ratio": n.aspectRatio,
             "duration": n.duration,
             "prompt": String(n.prompt.prefix(160)),
-            "has_result": n.resultURL != nil || n.audioFile != nil]
+            "has_result": n.hasResult,
+            "favorite": n.favorite,
+            "history_count": n.historyURLs.count]
         if n.kind == .storyboard {
             d["shots"] = n.shots.map { shot in
                 ["no": shot.no, "visual": String(shot.visual.prefix(80)),
@@ -425,6 +531,25 @@ struct AgentWorkspace {
         if n.kind == .audio {
             d["voice"] = n.voice; d["emotion"] = n.emotion
             d["has_audio"] = n.audioFile != nil
+        }
+        if n.kind == .director {
+            let scene = DirectorScene.from(json: n.directorJSON)
+            d["director"] = [
+                "template": scene.template,
+                "characters": scene.characters.map { $0.name },
+                "props": scene.props.count,
+                "cameras": scene.cameras.map {
+                    "\($0.name)(\($0.shotType))" },
+                "duration": scene.duration,
+            ] as [String: Any]
+        }
+        if n.kind == .image || n.kind == .video {
+            d["image_size"] = n.imageSize
+            d["count"] = n.count
+            d["reference_mode"] = n.referenceMode
+            if let seed = n.seed { d["seed"] = seed }
+            if !n.cameraMove.isEmpty { d["camera_move"] = n.cameraMove }
+            d["result_count"] = n.allResultURLs.count
         }
         return d
     }
@@ -461,7 +586,16 @@ struct AgentWorkspace {
                   genNode: UUID? = nil, plan: [PlanStep]? = nil,
                   batchProject: UUID? = nil,
                   batchNodes: [UUID] = [],
-                  exportProject: UUID? = nil) -> ToolExecutionResult {
+                  exportProject: UUID? = nil,
+                  packageProject: UUID? = nil,
+                  subjectSaveNode: UUID? = nil,
+                  appliedSkill: String? = nil,
+                  skillCleared: Bool = false,
+                  workflowRunProject: UUID? = nil,
+                  workflowRunNodes: [UUID] = [],
+                  mcpServer: String? = nil,
+                  mcpTool: String? = nil,
+                  mcpArguments: String? = nil) -> ToolExecutionResult {
             var p = payload; p["ok"] = true
             return ToolExecutionResult(
                 callID: call.id, name: call.name, ok: true, summary: summary,
@@ -469,7 +603,18 @@ struct AgentWorkspace {
                 createdProjectID: created, generationProjectID: genProject,
                 generationNodeID: genNode, planSteps: plan,
                 batchProjectID: batchProject, batchNodeIDs: batchNodes,
-                exportProjectID: exportProject)
+                exportProjectID: exportProject,
+                packageProjectID: packageProject,
+                subjectSaveProjectID: subjectSaveNode != nil
+                    ? projects[currentIndex ?? 0].id : nil,
+                subjectSaveNodeID: subjectSaveNode,
+                appliedSkillID: appliedSkill,
+                skillCleared: skillCleared,
+                workflowRunProjectID: workflowRunProject,
+                workflowRunNodeIDs: workflowRunNodes,
+                mcpServerName: mcpServer,
+                mcpToolName: mcpTool,
+                mcpArgumentsJSON: mcpArguments)
         }
 
         switch call.name {
@@ -481,8 +626,23 @@ struct AgentWorkspace {
                       let t = p.nodes.first(where: { $0.id == c.to }) else { return nil }
                 return "\(f.title) → \(t.title)"
             }
+            let channelDict: [String: Any]
+            if let ch = channel {
+                channelDict = ["name": ch.name,
+                               "protocol": ch.protocolKind,
+                               "text_model": ch.textModel,
+                               "image_model": ch.imageModel,
+                               "video_model": ch.videoModel,
+                               "audio_model": ch.audioModel,
+                               "priced_kinds": Array(Set(
+                                   ch.prices.filter { $0.unitPrice > 0 }
+                                       .map { $0.kind })).sorted()]
+            } else {
+                channelDict = ["name": "未配置"]
+            }
             return done("项目「\(p.name)」共 \(p.nodes.count) 个节点、\(conns.count) 条连线、\(p.subjects.count) 个主体",
                         ["project": p.name,
+                         "channel": channelDict,
                          "nodes": p.nodes.map { nodeDict($0) },
                          "connections": conns,
                          "subjects": p.subjects.map { card in
@@ -508,7 +668,7 @@ struct AgentWorkspace {
             let i = try requireCurrent()
             let kindRaw = try AgentTools.reqString(args, "kind").lowercased()
             guard let kind = NodeKind(rawValue: kindRaw) else {
-                throw AgentTools.ArgError(message: "kind 必须是 text / image / video / storyboard / audio / subject / markdown / group，收到「\(kindRaw)」")
+                throw AgentTools.ArgError(message: "kind 必须是 text / image / video / storyboard / audio / subject / markdown / group / director，收到「\(kindRaw)」")
             }
             let title = try AgentTools.reqString(args, "title")
             let prompt: String
@@ -522,9 +682,21 @@ struct AgentWorkspace {
                     ?? AgentTools.optString(args, "aspect"))
             let duration = AgentTools.clampedDuration(AgentTools.optInt(args, "duration"))
             let pos = Self.nextPosition(kind: kind, in: projects[i])
-            let node = CanvasNode(kind: kind, title: title, prompt: prompt,
-                                  x: Double(pos.x), y: Double(pos.y),
-                                  aspectRatio: aspect, duration: duration)
+            let node = CanvasNode(
+                kind: kind, title: title, prompt: prompt,
+                x: Double(pos.x), y: Double(pos.y),
+                aspectRatio: aspect, duration: duration,
+                imageSize: AgentTools.optString(args, "image_size") ?? "2K",
+                count: AgentTools.optInt(args, "count") ?? 1,
+                seed: AgentTools.optInt(args, "seed"),
+                negativePrompt: AgentTools.optString(args, "negative_prompt") ?? "",
+                referenceMode: AgentTools.optString(args, "reference_mode")
+                    ?? "reference",
+                cameraMove: AgentTools.optString(args, "camera_move") ?? "",
+                directorJSON: kind == .director
+                    ? DirectorScene.make(template: "客厅",
+                                         characterNames: []).jsonString()
+                    : "")
             projects[i].nodes.append(node)
             projects[i].updatedAt = Date()
             return done("已建\(kind.label)节点「\(title)」",
@@ -555,8 +727,35 @@ struct AgentWorkspace {
                 projects[i].nodes[ni].duration = AgentTools.clampedDuration(v)
                 changed.append("时长")
             }
+            if let v = AgentTools.optString(args, "image_size") {
+                projects[i].nodes[ni].imageSize =
+                    ParamCompat.sanitizeImageSize(v)
+                changed.append("尺寸")
+            }
+            if let v = AgentTools.optInt(args, "count") {
+                projects[i].nodes[ni].count = ParamCompat.clampCount(v)
+                changed.append("数量")
+            }
+            if let v = AgentTools.optInt(args, "seed") {
+                projects[i].nodes[ni].seed = v
+                changed.append("种子")
+            }
+            if let v = args["negative_prompt"] as? String {
+                projects[i].nodes[ni].negativePrompt = v
+                changed.append("负面提示词")
+            }
+            if let v = AgentTools.optString(args, "reference_mode") {
+                projects[i].nodes[ni].referenceMode =
+                    ParamCompat.sanitizeReferenceMode(v)
+                changed.append("参考模式")
+            }
+            if let v = AgentTools.optString(args, "camera_move") {
+                projects[i].nodes[ni].cameraMove =
+                    ParamCompat.sanitizeCameraMove(v)
+                changed.append("运镜")
+            }
             guard !changed.isEmpty else {
-                throw AgentTools.ArgError(message: "update_node 没带要改的字段（title/prompt/aspect_ratio/duration）")
+                throw AgentTools.ArgError(message: "update_node 没带要改的字段（title/prompt/aspect_ratio/duration/image_size/count/seed/negative_prompt/reference_mode/camera_move）")
             }
             projects[i].updatedAt = Date()
             let updated = projects[i].nodes[ni]
@@ -660,20 +859,49 @@ struct AgentWorkspace {
         case "quote_estimate":
             var images = AgentTools.optInt(args, "images")
             var videos = AgentTools.optInt(args, "videos")
+            var derivedAvg: Int? = nil
             if images == nil && videos == nil, let i = currentIndex {
-                images = projects[i].nodes.filter { $0.kind == .image && $0.status != .done }.count
-                videos = projects[i].nodes.filter { $0.kind == .video && $0.status != .done }.count
+                let pendingImages = projects[i].nodes.filter {
+                    $0.kind == .image && $0.status != .done
+                }
+                let pendingVideos = projects[i].nodes.filter {
+                    $0.kind == .video && $0.status != .done
+                }
+                // count>1 nodes generate multiple images each.
+                images = pendingImages.reduce(0) {
+                    $0 + ParamCompat.clampCount($1.count)
+                }
+                videos = pendingVideos.count
+                if !pendingVideos.isEmpty {
+                    derivedAvg = pendingVideos.reduce(0) { $0 + $1.duration }
+                        / pendingVideos.count
+                }
             }
             let quote = QuoteEstimate(
                 images: max(0, images ?? 0), videos: max(0, videos ?? 0),
                 avgVideoSeconds: AgentTools.clampedDuration(
-                    AgentTools.optInt(args, "avg_video_seconds")))
-            return done(quote.summary,
-                        ["images": quote.images, "videos": quote.videos,
-                         "avg_video_seconds": quote.avgVideoSeconds,
-                         "estimated_seconds": quote.estimatedSeconds,
-                         "estimated_tokens": quote.estimatedTokens,
-                         "note": "估算值，非实际计费"])
+                    AgentTools.optInt(args, "avg_video_seconds") ?? derivedAvg))
+            let priced = Pricing.estimate(
+                images: quote.images, videos: quote.videos,
+                avgSeconds: quote.avgVideoSeconds, channel: channel)
+            var summary = Pricing.summary(
+                images: quote.images, videos: quote.videos,
+                avgSeconds: quote.avgVideoSeconds, channel: channel)
+            summary += "\n约 \(quote.estimatedSeconds) 秒、约 \(quote.estimatedTokens) tokens（耗时/token 为估算）"
+            var payload: [String: Any] = [
+                "images": quote.images, "videos": quote.videos,
+                "avg_video_seconds": quote.avgVideoSeconds,
+                "estimated_seconds": quote.estimatedSeconds,
+                "estimated_tokens": quote.estimatedTokens,
+                "channel": channel?.name ?? "未配置",
+                "currency": priced.currency,
+                "lines": priced.lines,
+                "unknown": priced.unknown,
+                "note": "按渠道单价估算，非实际账单；unknown 为未设单价、未计入合计的项"]
+            if let amount = priced.amount {
+                payload["estimated_amount"] = amount
+            }
+            return done(summary, payload)
 
         case "create_storyboard":
             let i = try requireCurrent()
@@ -921,6 +1149,267 @@ struct AgentWorkspace {
                         ["duration": doc.duration, "clip_count": doc.clipCount,
                          "note": "异步导出已触发，不要声称已经导出完成"],
                         exportProject: projects[i].id)
+
+        case "export_project":
+            let i = try requireCurrent()
+            let project = projects[i]
+            let assets = ProjectPackage.referencedFiles(project).count
+            return done("工程包已打包（\(project.nodes.count) 个节点、\(assets) 个本地素材），分享面板已弹出，选保存位置即可",
+                        ["project": project.name,
+                         "nodes": project.nodes.count,
+                         "subjects": project.subjects.count,
+                         "local_assets": assets,
+                         "format": "zip（project.json + assets/ + 桌面 projects.json）",
+                         "note": "分享面板已弹出，等用户选择保存/发送，不要声称已经保存好"],
+                        packageProject: project.id)
+
+        case "set_favorite":
+            let i = try requireCurrent()
+            let node = try resolveNode(
+                try AgentTools.reqString(args, "node"), in: projects[i])
+            guard let ni = projects[i].nodes.firstIndex(
+                where: { $0.id == node.id })
+            else { throw AgentTools.ArgError(message: "节点不存在") }
+            let target: Bool
+            if args["favorite"] != nil {
+                target = AgentTools.optBool(args, "favorite")
+            } else {
+                target = !projects[i].nodes[ni].favorite
+            }
+            projects[i].nodes[ni].favorite = target
+            projects[i].updatedAt = Date()
+            return done(target ? "已收藏「\(node.title)」"
+                               : "已取消收藏「\(node.title)」",
+                        ["node": node.title, "favorite": target])
+
+        case "save_to_subject":
+            let i = try requireCurrent()
+            let node = try resolveNode(
+                try AgentTools.reqString(args, "node"), in: projects[i])
+            guard node.kind == .image else {
+                throw AgentTools.ArgError(
+                    message: "「\(node.title)」是\(node.kind.label)节点，只有图片节点能存为主体卡")
+            }
+            guard node.hasResult || node.referenceFile != nil else {
+                throw AgentTools.ArgError(
+                    message: "「\(node.title)」还没有图片，先生成或上传参考图再存为主体卡")
+            }
+            if projects[i].subjects.contains(where: {
+                $0.name == node.title
+            }) {
+                throw AgentTools.ArgError(
+                    message: "主体「\(node.title)」已经存在，提示词里直接 @\(node.title) 引用")
+            }
+            return done("正在把「\(node.title)」存为主体卡，之后提示词里 @\(node.title) 引用",
+                        ["node": node.title,
+                         "note": "异步保存参考图并建卡，不要声称已经完成"],
+                        subjectSaveNode: node.id)
+
+        case "list_skills":
+            let category = AgentTools.optString(args, "category")
+            let shown = skills.filter {
+                category == nil || $0.category == category
+            }
+            guard !shown.isEmpty else {
+                throw AgentTools.ArgError(
+                    message: "没有「\(category ?? "")」分类的技能，可选分类：\(SkillCatalog.categories.joined(separator: "、"))、自定义")
+            }
+            let activeName = skills.first(where: {
+                $0.id == activeSkillID
+            })?.name
+            return done("共 \(skills.count) 个技能、\(workflows.count) 个工作流模板、\(CaseCatalog.builtin.count) 个案例"
+                        + (activeName.map { "，当前技能「\($0)」" } ?? "，未设当前技能"),
+                        ["skills": shown.map { skill in
+                            ["id": skill.id, "name": skill.name,
+                             "category": skill.category,
+                             "desc": skill.desc,
+                             "enabled": skill.enabled,
+                             "active": skill.id == activeSkillID,
+                             "builtin": skill.builtin] as [String: Any]
+                         },
+                         "workflows": workflows.map { wf in
+                            ["id": wf.id, "name": wf.name,
+                             "category": wf.category, "desc": wf.desc,
+                             "nodes": wf.nodes.count,
+                             "builtin": wf.builtin] as [String: Any]
+                         },
+                         "cases": CaseCatalog.builtin.map { item in
+                            ["name": item.name, "category": item.category,
+                             "desc": item.desc] as [String: Any]
+                         },
+                         "active_skill": activeName ?? "",
+                         "note": "apply_skill 设当前技能，apply_workflow 套模板到画布；案例在助手页「案例库」里点「让 Agent 照着做」或「导入同款画布」"])
+
+        case "apply_skill":
+            if AgentTools.optBool(args, "clear") {
+                activeSkillID = nil
+                return done("已取消当前技能",
+                            ["active_skill": "",
+                             "note": "下一条消息起不再附带技能提示词"],
+                            skillCleared: true)
+            }
+            let ref = try AgentTools.reqString(args, "skill")
+            guard let skill = SkillStore.find(ref, in: skills) else {
+                throw AgentTools.ArgError(
+                    message: "找不到技能「\(ref)」。可用：\(skills.map { $0.name }.joined(separator: "、"))")
+            }
+            activeSkillID = skill.id
+            return done("已设当前技能「\(skill.name)」（\(skill.category)），下一条消息起按它的方法工作",
+                        ["skill": skill.name, "category": skill.category,
+                         "desc": skill.desc,
+                         "note": "技能提示词从下一条消息起附带，不要声称本轮已经按它执行"],
+                        appliedSkill: skill.id)
+
+        case "apply_workflow":
+            let ref = try AgentTools.reqString(args, "workflow")
+            guard let template = SkillStore.findWorkflow(
+                ref, in: workflows) else {
+                throw AgentTools.ArgError(
+                    message: "找不到工作流「\(ref)」。可用：\(workflows.map { $0.name }.joined(separator: "、"))")
+            }
+            let targetIndex: Int
+            var createdID: UUID? = nil
+            if AgentTools.optBool(args, "new_project") {
+                let name = AgentTools.optString(args, "project_name")
+                    ?? template.name
+                let project = Project(name: name)
+                projects.insert(project, at: 0)
+                currentProjectID = project.id
+                createdID = project.id
+                targetIndex = 0
+            } else {
+                targetIndex = try requireCurrent()
+            }
+            let existing = projects[targetIndex]
+            let ox = existing.nodes.map { $0.x }.min() ?? 40
+            let oy = existing.nodes.isEmpty
+                ? 60 : (existing.nodes.map { $0.y }.max() ?? 0) + 340
+            let (group, members, conns) = template.instantiate(
+                offsetX: ox, offsetY: oy)
+            var nodes = members
+            let newCards = SkillStore.linkSubjects(
+                nodes: &nodes, existing: existing.subjects)
+            projects[targetIndex].subjects.append(contentsOf: newCards)
+            projects[targetIndex].nodes.append(group)
+            projects[targetIndex].nodes.append(contentsOf: nodes)
+            projects[targetIndex].connections.append(contentsOf: conns)
+            projects[targetIndex].updatedAt = Date()
+            return done("已把工作流「\(template.name)」套进项目「\(projects[targetIndex].name)」：\(nodes.count) 个节点成组，改好提示词后可运行分组或逐个生成",
+                        ["workflow": template.name,
+                         "project": projects[targetIndex].name,
+                         "group": group.title,
+                         "nodes": nodes.map { $0.title },
+                         "note": "只建了节点没有触发生成；用户确认后用 run_workflow 运行整组"],
+                        created: createdID)
+
+        case "run_workflow":
+            let i = try requireCurrent()
+            let project = projects[i]
+            var memberIDs: Set<UUID> = []
+            if let groupRef = AgentTools.optString(args, "group") {
+                let group = try resolveNode(groupRef, in: project)
+                guard group.kind == .group else {
+                    throw AgentTools.ArgError(
+                        message: "「\(group.title)」不是分组节点，run_workflow 的 group 要传分组标题，或用 nodes 传节点列表")
+                }
+                memberIDs = Set(project.nodes
+                    .filter { $0.groupID == group.id }.map { $0.id })
+                guard !memberIDs.isEmpty else {
+                    throw AgentTools.ArgError(
+                        message: "分组「\(group.title)」还没有成员节点")
+                }
+            } else if let rawNodes = args["nodes"] as? [Any],
+                      !rawNodes.isEmpty {
+                for raw in rawNodes {
+                    guard let ref = raw as? String else { continue }
+                    let node = try resolveNode(ref, in: project)
+                    if node.kind == .group {
+                        for member in project.nodes
+                        where member.groupID == node.id {
+                            memberIDs.insert(member.id)
+                        }
+                    } else {
+                        memberIDs.insert(node.id)
+                    }
+                }
+                guard !memberIDs.isEmpty else {
+                    throw AgentTools.ArgError(message: "nodes 里没有可运行的节点")
+                }
+            } else {
+                memberIDs = Set(project.nodes.map { $0.id })
+            }
+            let runnable = project.nodes.filter {
+                memberIDs.contains($0.id) && $0.kind.isGeneratable
+                    && $0.status != .done
+                    && $0.status != .running && $0.status != .queued
+            }
+            guard !runnable.isEmpty else {
+                throw AgentTools.ArgError(
+                    message: "没有需要生成的节点（都已完成或正在生成中）")
+            }
+            let waves = SkillStore.waves(
+                nodes: project.nodes.filter { memberIDs.contains($0.id) },
+                connections: project.connections.filter {
+                    memberIDs.contains($0.from) && memberIDs.contains($0.to)
+                },
+                // Runner resets failed members to idle before
+                // planning; mirror that so the wave count matches.
+                statuses: Dictionary(
+                    uniqueKeysWithValues: project.nodes.map {
+                        ($0.id, $0.status == .failed
+                            && memberIDs.contains($0.id)
+                            ? GenStatus.idle : $0.status)
+                    }))
+            return done("已开始运行工作流：\(runnable.count) 个节点按连线分 \(max(1, waves.count)) 批生成（画布上看进度，上游失败会跳过下游）",
+                        ["nodes": runnable.map { $0.title },
+                         "waves": waves.count,
+                         "note": "异步运行已触发，不要声称已经生成完成"],
+                        workflowRunProject: project.id,
+                        workflowRunNodes: Array(memberIDs))
+
+        case "create_director":
+            let i = try requireCurrent()
+            let template = AgentTools.optString(args, "template") ?? "客厅"
+            guard DirectorScene.templates.contains(template) else {
+                throw AgentTools.ArgError(
+                    message: "template 必须是 \(DirectorScene.templates.joined(separator: " / "))，收到「\(template)」")
+            }
+            let names = (args["characters"] as? [Any] ?? [])
+                .compactMap { $0 as? String }
+            let scene = DirectorScene.make(template: template,
+                                           characterNames: names)
+            let title = AgentTools.optString(args, "title")
+                ?? "导演台 · \(template)"
+            let pos = Self.nextPosition(kind: .director,
+                                        in: projects[i])
+            let node = CanvasNode(
+                kind: .director, title: title,
+                prompt: DirectorExport.shotListText(scene: scene),
+                x: Double(pos.x), y: Double(pos.y),
+                directorJSON: scene.jsonString())
+            projects[i].nodes.append(node)
+            projects[i].updatedAt = Date()
+            return done("已建导演台「\(title)」：\(scene.summary)",
+                        ["node": nodeDict(node),
+                         "shot_list": DirectorExport.shotListText(
+                             scene: scene),
+                         "note": "用户点开节点摆角色/调机位，可导出首帧参考图"])
+
+        case "mcp_call":
+            let server = try AgentTools.reqString(args, "server")
+            let toolName = try AgentTools.reqString(args, "tool")
+            guard mcpServerNames.contains(server) else {
+                throw AgentTools.ArgError(
+                    message: mcpServerNames.isEmpty
+                        ? "还没配置外部 MCP 服务器（「我的 → MCP」里添加），不能调用"
+                        : "没有叫「\(server)」的 MCP 服务器，已配置：\(mcpServerNames.joined(separator: "、"))")
+            }
+            let arguments = args["arguments"] as? [String: Any] ?? [:]
+            return done("调用 MCP「\(server)」的 \(toolName)…",
+                        ["server": server, "tool": toolName,
+                         "note": "异步调用中，结果随后返回"],
+                        mcpServer: server, mcpTool: toolName,
+                        mcpArguments: AgentTools.jsonString(arguments))
 
         default:
             throw AgentTools.ArgError(

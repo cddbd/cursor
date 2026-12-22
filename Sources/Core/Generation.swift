@@ -39,6 +39,14 @@ extension AppStore {
         let imageModel = self.imageModel, videoModel = self.videoModel
         let audioModel = self.audioModel
         let voice = node.voice, speed = node.speed, emotion = node.emotion
+        // Phase 4 generation parameters (sanitized at decode/edit).
+        let imageSize = node.imageSize
+        let genCount = ParamCompat.clampCount(node.count)
+        let seed = node.seed
+        let negativePrompt = node.negativePrompt
+        let referenceMode = ParamCompat.sanitizeReferenceMode(node.referenceMode)
+        let cameraSuffix = ParamCompat.cameraPromptSuffix(
+            move: node.cameraMove, focalLength: node.focalLength)
 
         // @主体 injection (image/video only; audio台词 stays literal).
         var prompt = rawPrompt
@@ -49,18 +57,51 @@ extension AppStore {
             prompt = injected.prompt
             subjectRefFiles = injected.refFiles
         }
-        let upstream = upstreamImageURL(projectID: projectID, nodeID: nodeID)
+        var upstream = upstreamImageURL(projectID: projectID, nodeID: nodeID)
         var referenceData: Data? = nil
         if let file = node.referenceFile {
             referenceData = try? Data(contentsOf: refsDir.appendingPathComponent(file))
         }
-        if referenceData == nil, kind == .image || kind == .video {
+        // Subject reference images: first fills the primary slot when
+        // the node has none; the rest ride along as extra references
+        // (全能参考 / multi-reference), capped to keep payloads sane.
+        var extraReferenceData: [Data] = []
+        if kind == .image || kind == .video {
             for file in subjectRefFiles {
-                if let data = try? Data(contentsOf: refsDir.appendingPathComponent(file)) {
+                guard let data = try? Data(
+                    contentsOf: refsDir.appendingPathComponent(file))
+                else { continue }
+                if referenceData == nil {
                     referenceData = data
-                    break
+                } else if extraReferenceData.count < 3 {
+                    extraReferenceData.append(data)
                 }
             }
+        }
+        var lastFrameData: Data? = nil
+        if let file = node.lastFrameFile {
+            lastFrameData = try? Data(
+                contentsOf: refsDir.appendingPathComponent(file))
+        }
+        if referenceMode == "none" {
+            // 无参考： ignore upstream/subject/reference images entirely.
+            upstream = nil
+            referenceData = nil
+            extraReferenceData = []
+            lastFrameData = nil
+        }
+        if kind == .image, referenceData == nil,
+           !extraReferenceData.isEmpty {
+            // JSON image path cannot carry extra reference data;
+            // promote the first extra so it is not lost.
+            referenceData = extraReferenceData.removeFirst()
+        }
+        if kind == .image,
+           referenceMode == "last_frame" || referenceMode == "first_last",
+           let lastFrameData, extraReferenceData.count < 3 {
+            // Image nodes have no last-frame slot; pass it as an
+            // additional reference so the intent is not lost.
+            extraReferenceData.append(lastFrameData)
         }
 
         let progress: (String, Int) -> Void = { [weak self] status, pct in
@@ -77,22 +118,66 @@ extension AppStore {
         do {
             switch kind {
             case .image:
-                let url = try await api.generateImage(
-                    model: imageModel, prompt: prompt, aspectRatio: ratio,
-                    referenceData: referenceData, referenceURL: upstream,
-                    onProgress: progress)
+                // count > 1: one n=count submit, then sequential
+                // top-ups if the channel returns fewer (some ignore n).
+                // First result is primary; extras land in resultURLs
+                // (canvas count badge / editor gallery / assets).
+                var urls: [String] = []
+                var attempts = 0
+                while urls.count < genCount && attempts < genCount {
+                    attempts += 1
+                    let batch = try await api.generateImages(
+                        model: imageModel, prompt: prompt, aspectRatio: ratio,
+                        referenceData: referenceData, referenceURL: upstream,
+                        size: imageSize == "2K" ? nil
+                            : ParamCompat.sizeString(imageSize: imageSize,
+                                                     aspect: ratio),
+                        count: genCount - urls.count,
+                        seed: seed.map { $0 + urls.count },
+                        negativePrompt: negativePrompt,
+                        extraReferenceData: extraReferenceData,
+                        onProgress: progress)
+                    for u in batch where !urls.contains(u) {
+                        urls.append(u)
+                    }
+                    if batch.isEmpty { break }
+                }
+                guard let first = urls.first else {
+                    throw APIError(message: "生图接口没有返回图片地址")
+                }
+                let extras = Array(urls.dropFirst())
                 updateNode(projectID: projectID, nodeID: nodeID) {
+                    // Phase 5: previous result goes to 生成历史.
+                    if $0.resultURL != first {
+                        $0.historyURLs = HistoryLogic.appending(
+                            previous: $0.resultURL, to: $0.historyURLs)
+                    }
                     $0.status = .done; $0.progress = 100
-                    $0.resultURL = url; $0.errorMessage = nil
+                    $0.resultURL = first
+                    $0.resultURLs = extras
+                    $0.localResultFile = nil
+                    $0.errorMessage = nil
                 }
             case .video:
                 let url = try await api.generateVideo(
-                    model: videoModel, prompt: prompt, seconds: duration, ratio: ratio,
+                    model: videoModel, prompt: prompt + cameraSuffix,
+                    seconds: duration, ratio: ratio,
                     generateAudio: audio, referenceURL: upstream,
-                    referenceData: referenceData, onProgress: progress)
+                    referenceData: referenceData, seed: seed,
+                    negativePrompt: negativePrompt,
+                    referenceMode: referenceMode,
+                    lastFrameData: lastFrameData,
+                    extraReferenceData: extraReferenceData,
+                    onProgress: progress)
                 updateNode(projectID: projectID, nodeID: nodeID) {
+                    if $0.resultURL != url {
+                        $0.historyURLs = HistoryLogic.appending(
+                            previous: $0.resultURL, to: $0.historyURLs)
+                    }
                     $0.status = .done; $0.progress = 100
-                    $0.resultURL = url; $0.errorMessage = nil
+                    $0.resultURL = url
+                    $0.localResultFile = nil
+                    $0.errorMessage = nil
                 }
             case .audio:
                 updateNode(projectID: projectID, nodeID: nodeID) {

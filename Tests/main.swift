@@ -429,7 +429,7 @@ let p2 = Project(name: "Phase2",
 if let data = try? enc.encode([p2]),
    let back = try? dec.decode([Project].self, from: data), let p = back.first {
     check("phase2 round-trip equal", p == p2)
-    check("phase2 kinds labels", NodeKind.allCases.count == 8
+    check("phase2 kinds labels", NodeKind.allCases.count == 9
           && NodeKind.storyboard.label == "分镜脚本"
           && NodeKind.audio.isGeneratable
           && !NodeKind.storyboard.isGeneratable
@@ -886,6 +886,1072 @@ check("tool export empty timeline fails",
       !wsEmpty.execute(toolCall("export_timeline", "{}")).ok)
 check("route timeline", AssistantFlow.isToolRequest("把镜头拼片粗剪一下"))
 check("route export film", AssistantFlow.isToolRequest("导出成片"))
+
+
+// ---- Phase 4: channels / pricing / generation params ----
+// Channel decode: missing fields default, apiKeyRef re-derived,
+// unknown protocol sanitized, and NO key material in the JSON shape.
+let channelJSON = """
+[{"id":"55555555-5555-5555-5555-555555555555","name":"旧渠道",
+  "baseURL":"https://example.com/v1","protocolKind":"weird",
+  "prices":[{"model":"img-1","kind":"image","unitPrice":0.5}]}]
+"""
+if let data = channelJSON.data(using: .utf8),
+   let decoded = try? JSONDecoder().decode([ModelChannel].self, from: data),
+   let ch = decoded.first {
+    check("channel decode defaults", ch.enabled && ch.textModel.isEmpty
+          && ch.prices.count == 1 && ch.prices[0].currency == "CNY"
+          && ch.prices[0].per == "image")
+    check("channel apiKeyRef derived",
+          ch.apiKeyRef == "channel-55555555-5555-5555-5555-555555555555")
+    check("channel protocol sanitized", ch.protocolKind == "openai")
+} else {
+    check("channel decode", false)
+}
+// Migration shape: legacy single config -> 我的反代 channel 1.
+let migrated = ChannelMigration.migratedChannel(
+    baseURL: "https://muse.7myz.cn/v1", textModel: "muse-spark",
+    imageModel: "muse-image-2.0", videoModel: "muse-video-2.0",
+    audioModel: "")
+check("migration channel shape", migrated.name == "我的反代"
+      && migrated.textModel == "muse-spark"
+      && migrated.imageModel == "muse-image-2.0"
+      && migrated.apiKeyRef == ModelChannel.keyRef(for: migrated.id)
+      && migrated.prices.isEmpty)
+if let data = try? JSONEncoder().encode([migrated]),
+   let text = String(data: data, encoding: .utf8) {
+    check("channel JSON has ref not key",
+          text.contains("apiKeyRef") && !text.contains("apiKey\":"))
+} else {
+    check("channel JSON encode", false)
+}
+// Presets sanity: unique ids, known URLs only where filled, protocols valid.
+check("preset ids unique",
+      Set(ChannelPresets.all.map { $0.id }).count == ChannelPresets.all.count)
+check("preset protocols valid", ChannelPresets.all.allSatisfy {
+    ModelChannel.protocols.contains($0.protocolKind)
+})
+check("preset urls https or empty", ChannelPresets.all.allSatisfy {
+    $0.baseURL.isEmpty || $0.baseURL.hasPrefix("https://")
+})
+check("preset muse proxy first",
+      ChannelPresets.all.first?.id == "muse-proxy"
+      && ChannelPresets.all.first?.makeChannel().imageModel == "muse-image-2.0")
+// Pricing math: per-image + per-second + per-1k-tokens.
+var pricedChannel = ModelChannel(
+    name: "测试渠道", baseURL: "https://example.com/v1",
+    textModel: "txt-1", imageModel: "img-1", videoModel: "vid-1")
+pricedChannel.prices = [
+    ModelPrice(model: "img-1", kind: "image", unitPrice: 0.5),
+    ModelPrice(model: "vid-1", kind: "video", unitPrice: 0.3, per: "second"),
+    ModelPrice(model: "txt-1", kind: "text", unitPrice: 2, per: "1k_tokens"),
+]
+let priced = Pricing.estimate(images: 4, videos: 2, avgSeconds: 6,
+                              textTokens: 5000, channel: pricedChannel)
+check("pricing amount math",
+      priced.amount != nil && approx(priced.amount!, 4 * 0.5 + 2 * 6 * 0.3 + 10))
+check("pricing no unknown when fully priced", priced.unknown.isEmpty)
+check("pricing currency", priced.currency == "CNY"
+      && Pricing.formatMoney(1.5, currency: "CNY") == "¥1.50"
+      && Pricing.formatMoney(1.5, currency: "USD") == "$1.50")
+// Partial pricing: priced part summed, unpriced kind listed unknown.
+var partialChannel = pricedChannel
+partialChannel.prices = [ModelPrice(model: "img-1", kind: "image",
+                                    unitPrice: 1)]
+let partial = Pricing.estimate(images: 2, videos: 1, avgSeconds: 6,
+                               channel: partialChannel)
+check("pricing partial amount + unknown",
+      partial.amount == 2 && partial.unknown.count == 1
+      && partial.unknown[0].contains("vid-1"))
+// No price table / no channel: amount nil, fallback estimate labelled.
+let unpriced = Pricing.estimate(images: 1, videos: 1, avgSeconds: 6,
+                                channel: migrated)
+check("pricing fallback estimate", unpriced.amount == nil
+      && unpriced.lines.first?.contains("估算") == true
+      && unpriced.unknown.count == 2)
+let noChannel = Pricing.estimate(images: 0, videos: 0, avgSeconds: 6,
+                                 channel: nil)
+check("pricing empty batch", noChannel.amount == nil
+      && noChannel.unknown.isEmpty)
+check("pricing node line priced",
+      Pricing.nodeLine(kind: "image", count: 3, seconds: 6,
+                       channel: pricedChannel).contains("¥1.50"))
+check("pricing node line unpriced",
+      Pricing.nodeLine(kind: "video", count: 1, seconds: 6,
+                       channel: migrated).contains("未设单价"))
+// ParamCompat sanitize + size mapping.
+check("param aspect sanitize",
+      ParamCompat.sanitizeAspect("2:3") == "2:3"
+      && ParamCompat.sanitizeAspect("9：16") == "9:16"
+      && ParamCompat.sanitizeAspect("bogus") == "9:16")
+check("param image size sanitize",
+      ParamCompat.sanitizeImageSize("4k") == "4K"
+      && ParamCompat.sanitizeImageSize("3K") == "2K")
+check("param clamps", ParamCompat.clampCount(0) == 1
+      && ParamCompat.clampCount(99) == 9
+      && ParamCompat.clampVideoSeconds(1) == 4
+      && ParamCompat.clampVideoSeconds(99) == 30)
+check("param size string 9:16 2K",
+      ParamCompat.sizeString(imageSize: "2K", aspect: "9:16") == "1152x2048")
+check("param size string 16:9 1K",
+      ParamCompat.sizeString(imageSize: "1K", aspect: "16:9") == "1024x576")
+check("param size string square 0.5K",
+      ParamCompat.sizeString(imageSize: "0.5K", aspect: "1:1") == "512x512")
+check("param reference/camera sanitize",
+      ParamCompat.sanitizeReferenceMode("first_last") == "first_last"
+      && ParamCompat.sanitizeReferenceMode("bogus") == "reference"
+      && ParamCompat.sanitizeCameraMove("推近") == "推近"
+      && ParamCompat.sanitizeCameraMove("乱晃") == "")
+check("param camera suffix",
+      ParamCompat.cameraPromptSuffix(move: "推近", focalLength: "35mm")
+          .contains("运镜：推近")
+      && ParamCompat.cameraPromptSuffix(move: "", focalLength: "").isEmpty)
+// Node params round-trip + old JSON defaults.
+let paramNode = CanvasNode(
+    kind: .video, title: "参数节点", prompt: "p", x: 0, y: 0,
+    imageSize: "4K", count: 99, seed: 42, negativePrompt: "模糊",
+    referenceMode: "first_last", lastFrameFile: "last.jpg",
+    cameraMove: "环绕", focalLength: "50mm f/2",
+    resultURLs: ["https://example.com/b.jpg"])
+check("node params clamped on init", paramNode.count == 9)
+if let data = try? enc.encode([Project(name: "参数", nodes: [paramNode])]),
+   let back = try? dec.decode([Project].self, from: data),
+   let n = back.first?.nodes.first {
+    check("node params round-trip", n.imageSize == "4K" && n.count == 9
+          && n.seed == 42 && n.negativePrompt == "模糊"
+          && n.referenceMode == "first_last"
+          && n.lastFrameFile == "last.jpg" && n.cameraMove == "环绕"
+          && n.focalLength == "50mm f/2" && n.resultURLs.count == 1)
+} else {
+    check("node params round-trip", false)
+}
+if let data = legacyJSON.data(using: .utf8),
+   let back = try? dec.decode([Project].self, from: data),
+   let n = back.first?.nodes.first {
+    check("migration node params default", n.imageSize == "2K"
+          && n.count == 1 && n.seed == nil && n.negativePrompt.isEmpty
+          && n.referenceMode == "reference" && n.lastFrameFile == nil
+          && n.cameraMove.isEmpty && n.resultURLs.isEmpty
+          && n.allResultURLs == ["https://example.com/a.jpg"])
+} else {
+    check("migration node params decode", false)
+}
+// Quote tool uses channel pricing; unpriced kinds surface as unknown.
+var wsQuote = AgentWorkspace(projects: [Project(name: "报价")],
+                             currentProjectID: nil,
+                             channel: pricedChannel)
+wsQuote.currentProjectID = wsQuote.projects[0].id
+let quoteTool = wsQuote.execute(toolCall(
+    "quote_estimate", #"{"images":2,"videos":1,"avg_video_seconds":10}"#))
+check("tool quote priced", quoteTool.ok
+      && quoteTool.summary.contains("¥4.00")
+      && quoteTool.contentForModel.contains("estimated_amount"))
+var wsQuote2 = AgentWorkspace(projects: [Project(name: "报价2")],
+                              currentProjectID: nil, channel: migrated)
+wsQuote2.currentProjectID = wsQuote2.projects[0].id
+let quoteTool2 = wsQuote2.execute(toolCall(
+    "quote_estimate", #"{"images":1,"videos":1}"#))
+check("tool quote unpriced unknown listed", quoteTool2.ok
+      && quoteTool2.summary.contains("未计价"))
+check("route channel question", AssistantFlow.isToolRequest("现在用的什么渠道"))
+check("route price question", AssistantFlow.isToolRequest("生成这些要多少钱"))
+
+
+// Phase 5: media math, CRC/zip, package + desktop interop,
+// favorite/history, new agent tools.
+let gridRects = MediaMath.gridSplitRects(
+    cols: 3, rows: 3, size: CGSize(width: 901, height: 602))
+check("grid 9 tiles", gridRects.count == 9)
+check("grid covers exactly",
+      gridRects.first?.minX == 0 && gridRects.first?.minY == 0
+      && gridRects.last?.maxX == 901 && gridRects.last?.maxY == 602)
+var gridOverlap = false
+for i in gridRects.indices {
+    for j in gridRects.indices where j > i {
+        let inter = gridRects[i].intersection(gridRects[j])
+        if inter.width > 0.5 && inter.height > 0.5 { gridOverlap = true }
+    }
+}
+check("grid tiles do not overlap", !gridOverlap)
+check("grid presets", MediaMath.gridDimensions(tiles: 25).cols == 5
+      && MediaMath.gridDimensions(tiles: 4).rows == 2
+      && MediaMath.gridSplitRects(cols: 0, rows: 2,
+                                  size: CGSize(width: 10, height: 10)).isEmpty)
+let crop916 = MediaMath.cropRect(size: CGSize(width: 1600, height: 900),
+                                 aspect: 9.0 / 16.0)
+check("crop rect 9:16 centered",
+      approx(Double(crop916.width / crop916.height), 9.0 / 16.0, 0.01)
+      && approx(Double(crop916.midX), 800, 1))
+check("crop rect free is full",
+      MediaMath.cropRect(size: CGSize(width: 100, height: 50),
+                         aspect: nil) == CGRect(x: 0, y: 0, width: 100, height: 50))
+let clampedCrop = MediaMath.clampCropRect(
+    CGRect(x: -50, y: 900, width: 400, height: 400),
+    in: CGSize(width: 800, height: 600), aspect: 1)
+check("clamp crop inside bounds",
+      clampedCrop.minX >= 0 && clampedCrop.minY >= 0
+      && clampedCrop.maxX <= 800 && clampedCrop.maxY <= 600
+      && approx(Double(clampedCrop.width), Double(clampedCrop.height), 1))
+check("color identity", ColorAdjustParams.identity.isIdentity)
+let wildColor = ColorAdjustParams(brightness: 9, contrast: 0,
+                                  saturation: -3, temperature: 5).clamped()
+check("color clamped", wildColor.brightness == 0.5
+      && wildColor.contrast == 0.5 && wildColor.saturation == 0
+      && wildColor.temperature == 1 && !wildColor.isIdentity)
+check("color kelvin warm lower",
+      ColorAdjustParams(temperature: 1).temperatureKelvin < 6500
+      && ColorAdjustParams(temperature: -1).temperatureKelvin > 6500)
+check("compare fraction clamped",
+      MediaMath.compareFraction(x: -10, width: 100) == 0
+      && MediaMath.compareFraction(x: 250, width: 100) == 1
+      && MediaMath.compareFraction(x: 25, width: 100) == 0.25)
+check("panorama clamps", MediaMath.clampYaw(270) == -90
+      && MediaMath.clampYaw(-270) == 90
+      && MediaMath.clampPitch(120) == 85
+      && MediaMath.clampFOV(999) == 120)
+let panoRects = MediaMath.panoramaDirectionRects(
+    size: CGSize(width: 3600, height: 1800))
+check("panorama four directions inside",
+      panoRects.count == 4
+      && panoRects.map { $0.label } == ["前", "右", "后", "左"]
+      && panoRects.allSatisfy {
+          $0.rect.minX >= 0 && $0.rect.maxX <= 3600
+              && $0.rect.minY >= 0 && $0.rect.maxY <= 1800
+              && $0.rect.width > 0
+      })
+check("transform net turns",
+      ImageTransformOp.netQuarterTurns([.rotateRight, .rotateRight,
+                                        .rotateLeft]) == 1
+      && ImageTransformOp.netQuarterTurns([.flipHorizontal]) == 0)
+check("history append dedupe cap",
+      HistoryLogic.appending(previous: "b", to: ["a", "b"]) == ["a", "b"]
+      && HistoryLogic.appending(previous: nil, to: ["a"]) == ["a"]
+      && HistoryLogic.appending(previous: "x",
+                                to: (0..<20).map { "u\($0)" }).count
+          == HistoryLogic.cap)
+
+check("crc32 known vector",
+      CRC32.checksum(Data("123456789".utf8)) == 0xCBF43926)
+check("crc32 empty", CRC32.checksum(Data()) == 0)
+let zipData = ZipArchive.write(entries: [
+    ZipArchive.Entry(name: "manifest.json", data: Data("{}".utf8)),
+    ZipArchive.Entry(name: "assets/图-1.jpg",
+                     data: Data([0xFF, 0xD8, 0x00, 0x01, 0x02])),
+    ZipArchive.Entry(name: "project.json",
+                     data: Data("{\"hello\":\"世界\"}".utf8)),
+])
+check("zip magic", ZipArchive.isZip(zipData))
+if let entries = ZipArchive.read(zipData) {
+    check("zip roundtrip names", entries.map { $0.name }
+          == ["manifest.json", "assets/图-1.jpg", "project.json"])
+    check("zip roundtrip bytes",
+          entries[1].data == Data([0xFF, 0xD8, 0x00, 0x01, 0x02])
+          && String(data: entries[2].data, encoding: .utf8)
+              == "{\"hello\":\"世界\"}")
+} else {
+    check("zip roundtrip", false)
+}
+check("zip garbage rejected", ZipArchive.read(Data("not a zip".utf8)) == nil)
+
+let manifest = PackageManifest(projectName: "测试片", nodeCount: 3,
+                               subjectCount: 1,
+                               assetFiles: ["assets/a.jpg"])
+if let data = PackageManifest.encode(manifest),
+   let back = PackageManifest.decode(data) {
+    check("manifest roundtrip", back.projectName == "测试片"
+          && back.nodeCount == 3 && back.assetFiles == ["assets/a.jpg"]
+          && back.format == "beeftv-mobile-project")
+} else {
+    check("manifest roundtrip", false)
+}
+
+// Package export/import with a real refs file on disk.
+let pkgTmp = FileManager.default.temporaryDirectory
+    .appendingPathComponent("beeftv-pkg-test-\(UUID().uuidString)",
+                            isDirectory: true)
+try? FileManager.default.createDirectory(
+    at: pkgTmp, withIntermediateDirectories: true)
+try? Data([1, 2, 3, 4]).write(
+    to: pkgTmp.appendingPathComponent("local-1.jpg"))
+var pkgNode = CanvasNode(kind: .image, title: "首帧", prompt: "废墟",
+                         x: 40, y: 60, status: .done,
+                         resultURL: "https://example.com/a.jpg",
+                         favorite: true,
+                         historyURLs: ["https://example.com/old.jpg"],
+                         localResultFile: "local-1.jpg")
+pkgNode.progress = 100
+let pkgProject = Project(name: "工程包测试", nodes: [pkgNode])
+if let json = try? ProjectPackage.exportJSON(project: pkgProject),
+   let imported = try? ProjectPackage.importProject(
+       data: json, refsDir: pkgTmp) {
+    check("package json import", imported.kind == "手机工程包"
+          && imported.project.nodes.count == 1
+          && imported.project.id != pkgProject.id
+          && imported.project.nodes[0].id != pkgNode.id
+          && imported.project.nodes[0].favorite
+          && imported.project.nodes[0].historyURLs
+              == ["https://example.com/old.jpg"])
+} else {
+    check("package json import", false)
+}
+if let zip = try? ProjectPackage.exportZip(project: pkgProject,
+                                           refsDir: pkgTmp),
+   let imported = try? ProjectPackage.importProject(
+       data: zip, refsDir: pkgTmp),
+   let restored = imported.project.nodes.first?.localResultFile {
+    check("package zip restores assets", imported.restoredFiles == 1
+          && restored != "local-1.jpg"
+          && FileManager.default.fileExists(
+              atPath: pkgTmp.appendingPathComponent(restored).path))
+} else {
+    check("package zip restores assets", false)
+}
+try? FileManager.default.removeItem(at: pkgTmp)
+
+// Desktop mapping round-trip: ours -> desktop envelope -> ours.
+let deskSubject = SubjectCard(name: "少年", kind: "角色", desc: "短发")
+var deskGroup = CanvasNode(kind: .group, title: "第一幕", x: 0, y: 0,
+                           groupW: 700, groupH: 500)
+var deskImg = CanvasNode(kind: .image, title: "镜头1 首帧",
+                         prompt: "废墟少年", x: 40, y: 80,
+                         status: .done,
+                         resultURL: "https://example.com/1.jpg",
+                         favorite: true)
+deskImg.groupID = deskGroup.id
+var deskVid = CanvasNode(kind: .video, title: "镜头1 视频",
+                         prompt: "推近", x: 320, y: 80, duration: 8)
+deskVid.groupID = deskGroup.id
+let deskBoard = CanvasNode(
+    kind: .storyboard, title: "分镜表", x: 40, y: 420,
+    shots: [Shot(no: 1, visual: "废墟", dialogue: "走吧",
+                 imagePrompt: "少年", videoPrompt: "推近", duration: 6)],
+    scriptText: "剧本正文")
+let deskSubjectNode = CanvasNode(kind: .subject, title: "少年",
+                                 prompt: "短发", x: 620, y: 420,
+                                 subjectID: deskSubject.id)
+deskGroup.collapsed = false
+let deskProject = Project(
+    name: "桌面互通", nodes: [deskGroup, deskImg, deskVid, deskBoard,
+                             deskSubjectNode],
+    connections: [Connection(from: deskImg.id, to: deskVid.id)],
+    subjects: [deskSubject])
+let deskDict = DesktopMapping.desktopExportFileDict(project: deskProject)
+check("desktop envelope shape",
+      deskDict["app"] as? String == "infinite-canvas"
+      && (deskDict["version"] as? NSNumber)?.intValue == 4)
+if let deskData = try? JSONSerialization.data(withJSONObject: deskDict),
+   let deskObj = try? JSONSerialization.jsonObject(with: deskData),
+   let canvas = DesktopMapping.parseDesktopCanvas(deskObj) {
+    let kinds = canvas.nodes.map { $0.kind }
+    check("desktop roundtrip kinds", kinds.contains(.group)
+          && kinds.contains(.image) && kinds.contains(.video)
+          && kinds.contains(.storyboard) && kinds.contains(.subject))
+    let img = canvas.nodes.first { $0.title == "镜头1 首帧" }
+    let vid = canvas.nodes.first { $0.title == "镜头1 视频" }
+    check("desktop roundtrip fields", img?.prompt == "废墟少年"
+          && img?.resultURL == "https://example.com/1.jpg"
+          && img?.favorite == true && vid?.duration == 8)
+    check("desktop roundtrip connection + group",
+          canvas.connections.count == 1
+          && img?.groupID != nil && img?.groupID == vid?.groupID)
+    let board = canvas.nodes.first { $0.kind == .storyboard }
+    check("desktop roundtrip shots", board?.shots.count == 1
+          && board?.shots.first?.visual == "废墟"
+          && board?.shots.first?.dialogue == "走吧")
+    check("desktop roundtrip subject", canvas.subjects.count == 1
+          && canvas.subjects.first?.name == "少年")
+} else {
+    check("desktop roundtrip", false)
+}
+// Group template file shape + parse.
+let groupDict = DesktopMapping.groupTemplateDict(
+    title: "第一幕", group: deskGroup, members: [deskImg, deskVid],
+    connections: deskProject.connections,
+    subjects: deskProject.subjects)
+check("group template envelope",
+      groupDict["format"] as? String == "beeftv-group-template"
+      && (groupDict["version"] as? NSNumber)?.intValue == 1)
+if let groupData = try? JSONSerialization.data(withJSONObject: groupDict),
+   let canvas = try? ProjectPackage.importGroup(data: groupData) {
+    check("group template parse", canvas.nodes.count == 3
+          && canvas.connections.count == 1
+          && canvas.nodes.filter { $0.groupID != nil }.count == 2)
+} else {
+    check("group template parse", false)
+}
+// Tolerant desktop import: unknown types degrade, storageKey resolves.
+let foreign: [String: Any] = [
+    "title": "外来画布",
+    "nodes": [
+        ["id": "n1", "type": "image", "title": "图",
+         "position": ["x": 10, "y": 20],
+         "metadata": ["prompt": "猫", "storageKey": "image:abc",
+                      "size": "16:9"]],
+        ["id": "n2", "type": "director", "title": "导演台",
+         "position": ["x": 300, "y": 20], "metadata": [:]],
+        ["id": "n3", "type": "markdown", "title": "笔记",
+         "position": ["x": 10, "y": 300],
+         "metadata": ["content": "# 标题"]],
+    ],
+    "connections": [["id": "c1", "fromNodeId": "n1", "toNodeId": "n3"]],
+]
+if let canvas = DesktopMapping.parseDesktopCanvas(
+    foreign, assetPathForStorageKey: { key in
+        key == "image:abc" ? "restored.jpg" : nil
+    }) {
+    check("desktop tolerant import", canvas.nodes.count == 3
+          && canvas.nodes[0].localResultFile == "restored.jpg"
+          && canvas.nodes[0].aspectRatio == "16:9"
+          && canvas.nodes[1].kind == .director
+          && canvas.nodes[2].kind == .markdown
+          && canvas.connections.count == 1)
+} else {
+    check("desktop tolerant import", false)
+}
+
+// Desktop JSON must not be swallowed by the tolerant mobile decoder.
+if let deskData = try? JSONSerialization.data(withJSONObject: deskDict),
+   let imported = try? ProjectPackage.importProject(
+       data: deskData, refsDir: FileManager.default.temporaryDirectory) {
+    check("desktop json import kind", imported.kind == "桌面画布"
+          && imported.project.nodes.count == 5)
+} else {
+    check("desktop json import kind", false)
+}
+if let groupData = try? JSONSerialization.data(withJSONObject: groupDict),
+   let imported = try? ProjectPackage.importProject(
+       data: groupData, refsDir: FileManager.default.temporaryDirectory) {
+    check("group json import kind", imported.kind == "分组模板"
+          && imported.project.nodes.count == 3)
+} else {
+    check("group json import kind", false)
+}
+
+// Favorite/history/localResult decode from pre-Phase-5 JSON.
+let prePhase5JSON = """
+[{"id":"\(UUID().uuidString)","name":"旧项目","nodes":[
+ {"id":"\(UUID().uuidString)","kind":"image","title":"旧图","prompt":"p",
+  "x":40,"y":60,"aspectRatio":"9:16","duration":6,"generateAudio":true,
+  "status":"done","progress":100,
+  "resultURL":"https://example.com/a.jpg",
+  "createdAt":"2026-12-22T00:00:00Z"}],
+ "connections":[],"createdAt":"2026-12-22T00:00:00Z",
+ "updatedAt":"2026-12-22T00:00:00Z"}]
+"""
+if let data = prePhase5JSON.data(using: .utf8),
+   let back = try? dec.decode([Project].self, from: data),
+   let node = back.first?.nodes.first {
+    check("migration favorite/history defaults", !node.favorite
+          && node.historyURLs.isEmpty && node.localResultFile == nil
+          && node.hasResult)
+} else {
+    check("migration favorite/history decode", false)
+}
+
+// New agent tools execute + routing.
+var ws5 = AgentWorkspace(projects: [pkgProject],
+                         currentProjectID: pkgProject.id)
+let favTool = ws5.execute(toolCall(
+    "set_favorite", #"{"node":"首帧","favorite":false}"#))
+check("tool set_favorite", favTool.ok
+      && ws5.projects[0].nodes[0].favorite == false)
+let exportTool = ws5.execute(toolCall("export_project", "{}"))
+check("tool export_project", exportTool.ok
+      && exportTool.packageProjectID == pkgProject.id)
+let subjectTool = ws5.execute(toolCall(
+    "save_to_subject", #"{"node":"首帧"}"#))
+check("tool save_to_subject", subjectTool.ok
+      && subjectTool.subjectSaveNodeID == pkgNode.id)
+check("route export/favorite/assets",
+      AssistantFlow.isToolRequest("把这个项目导出成工程包")
+      && AssistantFlow.isToolRequest("收藏镜头1首帧")
+      && AssistantFlow.isToolRequest("看看资产库")
+      && AssistantFlow.isToolRequest("把这张存为主体卡"))
+
+// MARK: Phase 6 skills / workflows / cases
+
+// Builtin skill catalog shape.
+check("skills builtin count", SkillCatalog.builtin.count == 25)
+check("skills unique ids",
+      Set(SkillCatalog.builtin.map { $0.id }).count == 25)
+check("skills categories",
+      Set(SkillCatalog.builtin.map { $0.category })
+          == Set(SkillCatalog.categories))
+check("skills per category >= 3", SkillCatalog.categories.allSatisfy { cat in
+    SkillCatalog.builtin.filter { $0.category == cat }.count >= 3
+})
+check("skills prompts real", SkillCatalog.builtin.allSatisfy {
+    $0.builtin && $0.enabled && !$0.tags.isEmpty && !$0.desc.isEmpty
+        && $0.systemPrompt.count >= 100 && $0.systemPrompt.count <= 300
+})
+
+// Builtin workflows: shape, valid keys, instantiation with offset.
+check("workflows builtin count", WorkflowCatalog.builtin.count == 8)
+check("workflows unique ids",
+      Set(WorkflowCatalog.builtin.map { $0.id }).count == 8)
+check("workflows keys valid", WorkflowCatalog.builtin.allSatisfy { wf in
+    let keys = Set(wf.nodes.map { $0.key })
+    return wf.nodes.count >= 4 && keys.count == wf.nodes.count
+        && wf.connections.allSatisfy {
+            keys.contains($0.from) && keys.contains($0.to) && $0.from != $0.to
+        }
+})
+if let viral = WorkflowCatalog.builtin.first(where: { $0.id == "wf-viral-clone" }) {
+    let (group, members, conns) = viral.instantiate(offsetX: 1000, offsetY: 2000)
+    check("workflow instantiate members",
+          members.count == viral.nodes.count
+              && conns.count == viral.connections.count
+              && members.allSatisfy { $0.groupID == group.id }
+              && Set(members.map { $0.id }).count == members.count)
+    check("workflow instantiate offset",
+          members.allSatisfy { $0.x >= 1000 && $0.y >= 2000 }
+              && members.contains { $0.x == 1000 && $0.y == 2000 })
+    check("workflow group frame contains members", members.allSatisfy {
+        $0.x >= group.x && $0.y >= group.y
+            && $0.x + 210 <= group.x + group.groupW + 0.001
+            && $0.y + 250 <= group.y + group.groupH + 0.001
+    })
+    check("workflow instantiate idle",
+          members.allSatisfy { $0.status == .idle && !$0.hasResult })
+} else {
+    check("workflow instantiate", false)
+}
+// Subject workflow: linking creates/reuses subject cards.
+if let subjectWF = WorkflowCatalog.builtin.first(
+    where: { $0.id == "wf-subject-consistency" }) {
+    var (_, members, _) = subjectWF.instantiate(offsetX: 40, offsetY: 60)
+    let created = SkillStore.linkSubjects(nodes: &members, existing: [])
+    let subjectNode = members.first(where: { $0.kind == .subject })
+    check("workflow subject linking",
+          created.count == 1 && subjectNode?.subjectID == created.first?.id)
+    var (_, members2, _) = subjectWF.instantiate(offsetX: 40, offsetY: 900)
+    let created2 = SkillStore.linkSubjects(nodes: &members2, existing: created)
+    check("workflow subject reuse",
+          created2.isEmpty
+              && members2.first(where: { $0.kind == .subject })?.subjectID
+                  == created.first?.id)
+} else {
+    check("workflow subject linking", false)
+}
+// Storyboard template node carries its script text.
+if let batchWF = WorkflowCatalog.builtin.first(
+    where: { $0.id == "wf-storyboard-batch" }) {
+    let (_, members, _) = batchWF.instantiate(offsetX: 0, offsetY: 0)
+    check("workflow storyboard script",
+          members.first(where: { $0.kind == .storyboard })?
+              .scriptText.isEmpty == false)
+} else {
+    check("workflow storyboard script", false)
+}
+
+// Cases: 12 across 6 categories, workflow refs valid, ideas route
+// to the discuss-first flow (not the tool loop).
+check("cases count", CaseCatalog.builtin.count == 12)
+check("cases categories",
+      Set(CaseCatalog.builtin.map { $0.category })
+          == Set(CaseCatalog.categories)
+          && CaseCatalog.categories.allSatisfy { cat in
+              CaseCatalog.builtin.filter { $0.category == cat }.count == 2
+          })
+check("cases workflow refs", CaseCatalog.builtin.allSatisfy { item in
+    WorkflowCatalog.builtin.contains(where: { $0.id == item.workflowID })
+        && !item.idea.isEmpty && !item.style.isEmpty
+})
+check("cases ideas discuss-first", CaseCatalog.builtin.allSatisfy {
+    !AssistantFlow.isToolRequest($0.idea)
+})
+check("route skills/workflows/cases",
+      AssistantFlow.isToolRequest("有什么技能可以用")
+          && AssistantFlow.isToolRequest("套用爆款复刻工作流")
+          && AssistantFlow.isToolRequest("看看案例库")
+          && AssistantFlow.isToolRequest("运行分组")
+          && AssistantFlow.isToolRequest("照着这个案例做"))
+
+// SKILL.md parse / export roundtrip.
+let skillMD = """
+---
+name: 我的钩子写法
+description: 开场三秒抓人
+category: 爆款复刻
+tags: 钩子, 短视频
+---
+
+按钩子方法工作：开场先给冲突，第一句制造信息缺口，中段每15秒一个小钩子，结尾回收悬念。
+"""
+if let parsed = SkillStore.parseSkillMD(skillMD) {
+    check("skillmd parse frontmatter",
+          parsed.name == "我的钩子写法" && parsed.desc == "开场三秒抓人"
+              && parsed.category == "爆款复刻"
+              && parsed.tags == ["钩子", "短视频"] && !parsed.builtin
+              && parsed.systemPrompt.contains("信息缺口"))
+    let exported = SkillStore.exportSkillMD(parsed)
+    let reparsed = SkillStore.parseSkillMD(exported)
+    check("skillmd export roundtrip",
+          reparsed?.name == parsed.name && reparsed?.desc == parsed.desc
+              && reparsed?.category == parsed.category
+              && reparsed?.tags == parsed.tags
+              && reparsed?.systemPrompt == parsed.systemPrompt)
+} else {
+    check("skillmd parse frontmatter", false)
+    check("skillmd export roundtrip", false)
+}
+let headingMD = "# 纪录片跟拍\n\n观察式机位，自然光，现场声优先，不摆拍。"
+check("skillmd parse heading",
+      SkillStore.parseSkillMD(headingMD)?.name == "纪录片跟拍"
+          && SkillStore.parseSkillMD(headingMD)?.systemPrompt
+              .contains("观察式") == true)
+check("skillmd parse empty", SkillStore.parseSkillMD("  \n ") == nil)
+check("skill slug", SkillStore.slug("My Skill_2") == "my-skill-2"
+      && SkillStore.slug("电影感") == "电影感")
+
+// Merge / enable / resolve.
+let customOverride = SkillDef(
+    id: "director-cinematic", name: "我的电影感", category: "导演风格",
+    desc: "私人副本", systemPrompt: "按我的电影感工作。", builtin: false)
+let mergedSkills = SkillStore.merged(
+    builtin: SkillCatalog.builtin, custom: [customOverride],
+    enabledIDs: ["director-cinematic", "viral-hook"])
+check("skills merge override",
+      mergedSkills.count == 25
+          && mergedSkills.first(where: { $0.id == "director-cinematic" })?
+              .name == "我的电影感"
+          && mergedSkills.first(where: { $0.id == "director-cinematic" })?
+              .enabled == true
+          && mergedSkills.first(where: { $0.id == "viral-hook" })?
+              .enabled == true
+          && mergedSkills.first(where: { $0.id == "director-anime" })?
+              .enabled == false)
+check("skills toggling",
+      SkillStore.toggling(id: "a", in: ["a"], enabled: false).isEmpty
+          && SkillStore.toggling(id: "b", in: ["a"], enabled: true)
+              == ["a", "b"])
+check("skills find",
+      SkillStore.find("电影感", in: SkillCatalog.builtin)?.id
+          == "director-cinematic"
+          && SkillStore.find("viral-hook", in: SkillCatalog.builtin)?.name
+              == "钩子结构"
+          && SkillStore.find("不存在的技能", in: SkillCatalog.builtin) == nil)
+check("workflows find",
+      SkillStore.findWorkflow("爆款复刻", in: WorkflowCatalog.builtin)?.id
+          == "wf-viral-clone"
+          && SkillStore.findWorkflow("首帧", in: WorkflowCatalog.builtin)?.id
+              == "wf-firstframe-video")
+
+// Template builder from canvas nodes (relative offsets, rewired).
+let tplA = CanvasNode(kind: .image, title: "首帧", prompt: "图",
+                      x: 300, y: 400)
+let tplB = CanvasNode(kind: .video, title: "视频", prompt: "片",
+                      x: 600, y: 400, duration: 8)
+let tplGroup = CanvasNode(kind: .group, title: "组", x: 260, y: 330)
+let builtTemplate = SkillStore.template(
+    from: [tplGroup, tplB, tplA],
+    connections: [Connection(from: tplA.id, to: tplB.id),
+                  Connection(from: tplGroup.id, to: tplA.id)],
+    name: "我的链")
+check("template from nodes",
+      builtTemplate.nodes.count == 2
+          && builtTemplate.connections.count == 1
+          && builtTemplate.nodes.first?.dx == 0
+          && builtTemplate.nodes.first?.dy == 0
+          && builtTemplate.nodes.last?.dx == 300
+          && builtTemplate.nodes.last?.duration == 8
+          && !builtTemplate.builtin)
+
+// Wave planning: chain, parallel, diamond, text/done upstream,
+// failed skip (transitive), running wait, cycle, done barrier.
+func waveNode(_ kind: NodeKind, _ title: String,
+              _ status: GenStatus = .idle) -> CanvasNode {
+    CanvasNode(kind: kind, title: title, prompt: "p", x: 0, y: 0,
+               status: status)
+}
+let wA = waveNode(.image, "A"), wB = waveNode(.video, "B")
+let wC = waveNode(.audio, "C"), wD = waveNode(.video, "D")
+let chainConns = [Connection(from: wA.id, to: wB.id),
+                  Connection(from: wB.id, to: wC.id)]
+check("waves chain",
+      SkillStore.waves(nodes: [wA, wB, wC], connections: chainConns,
+                       statuses: [:]) == [[wA.id], [wB.id], [wC.id]])
+check("waves parallel",
+      SkillStore.waves(nodes: [wA, wB, wC], connections: [],
+                       statuses: [:]) == [[wA.id, wB.id, wC.id]])
+let diamondConns = [Connection(from: wA.id, to: wB.id),
+                    Connection(from: wA.id, to: wD.id),
+                    Connection(from: wB.id, to: wC.id),
+                    Connection(from: wD.id, to: wC.id)]
+let diamondWaves = SkillStore.waves(
+    nodes: [wA, wB, wC, wD], connections: diamondConns, statuses: [:])
+check("waves diamond",
+      diamondWaves.count == 3 && diamondWaves[0] == [wA.id]
+          && Set(diamondWaves[1]) == [wB.id, wD.id]
+          && diamondWaves[2] == [wC.id])
+let wText = waveNode(.text, "梗概")
+check("waves text upstream satisfied",
+      SkillStore.waves(nodes: [wText, wA],
+                       connections: [Connection(from: wText.id, to: wA.id)],
+                       statuses: [:]) == [[wA.id]])
+check("waves done upstream",
+      SkillStore.waves(nodes: [wA, wB], connections: chainConns,
+                       statuses: [wA.id: .done]) == [[wB.id]])
+let failedWaves = SkillStore.waves(
+    nodes: [wA, wB, wC], connections: chainConns,
+    statuses: [wA.id: .failed])
+let skipped = SkillStore.skippedDownstream(
+    nodes: [wA, wB, wC], connections: chainConns,
+    statuses: [wA.id: .failed])
+check("waves failed skips downstream",
+      failedWaves.isEmpty && skipped == [wB.id, wC.id])
+check("waves running waits",
+      SkillStore.waves(nodes: [wA, wB], connections: chainConns,
+                       statuses: [wA.id: .running]).isEmpty
+          && SkillStore.waitingOnRunning(
+              nodes: [wA, wB], connections: chainConns,
+              statuses: [wA.id: .running])
+          && SkillStore.skippedDownstream(
+              nodes: [wA, wB], connections: chainConns,
+              statuses: [wA.id: .running]).isEmpty)
+let cycleConns = [Connection(from: wA.id, to: wB.id),
+                  Connection(from: wB.id, to: wA.id)]
+check("waves cycle one wave",
+      SkillStore.waves(nodes: [wA, wB], connections: cycleConns,
+                       statuses: [:]).count == 1)
+check("waves done barrier over failed",
+      SkillStore.waves(
+          nodes: [wA, wB, wC], connections: chainConns,
+          statuses: [wA.id: .failed, wB.id: .done]) == [[wC.id]]
+          && SkillStore.skippedDownstream(
+              nodes: [wA, wB, wC], connections: chainConns,
+              statuses: [wA.id: .failed, wB.id: .done]).isEmpty)
+
+// Agent tools: list / apply skill / apply workflow / run workflow.
+var ws6 = AgentWorkspace(projects: [pkgProject],
+                         currentProjectID: pkgProject.id)
+let listTool = ws6.execute(toolCall("list_skills", "{}"))
+check("tool list_skills", listTool.ok
+      && listTool.contentForModel.contains("电影感")
+      && listTool.contentForModel.contains("爆款复刻"))
+let applySkillTool = ws6.execute(toolCall(
+    "apply_skill", #"{"skill":"电影感"}"#))
+check("tool apply_skill", applySkillTool.ok
+      && applySkillTool.appliedSkillID == "director-cinematic"
+      && ws6.activeSkillID == "director-cinematic")
+let clearSkillTool = ws6.execute(toolCall(
+    "apply_skill", #"{"clear":true}"#))
+check("tool apply_skill clear", clearSkillTool.ok
+      && clearSkillTool.skillCleared && ws6.activeSkillID == nil)
+check("tool apply_skill unknown",
+      !ws6.execute(toolCall("apply_skill", #"{"skill":"不存在"}"#)).ok)
+let nodesBefore = ws6.projects[0].nodes.count
+let applyWFTool = ws6.execute(toolCall(
+    "apply_workflow", #"{"workflow":"爆款复刻"}"#))
+check("tool apply_workflow", applyWFTool.ok
+      && ws6.projects[0].nodes.count == nodesBefore + 7
+      && ws6.projects[0].nodes.contains(where: {
+          $0.kind == .group && $0.title == "爆款复刻"
+      }))
+let applyWFNew = ws6.execute(toolCall(
+    "apply_workflow",
+    #"{"workflow":"产品UGC多语种","new_project":true,"project_name":"带货片"}"#))
+check("tool apply_workflow new project", applyWFNew.ok
+      && applyWFNew.createdProjectID != nil
+      && ws6.projects[0].name == "带货片"
+      && ws6.projects[0].nodes.count == 6)
+check("tool run_workflow gated", AgentTools.isGated("run_workflow")
+      && !AgentTools.isGated("apply_skill")
+      && !AgentTools.isGated("apply_workflow")
+      && !AgentTools.isGated("list_skills"))
+let runWFTool = ws6.execute(toolCall(
+    "run_workflow", #"{"group":"产品UGC多语种"}"#))
+check("tool run_workflow group", runWFTool.ok
+      && runWFTool.workflowRunProjectID == ws6.projects[0].id
+      && runWFTool.workflowRunNodeIDs.count == 5)
+check("tool run_workflow bad group",
+      !ws6.execute(toolCall("run_workflow", #"{"group":"不存在"}"#)).ok)
+
+// MARK: Phase 7 director / backend / MCP
+
+// Director scene construction + template dressing.
+let directorScene = DirectorScene.make(
+    template: "咖啡馆", characterNames: ["少年", "陌生人"])
+check("director make", directorScene.template == "咖啡馆"
+      && directorScene.characters.count == 2
+      && directorScene.characters[0].name == "少年"
+      && directorScene.cameras.count == 2
+      && !directorScene.props.isEmpty)
+check("director templates", DirectorScene.templates.count == 7
+      && DirectorScene.templates.allSatisfy {
+          DirectorPalette.stageHex(for: $0).floor.hasPrefix("#")
+      }
+      && DirectorScene.make(template: "不存在",
+                            characterNames: []).template == "客厅")
+let redressed = DirectorOps.applyingTemplate(directorScene,
+                                             template: "街道")
+check("director template switch keeps cast",
+      redressed.template == "街道"
+      && redressed.characters.count == 2
+      && redressed.props.contains(where: { $0.kind == "车" }))
+
+// Director ops: add/move/rotate/remove character, prop, camera.
+var dirOps = DirectorOps.addingCharacter(directorScene, name: "店员")
+check("director add character", dirOps.characters.count == 3
+      && dirOps.characters.last?.name == "店员")
+let clerkID = dirOps.characters.last!.id
+dirOps = DirectorOps.movingCharacter(dirOps, id: clerkID, x: 2, z: -2)
+dirOps = DirectorOps.rotatingCharacter(dirOps, id: clerkID, degrees: 90)
+check("director move/rotate character",
+      dirOps.characters.last?.x == 2
+      && dirOps.characters.last?.rotation == -90)
+dirOps = DirectorOps.removingCharacter(dirOps, id: clerkID)
+check("director remove character", dirOps.characters.count == 2)
+dirOps = DirectorOps.addingProp(dirOps, kind: "树")
+let treeID = dirOps.props.last!.id
+dirOps = DirectorOps.movingProp(dirOps, id: treeID, x: -3, z: 1)
+check("director prop ops", dirOps.props.last?.kind == "树"
+      && dirOps.props.last?.x == -3)
+dirOps = DirectorOps.removingProp(dirOps, id: treeID)
+check("director remove prop",
+      !dirOps.props.contains(where: { $0.id == treeID }))
+dirOps = DirectorOps.addingCamera(dirOps, shotType: "特写")
+check("director add camera", dirOps.cameras.count == 3
+      && dirOps.cameras.last?.shotType == "特写")
+let closeCamID = dirOps.cameras.last!.id
+dirOps = DirectorOps.removingCamera(dirOps, id: closeCamID)
+check("director remove camera", dirOps.cameras.count == 2)
+let singleCam = DirectorOps.removingCamera(
+    DirectorScene(cameras: [DirectorCamera(name: "唯一")]),
+    id: UUID())
+check("director keeps one camera", singleCam.cameras.count == 1)
+
+// Shot type preset moves the camera to the preset distance.
+let wideCam = directorScene.cameras[0]
+let closeScene = DirectorOps.applyingShotType(
+    directorScene, cameraID: wideCam.id, shotType: "特写")
+let closeCam = closeScene.cameras[0]
+let closeDistance = (closeCam.x * closeCam.x
+                     + closeCam.z * closeCam.z).squareRoot()
+check("director shot type preset", closeCam.shotType == "特写"
+      && approx(closeDistance, 1.6, 0.01) && closeCam.fov == 40)
+
+// Framing: centred character in frame + facing; far character out.
+let frameScene = DirectorScene.make(template: "客厅",
+                                    characterNames: ["少年"])
+let frameCam = frameScene.cameras[0]
+let framing = DirectorFramingMath.frame(scene: frameScene,
+                                        camera: frameCam)
+check("director framing centre", framing.count == 1
+      && framing[0].inFrame && framing[0].facingCamera
+      && framing[0].horizontalThird == "画面中央"
+      && framing[0].rect.height > 0.2 && framing[0].rect.height < 1)
+var offScene = frameScene
+offScene.characters[0].x = 25
+check("director framing out of frame",
+      DirectorFramingMath.visible(scene: offScene,
+                                  camera: frameCam).isEmpty)
+var backScene = frameScene
+backScene.characters[0].rotation = 0
+check("director framing back to camera",
+      DirectorFramingMath.frame(scene: backScene,
+                                camera: frameCam)[0].facingCamera == false)
+
+// Prompt + shot list exports carry template/shot/character.
+let firstPrompt = DirectorExport.firstFramePrompt(
+    scene: frameScene, camera: frameCam)
+check("director first frame prompt", firstPrompt.contains("客厅")
+      && firstPrompt.contains("全景") && firstPrompt.contains("少年"))
+let shotList = DirectorExport.shotListText(scene: directorScene)
+check("director shot list", shotList.contains("镜头1")
+      && shotList.contains("镜头2") && shotList.contains("少年"))
+
+// Scene JSON round-trip + tolerant decode + sanitizing.
+let sceneJSON = directorScene.jsonString()
+check("director json roundtrip",
+      DirectorScene.from(json: sceneJSON) == directorScene)
+check("director json garbage fallback",
+      DirectorScene.from(json: "不是JSON").template == "客厅"
+      && !DirectorScene.from(json: "").cameras.isEmpty)
+var wildScene = directorScene
+wildScene.characters[0].x = 1e9
+wildScene.cameras[0].fov = 999
+wildScene.duration = -5
+let tamed = wildScene.sanitized()
+check("director sanitized", tamed.characters[0].x == 30
+      && tamed.cameras[0].fov == 100 && tamed.duration == 1)
+
+// Director node kind + persistence (old JSON has no directorJSON).
+check("director kind", NodeKind.director.label == "导演台"
+      && NodeKind.director.icon == "cube.transparent"
+      && !NodeKind.director.isGeneratable)
+let directorNode = CanvasNode(
+    kind: .director, title: "导演台", x: 40, y: 60,
+    directorJSON: sceneJSON)
+if let data = try? enc.encode([Project(name: "导演", nodes: [directorNode])]),
+   let back = try? dec.decode([Project].self, from: data),
+   let node = back.first?.nodes.first {
+    check("director node roundtrip", node.kind == .director
+          && node.directorJSON == sceneJSON)
+} else {
+    check("director node roundtrip", false)
+}
+let prePhase7JSON = """
+[{"id":"\(UUID().uuidString)","name":"旧","nodes":[
+ {"id":"\(UUID().uuidString)","kind":"image","title":"图","prompt":"p",
+  "x":40,"y":60,"createdAt":"2026-12-22T00:00:00Z"}],
+ "connections":[],"createdAt":"2026-12-22T00:00:00Z",
+ "updatedAt":"2026-12-22T00:00:00Z"}]
+"""
+if let data = prePhase7JSON.data(using: .utf8),
+   let back = try? dec.decode([Project].self, from: data),
+   let node = back.first?.nodes.first {
+    check("migration directorJSON default", node.directorJSON == "")
+} else {
+    check("migration directorJSON default", false)
+}
+
+// Backend capabilities / health decode + unavailable reasons.
+let healthJSON = """
+{"ok":true,"version":"1.0.0","auth_required":true,
+ "capabilities":{"ffmpeg":true,"ffprobe":true,"whisper":false,
+ "yt_dlp":false,"vision_review":true,"sync":true,"mcp":true}}
+"""
+if let health = try? JSONDecoder().decode(
+    BackendHealth.self, from: Data(healthJSON.utf8)) {
+    check("backend health decode", health.ok && health.authRequired
+          && health.capabilities.ffmpeg
+          && !health.capabilities.whisper
+          && health.capabilities.visionReview
+          && health.capabilities.summary.contains("FFmpeg"))
+    check("backend unavailable reason",
+          health.capabilities.unavailableReason(for: "upscale") == nil
+          && health.capabilities.unavailableReason(
+              for: "transcribe") != nil)
+} else {
+    check("backend health decode", false)
+}
+check("backend config normalize",
+      BackendConfig(baseURL: "https://x.example/").normalizedBaseURL
+          == "https://x.example"
+      && BackendConfig().isConfigured == false)
+
+// Backend error mapping (501 capability / 409 conflict / 401).
+check("backend error 501", BackendError.from(status: 501, payload: [
+        "error": "capability_missing", "capability": "whisper",
+        "message": "没装"]) == .capabilityMissing(
+            capability: "whisper", message: "没装"))
+check("backend error 409", BackendError.from(status: 409, payload: [
+        "error": "revision_conflict", "revision": 7,
+        "message": "冲突"]) == .revisionConflict(
+            serverRevision: 7, message: "冲突"))
+check("backend error 401", BackendError.from(status: 401, payload: [
+        "error": "unauthorized"]) == .unauthorized)
+
+// Sync decision matrix.
+check("sync decide push first",
+      SyncLogic.decide(localRevision: 0, localDirty: true,
+                       remoteRevision: nil) == .push)
+check("sync decide up to date",
+      SyncLogic.decide(localRevision: 3, localDirty: false,
+                       remoteRevision: 3) == .upToDate)
+check("sync decide push dirty",
+      SyncLogic.decide(localRevision: 3, localDirty: true,
+                       remoteRevision: 3) == .push)
+check("sync decide pull",
+      SyncLogic.decide(localRevision: 3, localDirty: false,
+                       remoteRevision: 5) == .pull)
+check("sync decide conflict",
+      SyncLogic.decide(localRevision: 3, localDirty: true,
+                       remoteRevision: 5) == .conflict)
+check("sync dirty check",
+      SyncLogic.isDirty(updatedAt: Date(), lastSyncedAt: nil)
+      && !SyncLogic.isDirty(
+          updatedAt: Date(timeIntervalSince1970: 100),
+          lastSyncedAt: Date(timeIntervalSince1970: 200)))
+
+// Transcript segments -> subtitle clips (offset/overlap/empty).
+let segTrackID = UUID()
+let segClips = SubtitleFactory.clips(from: [
+    TranscriptSegment(start: 0, end: 2, text: "第一句"),
+    TranscriptSegment(start: 1.5, end: 3.5, text: "第二句重叠"),
+    TranscriptSegment(start: 4, end: 4, text: "坏段"),
+    TranscriptSegment(start: 5, end: 6, text: "  "),
+    TranscriptSegment(start: 6, end: 8, text: "第三句"),
+], trackID: segTrackID, offset: 10)
+check("segments to clips", segClips.count == 3
+      && segClips[0].start == 10 && segClips[0].text == "第一句"
+      && segClips[1].start == 12 && approx(segClips[1].duration, 1.5)
+      && segClips[2].start == 16)
+let subtitledDoc = SubtitleFactory.applying(
+    segments: [TranscriptSegment(start: 0, end: 2, text: "你好")],
+    to: TimelineDoc.default)
+check("segments applying replaces track",
+      TimelineOps.subtitleClips(subtitledDoc).count == 1
+      && TimelineOps.subtitleClips(subtitledDoc)[0].text == "你好")
+
+// MCP config export shape.
+let mcpJSON = MCPConfigExport.json(
+    baseURL: "https://beeftv.example/", token: "secret-token")
+if let obj = (try? JSONSerialization.jsonObject(
+        with: Data(mcpJSON.utf8))) as? [String: Any],
+   let servers = obj["mcpServers"] as? [String: Any],
+   let beeftv = servers["beeftv"] as? [String: Any],
+   let headers = beeftv["headers"] as? [String: String] {
+    check("mcp config shape",
+          beeftv["url"] as? String == "https://beeftv.example/mcp"
+          && beeftv["type"] as? String == "http"
+          && headers["X-BeefTV-Token"] == "secret-token")
+} else {
+    check("mcp config shape", false)
+}
+check("mcp config placeholder",
+      MCPConfigExport.json(baseURL: "", token: "")
+          .contains("你的后端域名"))
+if let serverData = try? JSONEncoder().encode(
+    MCPServerConfig(name: "飞书", url: "https://x/mcp")),
+   let serverBack = try? JSONDecoder().decode(
+       MCPServerConfig.self, from: serverData) {
+    check("mcp server config roundtrip", serverBack.name == "飞书"
+          && serverBack.tokenRef.hasPrefix("mcp-")
+          && serverBack.enabled)
+} else {
+    check("mcp server config roundtrip", false)
+}
+
+// Agent tools: create_director + inspect summary + mcp_call gating.
+var ws7 = AgentWorkspace(projects: [Project(name: "导演片")],
+                         currentProjectID: nil)
+ws7.currentProjectID = ws7.projects[0].id
+let directorTool = ws7.execute(toolCall(
+    "create_director",
+    #"{"template":"街道","characters":["少年","陌生人"]}"#))
+check("tool create_director", directorTool.ok
+      && ws7.projects[0].nodes.count == 1
+      && ws7.projects[0].nodes[0].kind == .director
+      && DirectorScene.from(
+          json: ws7.projects[0].nodes[0].directorJSON)
+          .characters.count == 2)
+let inspectDirector = ws7.execute(toolCall("inspect_canvas", "{}"))
+check("tool inspect director summary", inspectDirector.ok
+      && inspectDirector.contentForModel.contains("街道")
+      && inspectDirector.contentForModel.contains("少年"))
+check("tool create_director bad template",
+      !ws7.execute(toolCall(
+          "create_director", #"{"template":"月球"}"#)).ok)
+check("tool mcp_call gated", AgentTools.isGated("mcp_call")
+      && !AgentTools.isGated("create_director"))
+check("tool mcp_call unconfigured",
+      !ws7.execute(toolCall(
+          "mcp_call", #"{"server":"飞书","tool":"send"}"#)).ok)
+ws7.mcpServerNames = ["飞书"]
+let mcpTool = ws7.execute(toolCall(
+    "mcp_call",
+    #"{"server":"飞书","tool":"send_message","arguments":{"text":"hi"}}"#))
+check("tool mcp_call configured", mcpTool.ok
+      && mcpTool.mcpServerName == "飞书"
+      && mcpTool.mcpToolName == "send_message"
+      && (mcpTool.mcpArgumentsJSON ?? "").contains("hi"))
+check("tool definitions phase7",
+      AgentTools.allNames.contains("create_director")
+      && AgentTools.allNames.contains("mcp_call")
+      && AgentTools.definitions().count == AgentTools.allNames.count)
+
 
 if failures > 0 {
     print("SELF-TESTS FAILED: \(failures)")

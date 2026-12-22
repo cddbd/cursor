@@ -5,8 +5,10 @@ import Security
 // MARK: - Keychain (API key lives here only)
 enum Keychain {
     private static let service = "cn.7myz.beeftv"
-    private static let account = "api-key"
-    static func save(_ value: String) {
+    /// Pre-Phase-4 single-key account; migrated into channel-<uuid>.
+    static let legacyAccount = "api-key"
+    static func save(_ value: String) { save(value, account: legacyAccount) }
+    static func save(_ value: String, account: String) {
         let data = Data(value.utf8)
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service,
@@ -18,7 +20,8 @@ enum Keychain {
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         SecItemAdd(add as CFDictionary, nil)
     }
-    static func load() -> String {
+    static func load() -> String { load(account: legacyAccount) }
+    static func load(account: String) -> String {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service,
                                     kSecAttrAccount as String: account,
@@ -28,6 +31,12 @@ enum Keychain {
         guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
               let data = out as? Data else { return "" }
         return String(data: data, encoding: .utf8) ?? ""
+    }
+    static func delete(account: String) {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecAttrAccount as String: account]
+        SecItemDelete(query as CFDictionary)
     }
 }
 
@@ -69,31 +78,139 @@ enum ExportState: Equatable {
 final class AppStore: ObservableObject {
     @Published var projects: [Project] = []
     @Published var currentProjectID: UUID?
+    /// Phase 4 channels. baseURL/textModel/.../apiKey below are the
+    /// ACTIVE channel's mirror: existing call sites keep working, edits
+    /// sync back into the channel, switchChannel reloads the mirror.
+    /// Channel JSON (UserDefaults) holds apiKeyRef only, never keys.
+    @Published var channels: [ModelChannel] = []
+    @Published var activeChannelID: UUID? = nil
+    /// True while switchChannel/applyActiveChannel writes the mirror,
+    /// so didSet does not write the new channel's values into the old
+    /// channel or re-save (possibly empty) keys over stored ones.
+    private var applyingChannel = false
     @Published var baseURL: String {
-        didSet { UserDefaults.standard.set(baseURL, forKey: "baseURL") }
+        didSet {
+            UserDefaults.standard.set(baseURL, forKey: "baseURL")
+            syncActiveChannel { $0.baseURL = baseURL }
+        }
     }
-    @Published var textModel: String { didSet { UserDefaults.standard.set(textModel, forKey: "textModel") } }
-    @Published var imageModel: String { didSet { UserDefaults.standard.set(imageModel, forKey: "imageModel") } }
-    @Published var videoModel: String { didSet { UserDefaults.standard.set(videoModel, forKey: "videoModel") } }
+    @Published var textModel: String {
+        didSet {
+            UserDefaults.standard.set(textModel, forKey: "textModel")
+            syncActiveChannel { $0.textModel = textModel }
+        }
+    }
+    @Published var imageModel: String {
+        didSet {
+            UserDefaults.standard.set(imageModel, forKey: "imageModel")
+            syncActiveChannel { $0.imageModel = imageModel }
+        }
+    }
+    @Published var videoModel: String {
+        didSet {
+            UserDefaults.standard.set(videoModel, forKey: "videoModel")
+            syncActiveChannel { $0.videoModel = videoModel }
+        }
+    }
     /// 配音模型：默认空 = 本机语音合成（代理 /models 无音频模型，2026-12-22 实测）。
     /// 填了才走远程 POST /audio/speech。
-    @Published var audioModel: String { didSet { UserDefaults.standard.set(audioModel, forKey: "audioModel") } }
+    @Published var audioModel: String {
+        didSet {
+            UserDefaults.standard.set(audioModel, forKey: "audioModel")
+            syncActiveChannel { $0.audioModel = audioModel }
+        }
+    }
     /// 批量生成进度（画布批量条渲染）；队列本体在 Generation.swift 维护。
     @Published var batchSummary: BatchSummary? = nil
     var batchItems: [BatchItem] = []
     var batchProjectID: UUID? = nil
     var batchCancelled = false
     var batchLoopRunning = false
-    @Published var apiKey: String { didSet { Keychain.save(apiKey) } }
+    @Published var apiKey: String {
+        didSet {
+            guard !applyingChannel else { return }
+            if let ref = activeChannel?.apiKeyRef {
+                Keychain.save(apiKey, account: ref)
+            } else {
+                Keychain.save(apiKey)
+            }
+        }
+    }
     @Published var generatingNodeIDs: Set<UUID> = []
     /// 助手建完分镜后请求画布把镜头对准新节点（跨 Tab 共享状态）
     @Published var canvasFocusIDs: [UUID] = []
     @Published var canvasFocusToken = 0
     /// 时间线导出状态（TimelineView 进度条 / 完成分享）。
+    /// Phase 5: agent export_project / share requests surface here;
+    /// RootView presents the system share sheet for this file.
+    @Published var pendingShareURL: URL? = nil
     @Published var exportState: ExportState = .idle
     @Published var exportProjectID: UUID? = nil
     var exportTask: Task<Void, Never>? = nil
     var activeExporter: TimelineExporter? = nil
+    /// Phase 6 skills / workflows / cases. Custom skills and
+    /// workflow templates persist as JSON in UserDefaults; builtin
+    /// catalogs live in Skills.swift. Glue in SkillsRuntime.swift.
+    @Published var customSkills: [SkillDef] = []
+    @Published var enabledSkillIDs: Set<String> = []
+    @Published var activeSkillID: String? = nil
+    @Published var customWorkflows: [WorkflowTemplate] = []
+    /// 案例「让 Agent 照着做」: text the assistant composer should
+    /// adopt; RootView switches to the assistant tab, AssistantView
+    /// consumes and clears it.
+    @Published var pendingAssistantInput: String? = nil
+    /// 导入同款画布 / 应用工作流 from a tab without a navigation
+    /// path: RootView opens this project's canvas and clears it.
+    @Published var pendingOpenProjectID: UUID? = nil
+    /// 分组即工作流 run progress (canvas bar / skills page).
+    @Published var workflowRun: WorkflowRunProgress? = nil
+    var workflowRunTask: Task<Void, Never>? = nil
+    var workflowRunCancelled = false
+    /// Phase 7 backend service (server/beeftv_backend.py). URL in
+    /// UserDefaults, token in Keychain account "backend-token";
+    /// capabilities cached from the last /health. Glue in
+    /// BackendRuntime.swift.
+    @Published var backendURL: String = "" {
+        didSet { UserDefaults.standard.set(backendURL,
+                                           forKey: "backendURL") }
+    }
+    @Published var backendToken: String = "" {
+        didSet { Keychain.save(backendToken, account: "backend-token") }
+    }
+    @Published var backendCapabilities: BackendCapabilities? = nil
+    @Published var backendStatus: String? = nil
+    /// Cloud-sync bookkeeping per project id: last synced server
+    /// revision + epoch stamp (dirty = edited after the stamp).
+    @Published var syncRevisions: [String: Int] = [:] {
+        didSet { UserDefaults.standard.set(syncRevisions,
+                                           forKey: "syncRevisions") }
+    }
+    @Published var syncStamps: [String: Double] = [:] {
+        didSet { UserDefaults.standard.set(syncStamps,
+                                           forKey: "syncStamps") }
+    }
+    /// Phase 7 external MCP servers (tokens in Keychain per server).
+    @Published var mcpServers: [MCPServerConfig] = [] {
+        didSet {
+            if let data = try? JSONEncoder().encode(mcpServers) {
+                UserDefaults.standard.set(data, forKey: "mcpServersJSON")
+            }
+        }
+    }
+
+    var backendConfig: BackendConfig {
+        BackendConfig(baseURL: backendURL)
+    }
+    var backendClient: BackendClient {
+        BackendClient(config: backendConfig, token: backendToken)
+    }
+    var backendConfigured: Bool { backendConfig.isConfigured }
+    func mcpToken(for server: MCPServerConfig) -> String {
+        Keychain.load(account: server.tokenRef)
+    }
+    func setMCPToken(_ token: String, for server: MCPServerConfig) {
+        Keychain.save(token, account: server.tokenRef)
+    }
     func requestCanvasFocus(ids: [UUID]) {
         canvasFocusIDs = ids
         canvasFocusToken += 1
@@ -103,12 +220,91 @@ final class AppStore: ObservableObject {
 
     init() {
         let d = UserDefaults.standard
-        baseURL = (d.string(forKey: "baseURL")?.isEmpty == false) ? d.string(forKey: "baseURL")! : "https://muse.7myz.cn/v1"
-        textModel = d.string(forKey: "textModel") ?? "muse-spark"
-        imageModel = d.string(forKey: "imageModel") ?? "muse-image-2.0"
-        videoModel = d.string(forKey: "videoModel") ?? "muse-video-2.0"
-        audioModel = d.string(forKey: "audioModel") ?? ""
-        apiKey = Keychain.load()
+        let legacyBase = (d.string(forKey: "baseURL")?.isEmpty == false)
+            ? d.string(forKey: "baseURL")! : "https://muse.7myz.cn/v1"
+        let legacyText = d.string(forKey: "textModel") ?? "muse-spark"
+        let legacyImage = d.string(forKey: "imageModel") ?? "muse-image-2.0"
+        let legacyVideo = d.string(forKey: "videoModel") ?? "muse-video-2.0"
+        let legacyAudio = d.string(forKey: "audioModel") ?? ""
+        let legacyKey = Keychain.load()
+
+        var loadedChannels: [ModelChannel] = []
+        if let data = d.data(forKey: "channelsJSON"),
+           let decoded = try? JSONDecoder().decode(
+               [ModelChannel].self, from: data) {
+            loadedChannels = decoded
+        }
+        if loadedChannels.isEmpty {
+            // First Phase-4 launch: existing single-channel config
+            // becomes channel 1「我的反代」; copy (not move) its key
+            // into the per-channel Keychain account, verifying the
+            // copy, and fall back to the legacy account if it fails.
+            var migrated = ChannelMigration.migratedChannel(
+                baseURL: legacyBase, textModel: legacyText,
+                imageModel: legacyImage, videoModel: legacyVideo,
+                audioModel: legacyAudio)
+            if !legacyKey.isEmpty {
+                Keychain.save(legacyKey, account: migrated.apiKeyRef)
+                if Keychain.load(account: migrated.apiKeyRef) != legacyKey {
+                    migrated.apiKeyRef = Keychain.legacyAccount
+                }
+            }
+            loadedChannels = [migrated]
+        }
+        channels = loadedChannels
+        let savedActive = d.string(forKey: "activeChannelID")
+            .flatMap { UUID(uuidString: $0) }
+        let active = loadedChannels.first(where: { $0.id == savedActive })
+            ?? loadedChannels.first(where: { $0.enabled })
+            ?? loadedChannels[0]
+        activeChannelID = active.id
+        baseURL = active.baseURL
+        textModel = active.textModel
+        imageModel = active.imageModel
+        videoModel = active.videoModel
+        audioModel = active.audioModel
+        let storedKey = Keychain.load(account: active.apiKeyRef)
+        apiKey = storedKey
+        persistChannels()
+        // Phase 6: custom skills / workflows / enable+active state.
+        if let data = d.data(forKey: "customSkillsJSON"),
+           let decoded = try? JSONDecoder().decode(
+               [SkillDef].self, from: data) {
+            customSkills = decoded.filter { !$0.id.isEmpty }
+        }
+        if let data = d.data(forKey: "customWorkflowsJSON"),
+           let decoded = try? JSONDecoder().decode(
+               [WorkflowTemplate].self, from: data) {
+            customWorkflows = decoded.filter { !$0.id.isEmpty }
+        }
+        if let saved = d.array(forKey: "enabledSkillIDs") as? [String] {
+            enabledSkillIDs = Set(saved)
+        } else {
+            // First Phase-6 launch: every builtin skill enabled.
+            enabledSkillIDs = Set(SkillCatalog.builtin.map { $0.id })
+        }
+        // Phase 7: backend service + sync bookkeeping + MCP servers.
+        backendURL = d.string(forKey: "backendURL") ?? ""
+        backendToken = Keychain.load(account: "backend-token")
+        if let saved = d.dictionary(forKey: "syncRevisions")
+            as? [String: Int] {
+            syncRevisions = saved
+        }
+        if let saved = d.dictionary(forKey: "syncStamps")
+            as? [String: Double] {
+            syncStamps = saved
+        }
+        if let data = d.data(forKey: "mcpServersJSON"),
+           let decoded = try? JSONDecoder().decode(
+               [MCPServerConfig].self, from: data) {
+            mcpServers = decoded
+        }
+        let savedSkill = d.string(forKey: "activeSkillID")
+        let knownIDs = Set(SkillCatalog.builtin.map { $0.id })
+            .union(customSkills.map { $0.id })
+        activeSkillID = savedSkill.flatMap {
+            knownIDs.contains($0) ? $0 : nil
+        }
         load()
     }
 
@@ -459,5 +655,122 @@ final class AppStore: ObservableObject {
         return nil
     }
 
-    var api: APIClient { APIClient(baseURL: baseURL, apiKey: apiKey) }
+    // MARK: Channels (Phase 4)
+
+    var activeChannel: ModelChannel? {
+        channels.first(where: { $0.id == activeChannelID })
+            ?? channels.first
+    }
+
+    private func persistChannels() {
+        let d = UserDefaults.standard
+        if let data = try? JSONEncoder().encode(channels) {
+            d.set(data, forKey: "channelsJSON")
+        }
+        if let activeChannelID {
+            d.set(activeChannelID.uuidString, forKey: "activeChannelID")
+        }
+    }
+
+    private func syncActiveChannel(_ mutate: (inout ModelChannel) -> Void) {
+        guard !applyingChannel, let id = activeChannelID,
+              let i = channels.firstIndex(where: { $0.id == id })
+        else { return }
+        mutate(&channels[i])
+        persistChannels()
+    }
+
+    /// Load a channel into the mirror (baseURL/models/apiKey). The
+    /// applyingChannel flag keeps didSet from writing the incoming
+    /// values into the outgoing channel or clobbering stored keys.
+    func switchChannel(id: UUID) {
+        guard let channel = channels.first(where: { $0.id == id })
+        else { return }
+        applyingChannel = true
+        activeChannelID = channel.id
+        baseURL = channel.baseURL
+        textModel = channel.textModel
+        imageModel = channel.imageModel
+        videoModel = channel.videoModel
+        audioModel = channel.audioModel
+        apiKey = Keychain.load(account: channel.apiKeyRef)
+        applyingChannel = false
+        persistChannels()
+    }
+
+    @discardableResult
+    func addChannel(_ channel: ModelChannel, apiKey newKey: String = "",
+                    activate: Bool = false) -> ModelChannel {
+        channels.append(channel)
+        if !newKey.isEmpty {
+            Keychain.save(newKey, account: channel.apiKeyRef)
+        }
+        persistChannels()
+        if activate { switchChannel(id: channel.id) }
+        return channel
+    }
+
+    /// Save an edited channel. apiKey nil = keep stored key; "" clears.
+    func updateChannel(_ channel: ModelChannel, apiKey newKey: String?) {
+        guard let i = channels.firstIndex(where: { $0.id == channel.id })
+        else { return }
+        channels[i] = channel
+        if let newKey {
+            Keychain.save(newKey, account: channel.apiKeyRef)
+        }
+        persistChannels()
+        if channel.id == activeChannelID {
+            if !channel.enabled,
+               let next = channels.first(where: {
+                   $0.enabled && $0.id != channel.id
+               }) {
+                switchChannel(id: next.id)
+            } else {
+                switchChannel(id: channel.id)
+            }
+        }
+    }
+
+    /// Delete a channel and its stored key. The last channel cannot be
+    /// deleted (the app always needs an active channel).
+    @discardableResult
+    func deleteChannel(id: UUID) -> Bool {
+        guard channels.count > 1,
+              let channel = channels.first(where: { $0.id == id })
+        else { return false }
+        channels.removeAll(where: { $0.id == id })
+        if !channels.contains(where: { $0.apiKeyRef == channel.apiKeyRef }) {
+            Keychain.delete(account: channel.apiKeyRef)
+        }
+        if activeChannelID == id, let next = channels.first {
+            switchChannel(id: next.id)
+        } else {
+            persistChannels()
+        }
+        return true
+    }
+
+    func storedKey(for channel: ModelChannel) -> String {
+        Keychain.load(account: channel.apiKeyRef)
+    }
+
+    /// Client for any channel (test connection / fetch models before
+    /// switching). apiKeyOverride lets the editor test unsaved input.
+    func api(for channel: ModelChannel,
+             apiKeyOverride: String? = nil) -> APIClient {
+        APIClient(baseURL: channel.baseURL,
+                  apiKey: apiKeyOverride ?? storedKey(for: channel),
+                  protocolKind: channel.protocolKind)
+    }
+
+    /// Fetch a channel's model list (also the connection test).
+    func fetchModels(channel: ModelChannel,
+                     apiKeyOverride: String? = nil) async throws -> [String] {
+        try await api(for: channel, apiKeyOverride: apiKeyOverride).models()
+    }
+
+    var api: APIClient {
+        APIClient(baseURL: baseURL, apiKey: apiKey,
+                  protocolKind: activeChannel?.protocolKind ?? "openai")
+    }
 }

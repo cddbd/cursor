@@ -1,6 +1,7 @@
 import SwiftUI
 import PhotosUI
 import AVKit
+import UniformTypeIdentifiers
 
 /// 画布只在打开某个项目后出现（从项目列表或助手 push 进来），不是顶级页签。
 struct CanvasView: View {
@@ -24,6 +25,18 @@ struct CanvasView: View {
     @State private var selectedIDs: Set<UUID> = []
     @State private var showSubjectLibrary = false
     @State private var showTimeline = false
+    @State private var mediaToolsNodeID: UUID? = nil
+    @State private var showGroupImporter = false
+    @State private var canvasNotice: String? = nil
+    @State private var showSkills = false
+    @State private var showReview = false
+    @State private var templateSave: TemplateSaveRequest? = nil
+
+    private struct TemplateSaveRequest: Identifiable {
+        var id = UUID()
+        var nodeIDs: Set<UUID>
+        var name: String
+    }
 
     private let nodeW: CGFloat = 210
     private let nodeH: CGFloat = 250
@@ -103,6 +116,7 @@ struct CanvasView: View {
                 }
                 .overlay(alignment: .bottom) {
                     VStack(spacing: 10) {
+                        workflowBar
                         batchBar
                         if multiSelect { multiSelectBar }
                     }
@@ -111,7 +125,8 @@ struct CanvasView: View {
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if let project, !project.nodes.isEmpty, !multiSelect,
-                       store.batchSummary?.isActive != true {
+                       store.batchSummary?.isActive != true,
+                       store.workflowRun?.running != true {
                         Button { fit(size: viewportSize) } label: {
                             Label("回到节点", systemImage: "scope")
                                 .font(.subheadline).fontWeight(.semibold)
@@ -173,6 +188,35 @@ struct CanvasView: View {
                                 Label("主体库", systemImage: "person.crop.rectangle")
                             }
                         }
+                        Section("工作流") {
+                            Button { runWholeCanvas() } label: {
+                                Label("运行全部工作流",
+                                      systemImage: "play.circle")
+                            }
+                            Button { showSkills = true } label: {
+                                Label("技能 / 工作流 / 案例",
+                                      systemImage: "graduationcap")
+                            }
+                        }
+                        Section("审片") {
+                            Button { showReview = true } label: {
+                                Label("审片（抽帧看构图/一致性）",
+                                      systemImage: "eye")
+                            }
+                        }
+                        Section("导入导出") {
+                            Button { showGroupImporter = true } label: {
+                                Label("导入分组到画布",
+                                      systemImage: "square.and.arrow.down")
+                            }
+                            Button {
+                                store.prepareProjectExportShare(
+                                    projectID: projectID)
+                            } label: {
+                                Label("导出工程包 .zip",
+                                      systemImage: "shippingbox")
+                            }
+                        }
                     } label: {
                         Image(systemName: "plus.circle.fill").font(.title3)
                     }
@@ -193,6 +237,91 @@ struct CanvasView: View {
             .fullScreenCover(isPresented: $showTimeline) {
                 TimelineView(projectID: projectID)
                     .environmentObject(store)
+            }
+            .sheet(isPresented: $showReview) {
+                ReviewView(projectID: projectID)
+                    .environmentObject(store)
+            }
+            .sheet(isPresented: $showSkills) {
+                NavigationStack {
+                    SkillsView(
+                        initialTab: 1,
+                        openProject: { pid in
+                            // Already on this canvas: just close and
+                            // let canvasFocus frame the new group.
+                            if pid != projectID {
+                                store.pendingOpenProjectID = pid
+                            }
+                        },
+                        onClose: { showSkills = false })
+                        .environmentObject(store)
+                }
+            }
+            .alert("存为工作流模板", isPresented: Binding(
+                get: { templateSave != nil },
+                set: { if !$0 { templateSave = nil } })) {
+                TextField("模板名", text: Binding(
+                    get: { templateSave?.name ?? "" },
+                    set: { newName in
+                        if var request = templateSave {
+                            request.name = newName
+                            templateSave = request
+                        }
+                    }))
+                Button("取消", role: .cancel) { templateSave = nil }
+                Button("保存") {
+                    if let request = templateSave {
+                        let name = request.name
+                            .trimmingCharacters(in: .whitespaces)
+                        if let saved = store.saveWorkflowTemplate(
+                            name: name.isEmpty ? "我的工作流" : name,
+                            projectID: projectID,
+                            nodeIDs: request.nodeIDs) {
+                            canvasNotice = "已存为工作流模板「\(saved.name)」（\(saved.nodes.count) 个节点），在技能页工作流里套用"
+                        } else {
+                            canvasNotice = "存模板失败：先选中节点或分组"
+                        }
+                        selectedIDs = []; multiSelect = false
+                    }
+                    templateSave = nil
+                }
+            } message: {
+                Text("节点标题、提示词、相对位置和连线会存成模板，可套用到其他项目。")
+            }
+            .sheet(item: Binding(
+                get: { mediaToolsNodeID.map { IdentifiedID(id: $0) } },
+                set: { mediaToolsNodeID = $0?.id })) { item in
+                MediaToolsView(projectID: projectID, nodeID: item.id)
+                    .environmentObject(store)
+            }
+            .fileImporter(isPresented: $showGroupImporter,
+                          allowedContentTypes: [.json],
+                          allowsMultipleSelection: false) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    do {
+                        let count = try store.importGroupFile(
+                            url: url, into: projectID)
+                        canvasNotice = "已导入分组（\(count) 个节点）"
+                    } catch {
+                        canvasNotice = "导入分组失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+                    }
+                case .failure(let error):
+                    canvasNotice = "导入分组失败：\(error.localizedDescription)"
+                }
+            }
+            .overlay(alignment: .top) {
+                if let canvasNotice {
+                    Text(canvasNotice).font(.subheadline)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Theme.card).cornerRadius(12)
+                        .overlay(RoundedRectangle(cornerRadius: 12)
+                            .stroke(Theme.cardBorder, lineWidth: 1))
+                        .padding(.top, 54).padding(.horizontal, 16)
+                        .onTapGesture { self.canvasNotice = nil }
+                }
             }
     }
 
@@ -236,6 +365,67 @@ struct CanvasView: View {
 
     // MARK: Batch / multi-select bars
 
+    /// 分组即工作流 run progress (waves by connection).
+    @ViewBuilder
+    private var workflowBar: some View {
+        if let run = store.workflowRun, run.projectID == projectID,
+           run.running || !run.message.isEmpty {
+            HStack(spacing: 10) {
+                if run.running {
+                    ProgressView(
+                        value: Double(run.done + run.failed),
+                        total: Double(max(1, run.total)))
+                        .frame(width: 80).tint(Theme.accent)
+                } else {
+                    Image(systemName: run.failed > 0
+                          ? "exclamationmark.circle.fill"
+                          : "checkmark.circle.fill")
+                        .foregroundColor(run.failed > 0 ? .orange : .green)
+                }
+                Text(run.message)
+                    .font(.subheadline).foregroundColor(.white)
+                    .lineLimit(2)
+                Spacer()
+                if run.running {
+                    Button("取消") { store.cancelWorkflowRun() }
+                        .font(.subheadline).foregroundColor(Theme.accent)
+                } else {
+                    Button { store.workflowRun = nil } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .foregroundColor(Theme.muted)
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 11)
+            .background(Theme.card).cornerRadius(14)
+            .overlay(RoundedRectangle(cornerRadius: 14)
+                .stroke(Theme.accent.opacity(0.5), lineWidth: 1))
+        }
+    }
+
+    private func runWholeCanvas() {
+        guard let project else { return }
+        let ids = project.nodes.map { $0.id }
+        guard project.nodes.contains(where: { $0.kind.isGeneratable })
+        else {
+            canvasNotice = "画布里还没有可生成的节点"
+            return
+        }
+        store.startWorkflowRun(projectID: projectID, nodeIDs: ids)
+        canvasNotice = "工作流运行中：按连线分批生成，上游失败跳过下游"
+    }
+
+    private func runGroup(_ group: CanvasNode) {
+        let members = (project?.nodes ?? [])
+            .filter { $0.groupID == group.id }
+        guard members.contains(where: { $0.kind.isGeneratable }) else {
+            canvasNotice = "分组「\(group.title)」里没有可生成的节点"
+            return
+        }
+        store.runGroup(projectID: projectID, groupID: group.id)
+        canvasNotice = "运行分组「\(group.title)」：按连线分批生成"
+    }
+
     @ViewBuilder
     private var batchBar: some View {
         if let summary = store.batchSummary, summary.total > 0,
@@ -275,25 +465,47 @@ struct CanvasView: View {
         let images = selected.filter { $0.kind == .image }.map { $0.id }
         let videos = selected.filter { $0.kind == .video }.map { $0.id }
         let groupable = selected.filter { $0.kind != .group }
-        return HStack(spacing: 12) {
-            Text("已选 \(selectedIDs.count)")
-                .font(.subheadline).fontWeight(.semibold).foregroundColor(.white)
-            Spacer()
-            Button("批量图片") { batchSelected(ids: images) }
-                .disabled(images.isEmpty)
-            Button("批量视频") { batchSelected(ids: videos) }
-                .disabled(videos.isEmpty)
-            Button("打组") { makeGroup(members: groupable) }
-                .disabled(groupable.count < 2)
-            Button("删除", role: .destructive) {
-                store.deleteNodes(projectID: projectID, ids: selectedIDs)
-                selectedIDs = []; multiSelect = false
-            }
-            .disabled(selectedIDs.isEmpty)
-            Button("取消") { selectedIDs = []; multiSelect = false }
+        let expanded = project.map {
+            store.expandedMemberIDs(project: $0, nodeIDs: selectedIDs)
+        } ?? selectedIDs
+        let hasGeneratable = (project?.nodes ?? []).contains {
+            expanded.contains($0.id) && $0.kind.isGeneratable
         }
-        .font(.subheadline).foregroundColor(Theme.accent)
-        .padding(.horizontal, 14).padding(.vertical, 12)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 14) {
+                Text("已选 \(selectedIDs.count)")
+                    .font(.subheadline).fontWeight(.semibold)
+                    .foregroundColor(.white)
+                Button("运行工作流") {
+                    store.startWorkflowRun(
+                        projectID: projectID, nodeIDs: Array(expanded))
+                    canvasNotice = "工作流运行中：按连线分批生成"
+                    selectedIDs = []; multiSelect = false
+                }
+                .disabled(!hasGeneratable)
+                Button("批量图片") { batchSelected(ids: images) }
+                    .disabled(images.isEmpty)
+                Button("批量视频") { batchSelected(ids: videos) }
+                    .disabled(videos.isEmpty)
+                Button("打组") { makeGroup(members: groupable) }
+                    .disabled(groupable.count < 2)
+                Button("导出分组") { exportSelectedGroup() }
+                    .disabled(groupable.isEmpty)
+                Button("存为模板") {
+                    templateSave = TemplateSaveRequest(
+                        nodeIDs: selectedIDs, name: "我的工作流")
+                }
+                .disabled(groupable.isEmpty && selected.isEmpty)
+                Button("删除", role: .destructive) {
+                    store.deleteNodes(projectID: projectID, ids: selectedIDs)
+                    selectedIDs = []; multiSelect = false
+                }
+                .disabled(selectedIDs.isEmpty)
+                Button("取消") { selectedIDs = []; multiSelect = false }
+            }
+            .font(.subheadline).foregroundColor(Theme.accent)
+            .padding(.horizontal, 14).padding(.vertical, 12)
+        }
         .background(Theme.card).cornerRadius(14)
         .overlay(RoundedRectangle(cornerRadius: 14)
             .stroke(Theme.cardBorder, lineWidth: 1))
@@ -325,6 +537,15 @@ struct CanvasView: View {
             }
         }
         selectedIDs = []; multiSelect = false
+    }
+
+    private func exportSelectedGroup() {
+        do {
+            store.pendingShareURL = try store.exportGroupToFile(
+                projectID: projectID, selectedIDs: selectedIDs)
+        } catch {
+            canvasNotice = "导出分组失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+        }
     }
 
     // MARK: Layers
@@ -429,6 +650,10 @@ struct CanvasView: View {
             HStack(spacing: 6) {
                 Image(systemName: node.kind.icon).foregroundColor(Theme.accent)
                 Text(node.title).font(.subheadline).fontWeight(.semibold).lineLimit(1)
+                if node.favorite {
+                    Image(systemName: "star.fill").font(.caption2)
+                        .foregroundColor(.yellow)
+                }
                 Spacer()
                 if multiSelect { selectionMark(node.id) }
                 else if node.kind.isGeneratable {
@@ -450,6 +675,18 @@ struct CanvasView: View {
                 }
             }
             .frame(height: 148).clipped()
+            .overlay(alignment: .topTrailing) {
+                if node.allResultURLs.count > 1 {
+                    Label("\(node.allResultURLs.count)",
+                          systemImage: "photo.stack")
+                        .font(.caption2).fontWeight(.semibold)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 7).padding(.vertical, 4)
+                        .background(Color.black.opacity(0.6))
+                        .cornerRadius(8)
+                        .padding(8)
+                }
+            }
             HStack(spacing: 8) {
                 Text(footerText(node, project: project))
                     .font(.caption2).foregroundColor(Theme.muted).lineLimit(1)
@@ -502,7 +739,7 @@ struct CanvasView: View {
                 promptPreview(node, placeholder: "点开编辑提示词")
             }
         case .video:
-            if node.resultURL != nil {
+            if node.hasResult {
                 // 卡片内不放播放器（会抢走点按/拖动）；点开节点在编辑页播放
                 VStack(spacing: 6) {
                     Image(systemName: "play.circle.fill").font(.largeTitle)
@@ -573,6 +810,8 @@ struct CanvasView: View {
                            alignment: .topLeading)
                     .padding(12)
             }
+        case .director:
+            directorCardBody(node)
         case .text, .group:
             promptPreview(node, placeholder: "点开编辑内容")
         }
@@ -599,6 +838,35 @@ struct CanvasView: View {
         }
     }
 
+    @ViewBuilder
+    private func directorCardBody(_ node: CanvasNode) -> some View {
+        let scene = DirectorScene.from(json: node.directorJSON)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "cube.transparent")
+                    .foregroundColor(Theme.accent)
+                Text(scene.template + "片场")
+                    .font(.caption).fontWeight(.semibold)
+                    .foregroundColor(.white)
+            }
+            Text(scene.characters.isEmpty
+                 ? "还没有角色"
+                 : scene.characters.map { $0.name }
+                     .joined(separator: "、"))
+                .font(.caption).foregroundColor(Theme.muted)
+                .lineLimit(2)
+            Text(scene.cameras.map { $0.shotType }
+                .joined(separator: " / ") + " 机位")
+                .font(.caption2).foregroundColor(Theme.muted)
+            Text("点开摆站位、调机位、导出首帧")
+                .font(.caption2).foregroundColor(Theme.accent)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .topLeading)
+        .padding(.top, 10)
+    }
+
     private func promptPreview(_ node: CanvasNode, placeholder: String) -> some View {
         VStack(spacing: 6) {
             Image(systemName: node.kind.icon).font(.title2).foregroundColor(Theme.muted)
@@ -610,8 +878,17 @@ struct CanvasView: View {
 
     private func footerText(_ node: CanvasNode, project: Project) -> String {
         switch node.kind {
-        case .video: return "\(node.aspectRatio) · \(node.duration)秒"
-        case .image: return node.aspectRatio
+        case .video:
+            var parts = ["\(node.aspectRatio)", "\(node.duration)秒"]
+            if !node.cameraMove.isEmpty { parts.append(node.cameraMove) }
+            if node.referenceMode != "reference" {
+                parts.append(ParamCompat.referenceModeLabel(node.referenceMode))
+            }
+            return parts.joined(separator: " · ")
+        case .image:
+            var parts = [node.aspectRatio, node.imageSize]
+            if node.count > 1 { parts.append("×\(node.count)") }
+            return parts.joined(separator: " · ")
         case .storyboard:
             return node.shots.isEmpty ? "分镜脚本"
                 : "\(node.shots.count) 镜 · 共 \(ShotOps.totalDuration(node.shots)) 秒"
@@ -625,6 +902,8 @@ struct CanvasView: View {
         case .markdown: return "Markdown · \(node.prompt.count) 字"
         case .text: return "文字"
         case .group: return "分组"
+        case .director:
+            return DirectorScene.from(json: node.directorJSON).summary
         }
     }
 
@@ -657,6 +936,55 @@ struct CanvasView: View {
             Button { store.generate(projectID: projectID, nodeID: node.id) } label: {
                 Label(node.kind == .audio ? "生成配音" : "生成",
                       systemImage: "wand.and.stars")
+            }
+        }
+        if node.kind == .image || node.kind == .video {
+            Button { mediaToolsNodeID = node.id } label: {
+                Label("媒体工具", systemImage: "wand.and.rays")
+            }
+        }
+        Button {
+            store.updateNode(projectID: projectID, nodeID: node.id) {
+                $0.favorite.toggle()
+            }
+        } label: {
+            Label(node.favorite ? "取消收藏" : "收藏",
+                  systemImage: node.favorite ? "star.fill" : "star")
+        }
+        if node.kind == .image && node.hasResult {
+            Button {
+                Task {
+                    if let card = await store.saveNodeAsSubject(
+                        projectID: projectID, nodeID: node.id) {
+                        canvasNotice = "已存为主体卡 @\(card.name)"
+                    } else {
+                        canvasNotice = "存主体卡失败：节点没有可用图片"
+                    }
+                }
+            } label: {
+                Label("存为主体卡", systemImage: "person.crop.rectangle")
+            }
+        }
+        if node.kind == .group {
+            Button { runGroup(node) } label: {
+                Label("运行分组（工作流）", systemImage: "play.circle")
+            }
+            Button {
+                templateSave = TemplateSaveRequest(
+                    nodeIDs: [node.id], name: node.title)
+            } label: {
+                Label("存为工作流模板", systemImage: "square.stack.3d.up")
+            }
+            Button {
+                do {
+                    store.pendingShareURL = try store.exportGroupToFile(
+                        projectID: projectID, groupID: node.id)
+                } catch {
+                    canvasNotice = "导出分组失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+                }
+            } label: {
+                Label("导出分组 .beeftv-group.json",
+                      systemImage: "square.and.arrow.up")
             }
         }
         if node.kind == .group {
@@ -815,11 +1143,18 @@ struct CanvasView: View {
         let title: String
         switch kind {
         case .storyboard: title = "分镜脚本"
+        case .director: title = "导演台"
         case .group: title = "新分组"
         case .subject: title = "新主体"
         default: title = "新\(kind.label)节点"
         }
         var node = CanvasNode(kind: kind, title: title, x: cx, y: cy)
+        if kind == .director {
+            let scene = DirectorScene.make(template: "客厅",
+                                           characterNames: [])
+            node.directorJSON = scene.jsonString()
+            node.prompt = DirectorExport.shotListText(scene: scene)
+        }
         if kind == .subject {
             // 主体节点背后必须有一张主体卡，建节点时一起建。
             let card = SubjectCard(name: "新主体", kind: "角色", desc: "")

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ProjectsView: View {
     @EnvironmentObject var store: AppStore
@@ -9,6 +10,12 @@ struct ProjectsView: View {
     @State private var renameTarget: Project? = nil
     @State private var renameText = ""
     @State private var deleteTarget: Project? = nil
+    @State private var showImporter = false
+    @State private var notice: String? = nil
+    @State private var showSkills = false
+    @State private var syncingID: UUID? = nil
+    @State private var conflictProject: Project? = nil
+    @State private var pullTarget: Project? = nil
 
     private let cols = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
 
@@ -45,10 +52,58 @@ struct ProjectsView: View {
         .background(Theme.bg)
         .navigationTitle("项目")
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button { showSkills = true } label: {
+                    Label("技能", systemImage: "graduationcap")
+                        .font(.subheadline).fontWeight(.semibold)
+                }
+                .foregroundColor(Theme.accent)
+                Button { showImporter = true } label: {
+                    Label("导入", systemImage: "square.and.arrow.down")
+                        .font(.subheadline).fontWeight(.semibold)
+                }
+                .foregroundColor(Theme.accent)
                 Button { newName = ""; showNew = true } label: {
                     Image(systemName: "plus.circle.fill").font(.title3)
                 }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let notice {
+                Text(notice).font(.subheadline).foregroundColor(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Theme.card).cornerRadius(12)
+                    .overlay(RoundedRectangle(cornerRadius: 12)
+                        .stroke(Theme.cardBorder, lineWidth: 1))
+                    .padding(.bottom, 96).padding(.horizontal, 16)
+            }
+        }
+        .sheet(isPresented: $showSkills) {
+            NavigationStack {
+                SkillsView(openProject: openProject,
+                           onClose: { showSkills = false })
+                    .environmentObject(store)
+            }
+        }
+        .fileImporter(isPresented: $showImporter,
+                      allowedContentTypes: [.json, .zip],
+                      allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                do {
+                    let imported = try store.importProjectFile(url: url)
+                    notice = "已导入\(imported.kind)「\(imported.project.name)」"
+                        + "（\(imported.project.nodes.count) 个节点"
+                        + (imported.restoredFiles > 0
+                           ? "，恢复 \(imported.restoredFiles) 个素材" : "")
+                        + "）"
+                    openProject(imported.project.id)
+                } catch {
+                    notice = "导入失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+                }
+            case .failure(let error):
+                notice = "导入失败：\(error.localizedDescription)"
             }
         }
         .alert("新建项目", isPresented: $showNew) {
@@ -69,6 +124,43 @@ struct ProjectsView: View {
                 renameTarget = nil
             }
         }
+        .confirmationDialog(
+            "同步冲突：本机和云端都改过，保留哪边？",
+            isPresented: Binding(
+                get: { conflictProject != nil },
+                set: { if !$0 { conflictProject = nil } }),
+            titleVisibility: .visible) {
+            Button("保留本机（覆盖云端）") {
+                if let target = conflictProject {
+                    resolve(target, keepLocal: true)
+                }
+                conflictProject = nil
+            }
+            Button("保留云端（覆盖本机）", role: .destructive) {
+                if let target = conflictProject {
+                    resolve(target, keepLocal: false)
+                }
+                conflictProject = nil
+            }
+            Button("先不处理", role: .cancel) { conflictProject = nil }
+        } message: {
+            Text("「\(conflictProject?.name ?? "")」两边都有新修改，"
+                 + "选一边保留，另一边会被覆盖。")
+        }
+        .confirmationDialog(
+            "从云端拉取会覆盖本机这个项目，继续？",
+            isPresented: Binding(
+                get: { pullTarget != nil },
+                set: { if !$0 { pullTarget = nil } }),
+            titleVisibility: .visible) {
+            Button("拉取并覆盖本机", role: .destructive) {
+                if let target = pullTarget {
+                    resolve(target, keepLocal: false)
+                }
+                pullTarget = nil
+            }
+            Button("取消", role: .cancel) { pullTarget = nil }
+        }
         .confirmationDialog("删除这个项目？节点和连线会一起删掉，已生成的素材链接也会失去。",
                             isPresented: Binding(
                                 get: { deleteTarget != nil },
@@ -79,6 +171,46 @@ struct ProjectsView: View {
                 deleteTarget = nil
             }
             Button("取消", role: .cancel) { deleteTarget = nil }
+        }
+    }
+
+    private func sync(_ project: Project) {
+        syncingID = project.id
+        Task {
+            do {
+                let outcome = try await store.syncProject(id: project.id)
+                if case .conflict = outcome {
+                    conflictProject = project
+                } else {
+                    notice = "「\(project.name)」\(outcome.summary)"
+                }
+            } catch {
+                notice = "同步失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+            }
+            syncingID = nil
+        }
+    }
+
+    private func resolve(_ project: Project, keepLocal: Bool) {
+        syncingID = project.id
+        Task {
+            do {
+                let outcome = try await store.resolveSyncConflict(
+                    id: project.id, keepLocal: keepLocal)
+                notice = "「\(project.name)」\(outcome.summary)"
+            } catch {
+                notice = "同步失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+            }
+            syncingID = nil
+        }
+    }
+
+    private func export(_ project: Project, format: String) {
+        do {
+            store.pendingShareURL = try store.exportProjectToFile(
+                projectID: project.id, format: format)
+        } catch {
+            notice = "导出失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
         }
     }
 
@@ -115,6 +247,13 @@ struct ProjectsView: View {
                     .font(.caption).foregroundColor(Theme.muted).lineLimit(1)
                 Text(updatedText(project.updatedAt) + "更新")
                     .font(.caption2).foregroundColor(Theme.muted).lineLimit(1)
+                if store.backendConfigured {
+                    Text(syncingID == project.id
+                         ? "同步中…"
+                         : store.syncStatusText(for: project))
+                        .font(.caption2).foregroundColor(Theme.muted)
+                        .lineLimit(1)
+                }
                 if isCurrent {
                     Text("当前项目").font(.caption2).fontWeight(.bold).foregroundColor(Theme.accent)
                 }
@@ -135,6 +274,38 @@ struct ProjectsView: View {
             }
             Button { store.duplicateProject(id: project.id) } label: {
                 Label("复制项目", systemImage: "plus.square.on.square")
+            }
+            Menu {
+                Button { export(project, format: "zip") } label: {
+                    Label("工程包 .zip（含素材）", systemImage: "shippingbox")
+                }
+                Button { export(project, format: "json") } label: {
+                    Label(".beeftv.json", systemImage: "doc.text")
+                }
+                Button { export(project, format: "desktop") } label: {
+                    Label("桌面画布 JSON", systemImage: "desktopcomputer")
+                }
+            } label: {
+                Label("导出 / 分享", systemImage: "square.and.arrow.up")
+            }
+            if store.backendConfigured {
+                Menu {
+                    Button { sync(project) } label: {
+                        Label("立即同步（自动判断推/拉）",
+                              systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    Button { resolve(project, keepLocal: true) } label: {
+                        Label("推送到云端（覆盖云端）",
+                              systemImage: "icloud.and.arrow.up")
+                    }
+                    Button { pullTarget = project } label: {
+                        Label("从云端拉取（覆盖本机）",
+                              systemImage: "icloud.and.arrow.down")
+                    }
+                } label: {
+                    Label("云同步 · \(store.syncStatusText(for: project))",
+                          systemImage: "icloud")
+                }
             }
             Button(role: .destructive) { deleteTarget = project } label: {
                 Label("删除", systemImage: "trash")

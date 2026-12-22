@@ -299,11 +299,19 @@ struct StoryboardEditorSections: View {
 
     private func batchSection(_ node: CanvasNode) -> some View {
         Section("批量生成") {
-            Text(QuoteEstimate(
-                images: node.shots.count,
-                videos: node.shots.count,
-                avgVideoSeconds: node.shots.isEmpty ? 6
-                    : max(4, ShotOps.totalDuration(node.shots) / node.shots.count)).summary)
+            Text(Pricing.summary(
+                    images: node.shots.count,
+                    videos: node.shots.count,
+                    avgSeconds: node.shots.isEmpty ? 6
+                        : max(4, ShotOps.totalDuration(node.shots)
+                              / node.shots.count),
+                    channel: store.activeChannel)
+                 + "\n" + QuoteEstimate(
+                    images: node.shots.count,
+                    videos: node.shots.count,
+                    avgVideoSeconds: node.shots.isEmpty ? 6
+                        : max(4, ShotOps.totalDuration(node.shots)
+                              / node.shots.count)).summary)
                 .font(.caption).foregroundColor(Theme.muted)
             HStack(spacing: 12) {
                 Button {
