@@ -14,3 +14,5 @@ iOS 短剧观看客户端，显示名「程多短剧」，Bundle ID `cn.7myz.hon
 用自己的证书签名安装。本地 macOS 也可运行 `bash scripts/build-unsigned.sh`。
 
 本应用为非官方客户端，与内容平台无隶属关系。
+
+1.0.8：点赞修复、预约上线提醒与下一季预约、缓存自动清理。
