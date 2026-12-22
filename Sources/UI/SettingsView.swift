@@ -925,7 +925,7 @@ struct StorageSettingsView: View {
     @State private var feedback: String?
     @State private var errorMessage: String?
     @AppStorage(CacheAutoClean.enabledKey) private var autoCleanEnabled = true
-    @AppStorage(CacheAutoClean.limitKey) private var autoCleanLimit: Int64 = CacheAutoClean.defaultLimit
+    @AppStorage(CacheAutoClean.limitKey) private var autoCleanLimit: Int = Int(CacheAutoClean.defaultLimit)
 
     private var isDownloadingUpdate: Bool {
         updates.phase == .downloading
@@ -1044,10 +1044,10 @@ struct StorageSettingsView: View {
                 Toggle("自动清理视频缓存", isOn: $autoCleanEnabled)
                     .accessibilityIdentifier("storage.autoClean")
                 Picker("缓存上限", selection: $autoCleanLimit) {
-                    Text("512 MB").tag(Int64(512 * 1024 * 1024))
-                    Text("1 GB").tag(Int64(1024 * 1024 * 1024))
-                    Text("2 GB").tag(Int64(2 * 1024 * 1024 * 1024))
-                    Text("4 GB").tag(Int64(4 * 1024 * 1024 * 1024))
+                    Text("512 MB").tag(512 * 1024 * 1024)
+                    Text("1 GB").tag(1024 * 1024 * 1024)
+                    Text("2 GB").tag(2 * 1024 * 1024 * 1024)
+                    Text("4 GB").tag(4 * 1024 * 1024 * 1024)
                 }
                 .disabled(!autoCleanEnabled)
                 .accessibilityIdentifier("storage.autoCleanLimit")

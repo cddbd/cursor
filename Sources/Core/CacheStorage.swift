@@ -35,7 +35,7 @@ enum CacheAutoClean {
         UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
     }
     static var limitBytes: Int64 {
-        let value = UserDefaults.standard.object(forKey: limitKey) as? Int64 ?? 0
+        let value = Int64(UserDefaults.standard.integer(forKey: limitKey))
         return value > 0 ? value : defaultLimit
     }
 }
