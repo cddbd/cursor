@@ -42,10 +42,16 @@ struct SettingsView: View {
                             .foregroundColor(testResult.hasPrefix("连接成功") ? .green : .red)
                     }
                 }
-                Section("模型") {
+                Section {
                     modelRow("文字 / 助手", $store.textModel)
                     modelRow("生图", $store.imageModel)
                     modelRow("生视频", $store.videoModel)
+                    modelRow("配音", $store.audioModel,
+                             placeholder: "未配置则用本机语音")
+                } header: {
+                    Text("模型")
+                } footer: {
+                    Text("配音模型留空时，音频节点用本机语音合成（离线）。填了模型名才走远程 /audio/speech。")
                 }
                 Section("数据") {
                     HStack {
@@ -54,7 +60,7 @@ struct SettingsView: View {
                     }
                     HStack {
                         Text("已生成素材"); Spacer()
-                        Text("\(store.projects.flatMap { $0.nodes }.filter { $0.resultURL != nil }.count)")
+                        Text("\(store.projects.flatMap { $0.nodes }.filter { $0.resultURL != nil || $0.audioFile != nil }.count)")
                             .foregroundColor(Theme.muted)
                     }
                 }
@@ -98,11 +104,12 @@ struct SettingsView: View {
         }
     }
 
-    private func modelRow(_ label: String, _ binding: Binding<String>) -> some View {
+    private func modelRow(_ label: String, _ binding: Binding<String>,
+                          placeholder: String = "") -> some View {
         HStack {
             Text(label)
             Spacer()
-            TextField("", text: binding)
+            TextField(placeholder, text: binding)
                 .multilineTextAlignment(.trailing)
                 .autocapitalization(.none).autocorrectionDisabled()
                 .submitLabel(.done)

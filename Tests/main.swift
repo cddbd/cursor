@@ -207,7 +207,7 @@ let img2 = ws.execute(toolCall("create_node",
 check("create_node ok", img1.ok && vid1.ok && img2.ok)
 check("create_node bad kind fails",
       !ws.execute(toolCall("create_node",
-          #"{"kind":"audio","title":"x","prompt":"y"}"#)).ok)
+          #"{"kind":"hologram","title":"x","prompt":"y"}"#)).ok)
 check("create_node missing prompt fails",
       !ws.execute(toolCall("create_node",
           #"{"kind":"image","title":"x"}"#)).ok)
@@ -368,6 +368,276 @@ check("execute prompt sequence",
       && AssistantFlow.agentExecuteSystemPrompt.contains("create_project")
       && AssistantFlow.agentExecuteSystemPrompt.contains("connect_nodes")
       && AssistantFlow.agentExecuteSystemPrompt.contains("不要给坐标"))
+
+// 13. Phase 2 migration: a 1.1.0 projects.json (no Phase 2 keys at all)
+//     must decode losslessly with defaults filled in.
+let legacyJSON = """
+[{"id":"11111111-1111-1111-1111-111111111111","name":"旧项目",
+"createdAt":"2026-12-22T10:00:00Z","updatedAt":"2026-12-22T10:00:00Z",
+"nodes":[
+ {"id":"22222222-2222-2222-2222-222222222222","kind":"image","title":"镜头1 首帧",
+  "prompt":"废墟少年","x":40,"y":60,"aspectRatio":"9:16","duration":6,
+  "generateAudio":true,"status":"done","progress":100,
+  "resultURL":"https://example.com/a.jpg","createdAt":"2026-12-22T10:00:00Z"},
+ {"id":"33333333-3333-3333-3333-333333333333","kind":"text","title":"梗概",
+  "prompt":"少年分水","x":300,"y":60,"aspectRatio":"9:16","duration":6,
+  "generateAudio":true,"status":"idle","progress":0,
+  "createdAt":"2026-12-22T10:00:00Z"}],
+"connections":[{"id":"44444444-4444-4444-4444-444444444444",
+ "from":"22222222-2222-2222-2222-222222222222",
+ "to":"33333333-3333-3333-3333-333333333333"}]}]
+"""
+if let data = legacyJSON.data(using: .utf8),
+   let back = try? dec.decode([Project].self, from: data), let p = back.first {
+    check("migration project kept", p.name == "旧项目" && p.nodes.count == 2
+          && p.connections.count == 1)
+    check("migration result kept", p.nodes[0].resultURL == "https://example.com/a.jpg"
+          && p.nodes[0].status == .done)
+    check("migration defaults filled", p.subjects.isEmpty
+          && p.nodes[0].shots.isEmpty && p.nodes[0].scriptText.isEmpty
+          && p.nodes[0].subjectID == nil && p.nodes[0].groupID == nil
+          && p.nodes[0].collapsed == false && p.nodes[0].groupW == 520
+          && p.nodes[0].groupH == 420 && p.nodes[0].voice == "默认"
+          && p.nodes[0].speed == 1.0 && p.nodes[0].emotion == "自然"
+          && p.nodes[0].audioFile == nil)
+} else {
+    check("migration decode", false)
+}
+
+// 14. New kinds round-trip with all Phase 2 fields.
+let card = SubjectCard(name: "少年", kind: "角色", desc: "十七岁，旧夹克",
+                       refFiles: ["a.jpg", "b.jpg"], version: 3, locked: true)
+let sbNode = CanvasNode(kind: .storyboard, title: "分镜脚本", x: 40, y: 60,
+                        shots: [Shot(no: 1, visual: "废墟", dialogue: "给你",
+                                     imagePrompt: "@少年 握水瓶",
+                                     videoPrompt: "推近", duration: 6,
+                                     subjectRefs: "@少年")],
+                        scriptText: "少年找到水。")
+let audioNode = CanvasNode(kind: .audio, title: "配音", prompt: "给你，水。",
+                           x: 820, y: 60, voice: "女声", speed: 1.2,
+                           emotion: "开心", audioFile: "a.caf")
+let groupNode = CanvasNode(kind: .group, title: "第一幕", x: 0, y: 0,
+                           collapsed: true, groupW: 700, groupH: 500)
+var memberNode = CanvasNode(kind: .markdown, title: "设定", prompt: "# 世界",
+                            x: 100, y: 100)
+memberNode.groupID = groupNode.id
+let subjectNode = CanvasNode(kind: .subject, title: "少年", x: 560, y: 60,
+                             subjectID: card.id)
+let p2 = Project(name: "Phase2",
+                 nodes: [sbNode, audioNode, groupNode, memberNode, subjectNode],
+                 connections: [], subjects: [card])
+if let data = try? enc.encode([p2]),
+   let back = try? dec.decode([Project].self, from: data), let p = back.first {
+    check("phase2 round-trip equal", p == p2)
+    check("phase2 kinds labels", NodeKind.allCases.count == 8
+          && NodeKind.storyboard.label == "分镜脚本"
+          && NodeKind.audio.isGeneratable
+          && !NodeKind.storyboard.isGeneratable
+          && !NodeKind.subject.isGeneratable
+          && !NodeKind.group.isGeneratable
+          && !NodeKind.markdown.isGeneratable
+          && !NodeKind.text.isGeneratable)
+} else {
+    check("phase2 round-trip", false)
+}
+
+// 15. ShotOps add/delete/move/renumber.
+var shots = ShotOps.add([], shot: Shot(visual: "一"))
+shots = ShotOps.add(shots, shot: Shot(visual: "二"))
+shots = ShotOps.add(shots, shot: Shot(visual: "三"))
+check("shotops add renumbers", shots.map { $0.no } == [1, 2, 3])
+shots = ShotOps.move(shots, from: 0, to: 3)
+check("shotops move to end", shots.map { $0.visual } == ["二", "三", "一"]
+      && shots.map { $0.no } == [1, 2, 3])
+shots = ShotOps.move(shots, from: 2, to: 0)
+check("shotops move to front", shots.map { $0.visual } == ["一", "二", "三"])
+shots = ShotOps.delete(shots, at: 1)
+check("shotops delete renumbers", shots.map { $0.visual } == ["一", "三"]
+      && shots.map { $0.no } == [1, 2])
+check("shotops delete out of range safe",
+      ShotOps.delete(shots, at: 99).count == 2)
+check("shotops total duration",
+      ShotOps.totalDuration([Shot(duration: 6), Shot(duration: 4)]) == 10)
+
+// 16. SubjectRef parsing + injection.
+check("subjectref parse basic",
+      SubjectRef.names(in: "@少年 在 @废墟街道 握着水瓶") == ["少年", "废墟街道"])
+check("subjectref parse punctuation stops",
+      SubjectRef.names(in: "@少年，抬头看@陌生人。") == ["少年", "陌生人"])
+check("subjectref parse bracketed",
+      SubjectRef.names(in: "@「少年阿明」走来") == ["少年阿明"])
+check("subjectref dedupe",
+      SubjectRef.names(in: "@少年 和 @少年") == ["少年"])
+check("subjectref none", SubjectRef.names(in: "没有引用").isEmpty)
+let injectCards = [
+    SubjectCard(name: "少年", kind: "角色", desc: "十七岁，旧夹克",
+                refFiles: ["boy.jpg"]),
+    SubjectCard(name: "废墟街道", kind: "场景", desc: "开裂柏油路",
+                refFiles: ["street.jpg", "boy.jpg"]),
+]
+let injected = SubjectRef.inject(prompt: "@少年 站在 @废墟街道，@路人甲 路过",
+                                 subjects: injectCards)
+check("subjectref inject appends settings",
+      injected.prompt.contains("【主体设定】")
+      && injected.prompt.contains("少年（角色）：十七岁，旧夹克")
+      && injected.prompt.contains("废墟街道（场景）：开裂柏油路")
+      && !injected.prompt.contains("路人甲（"))
+check("subjectref inject collects refs deduped",
+      injected.refFiles == ["boy.jpg", "street.jpg"])
+let noInject = SubjectRef.inject(prompt: "普通提示词", subjects: injectCards)
+check("subjectref no-op without refs",
+      noInject.prompt == "普通提示词" && noInject.refFiles.isEmpty)
+
+// 17. Storyboard shots JSON parse (AI拆镜 shape + variants).
+let shotsJSON = """
+这是镜头表：
+{"shots":[
+ {"visual":"废墟找水","dialogue":"","image_prompt":"@少年 握水瓶","video_prompt":"推近","duration":6,"subjects":"@少年"},
+ {"visual":"递水","dialogue":"给你","image_prompt":"递水特写","video_prompt":"手部特写","duration":99,"subjects":["少年","陌生人"]}]}
+"""
+if let parsedShots = StoryboardShotsParser.parse(shotsJSON) {
+    check("shots parse count+renumber", parsedShots.count == 2
+          && parsedShots[0].no == 1 && parsedShots[1].no == 2)
+    check("shots parse fields", parsedShots[0].visual == "废墟找水"
+          && parsedShots[1].dialogue == "给你"
+          && parsedShots[0].imagePrompt == "@少年 握水瓶")
+    check("shots parse duration clamped", parsedShots[1].duration == 15)
+    check("shots parse subjects array",
+          parsedShots[1].subjectRefs == "@少年 @陌生人")
+} else {
+    check("shots parse", false)
+}
+check("shots parse garbage rejected",
+      StoryboardShotsParser.parse("没有JSON") == nil)
+
+// 18. BatchLogic concurrency + progress.
+let batchIDs = (0..<5).map { _ in UUID() }
+let batchItems = batchIDs.map { BatchItem(id: $0, kind: "image") }
+check("batch next runnable respects limit",
+      BatchLogic.nextRunnable(items: batchItems, runningCount: 0)
+          == Array(batchIDs.prefix(3)))
+check("batch next runnable with running",
+      BatchLogic.nextRunnable(items: batchItems, runningCount: 2)
+          == Array(batchIDs.prefix(1)))
+check("batch next runnable full",
+      BatchLogic.nextRunnable(items: batchItems, runningCount: 3).isEmpty)
+var mixedBatch = batchItems
+mixedBatch[0].status = "done"; mixedBatch[1].status = "failed"
+mixedBatch[2].status = "running"
+let batchProgress = BatchLogic.progress(items: mixedBatch)
+check("batch progress", batchProgress.done == 1 && batchProgress.total == 5
+      && batchProgress.failed == 1)
+let batchSummary = BatchLogic.summary(projectID: nil, items: mixedBatch)
+check("batch summary", batchSummary.isActive && batchSummary.queued == 2
+      && batchSummary.failedNodeIDs == [batchIDs[1]])
+
+// 19. Script import: markdown strip + docx XML strip + stored zip.
+let mdText = ScriptImport.plainText(fromMarkdown: """
+# 第一场
+**少年**走进废墟。
+- 找到水瓶
+> 旁白：风很大
+[链接文字](https://example.com) 和 `代码`
+""")
+check("markdown strip", mdText.contains("第一场") && mdText.contains("少年走进废墟")
+      && !mdText.contains("#") && !mdText.contains("**")
+      && mdText.contains("链接文字") && !mdText.contains("https://"))
+let docXML = "<w:document><w:body><w:p><w:r><w:t>少年找到水。</w:t></w:r></w:p>"
+    + "<w:p><w:r><w:t>他说：&quot;给你&quot;&amp;笑了</w:t></w:r></w:p></w:body></w:document>"
+check("docx xml strip",
+      ScriptImport.textFromDocumentXML(docXML) == "少年找到水。\n他说：\"给你\"&笑了")
+// Minimal stored (uncompressed) zip with word/document.xml, built by hand.
+func storedZip(name: String, payload: Data) -> Data {
+    var out = Data()
+    func u16(_ v: Int) { out.append(UInt8(v & 0xff)); out.append(UInt8((v >> 8) & 0xff)) }
+    func u32(_ v: Int) {
+        out.append(UInt8(v & 0xff)); out.append(UInt8((v >> 8) & 0xff))
+        out.append(UInt8((v >> 16) & 0xff)); out.append(UInt8((v >> 24) & 0xff))
+    }
+    let nameBytes = [UInt8](name.utf8)
+    u32(0x04034b50); u16(20); u16(0); u16(0); u16(0); u16(0); u32(0)
+    u32(payload.count); u32(payload.count); u16(nameBytes.count); u16(0)
+    out.append(contentsOf: nameBytes); out.append(payload)
+    let cdStart = out.count
+    u32(0x02014b50); u16(20); u16(20); u16(0); u16(0); u16(0); u16(0); u32(0)
+    u32(payload.count); u32(payload.count); u16(nameBytes.count)
+    u16(0); u16(0); u16(0); u16(0); u32(0); u32(0)
+    out.append(contentsOf: nameBytes)
+    let cdSize = out.count - cdStart
+    u32(0x06054b50); u16(0); u16(0); u16(1); u16(1); u32(cdSize); u32(cdStart); u16(0)
+    return out
+}
+let docxData = storedZip(name: "word/document.xml",
+                         payload: Data(docXML.utf8))
+check("docx stored zip extraction",
+      ScriptImport.docxText(from: docxData) == "少年找到水。\n他说：\"给你\"&笑了")
+check("docx garbage rejected",
+      ScriptImport.docxText(from: Data("not a zip".utf8)) == nil)
+
+// 20. Group containment (center-in-frame).
+check("group contains center",
+      GroupLogic.containsCenter(groupX: 0, groupY: 0, groupW: 520, groupH: 420,
+                                nodeX: 100, nodeY: 80))
+check("group rejects outside",
+      !GroupLogic.containsCenter(groupX: 0, groupY: 0, groupW: 520, groupH: 420,
+                                 nodeX: 600, nodeY: 80))
+check("group edge center counts",
+      GroupLogic.containsCenter(groupX: 0, groupY: 0, groupW: 520, groupH: 420,
+                                nodeX: 520 - 105, nodeY: 420 - 125))
+
+// 21. Phase 2 agent tools end-to-end on the workspace.
+var ws2 = AgentWorkspace(projects: [], currentProjectID: nil)
+_ = ws2.execute(toolCall("create_project", #"{"name":"分镜片"}"#))
+let sbTool = ws2.execute(toolCall("create_storyboard",
+    #"{"title":"分镜脚本","script":"少年找到水","shots":[{"visual":"找水","image_prompt":"@少年 握水瓶","duration":6}]}"#))
+check("tool create_storyboard", sbTool.ok
+      && ws2.projects[0].nodes.first?.kind == .storyboard
+      && ws2.projects[0].nodes.first?.shots.count == 1)
+check("tool add_shot", ws2.execute(toolCall("add_shot",
+    #"{"node":"分镜脚本","visual":"递水","dialogue":"给你","duration":5}"#)).ok
+    && ws2.projects[0].nodes[0].shots.count == 2
+    && ws2.projects[0].nodes[0].shots[1].no == 2)
+check("tool update_shot", ws2.execute(toolCall("update_shot",
+    #"{"node":"分镜脚本","shot_no":2,"visual":"递水特写"}"#)).ok
+    && ws2.projects[0].nodes[0].shots[1].visual == "递水特写")
+check("tool update_shot missing shot fails",
+      !ws2.execute(toolCall("update_shot",
+          #"{"node":"分镜脚本","shot_no":9,"visual":"x"}"#)).ok)
+let subjTool = ws2.execute(toolCall("create_subject",
+    #"{"name":"少年","kind":"角色","desc":"十七岁，旧夹克"}"#))
+check("tool create_subject", subjTool.ok
+      && ws2.projects[0].subjects.count == 1
+      && ws2.projects[0].nodes.contains(where: {
+          $0.kind == .subject && $0.subjectID == ws2.projects[0].subjects[0].id
+      }))
+check("tool create_subject duplicate fails",
+      !ws2.execute(toolCall("create_subject", #"{"name":"少年"}"#)).ok)
+check("tool create_subject bad kind fails",
+      !ws2.execute(toolCall("create_subject",
+          #"{"name":"猫","kind":"动物"}"#)).ok)
+_ = ws2.execute(toolCall("create_node",
+    #"{"kind":"image","title":"镜头1 首帧","prompt":"@少年 握水瓶"}"#))
+_ = ws2.execute(toolCall("create_node",
+    #"{"kind":"audio","title":"配音1","prompt":"给你，水。"}"#))
+check("tool create_node audio kind ok",
+      ws2.projects[0].nodes.contains(where: { $0.kind == .audio }))
+let batchTool = ws2.execute(toolCall("batch_generate", #"{"kind":"all"}"#))
+check("tool batch_generate queues generatable only", batchTool.ok
+      && batchTool.batchNodeIDs.count == 2
+      && batchTool.batchProjectID == ws2.projects[0].id)
+check("tool batch_generate gated", AgentTools.isGated("batch_generate"))
+check("tool batch_generate empty fails",
+      !ws2.execute(toolCall("batch_generate", #"{"kind":"video"}"#)).ok)
+let inspect2 = ws2.execute(toolCall("inspect_canvas", "{}"))
+check("inspect includes subjects+shots", inspect2.ok
+      && inspect2.contentForModel.contains("少年")
+      && inspect2.contentForModel.contains("shots"))
+check("route storyboard table", AssistantFlow.isToolRequest("把分镜表建好"))
+check("route subject card", AssistantFlow.isToolRequest("给少年建个主体卡"))
+check("route batch", AssistantFlow.isToolRequest("批量生成全部首帧"))
+check("voice preset api mapping", VoicePreset.apiVoice(for: "女声") == "nova"
+      && VoicePreset.apiVoice(for: "默认") == "alloy")
+
 
 if failures > 0 {
     print("SELF-TESTS FAILED: \(failures)")

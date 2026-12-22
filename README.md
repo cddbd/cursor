@@ -14,3 +14,12 @@ Build retrigger: 2026-12-22 (run #10 cancelled by runner capacity).
 1.0.3: discuss-first assistant flow; preset fills composer; confirm plan before building.
 
 1.1.0: Phase 1 assistant tooling — muse-spark tool_calls drive canvas tools (inspect/create/update/connect/delete/generate/plan/quote), plan-confirm executes via tools, tool cards + plan checklist in chat, gated generate/delete confirm.
+
+Phase 2 (unreleased, coordinator integrates): node expansion + batch —
+storyboard node （剧本导入 txt/md/docx、AI拆镜、镜头表、逐镜/批量生成首帧与视频）,
+audio node （台词 TTS：默认本机语音合成，配置配音模型后走远程 /audio/speech；导入/录音/播放）,
+subject cards （角色/场景/道具、参考图、版本/锁定、提示词 @主体 注入设定与参考图、主体库）,
+markdown node （编辑+预览）, group node （虚线框、折叠、拖动带成员、拖入/拖出归组）,
+canvas multi-select batch generation (concurrency 3, cancel/retry),
+agent tools create_storyboard/add_shot/update_shot/create_subject/batch_generate.
+1.1.0 projects.json migrates via decodeIfPresent defaults (CI self-tested).

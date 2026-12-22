@@ -18,7 +18,10 @@ struct AssetsView: View {
         let scope = currentOnly ? store.projects.filter { $0.id == store.currentProject?.id }
                                 : store.projects
         return scope.flatMap { p in
-            p.nodes.filter { $0.resultURL != nil && $0.kind != .text }
+            p.nodes.filter {
+                (($0.kind == .image || $0.kind == .video) && $0.resultURL != nil)
+                    || ($0.kind == .audio && $0.audioFile != nil)
+            }
                 .map { AssetItem(projectName: p.name, node: $0) }
         }
         .filter { filter == nil || $0.node.kind == filter }
@@ -42,6 +45,7 @@ struct AssetsView: View {
                     Text("全部").tag(NodeKind?.none)
                     Text("图片").tag(NodeKind?.some(.image))
                     Text("视频").tag(NodeKind?.some(.video))
+                    Text("音频").tag(NodeKind?.some(.audio))
                 }
                 .pickerStyle(.segmented)
                 .padding(14)
@@ -92,7 +96,9 @@ struct AssetsView: View {
                 }
             } else {
                 VStack(spacing: 6) {
-                    Image(systemName: "play.circle.fill").font(.title).foregroundColor(Theme.accent)
+                    Image(systemName: asset.node.kind == .audio
+                          ? "waveform" : "play.circle.fill")
+                        .font(.title).foregroundColor(Theme.accent)
                     Text(asset.node.title).font(.caption2).lineLimit(2)
                         .multilineTextAlignment(.center).padding(.horizontal, 6)
                 }
@@ -114,14 +120,47 @@ struct AssetsView: View {
 
 struct AssetDetailView: View {
     var asset: AssetItem
+    @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
+    @StateObject private var playback = AudioPlayback()
     @State private var saving = false
     @State private var notice: String? = nil
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
-                if let s = asset.node.resultURL, let url = URL(string: s) {
+                if asset.node.kind == .audio, let file = asset.node.audioFile {
+                    Image(systemName: "waveform").font(.system(size: 64))
+                        .foregroundColor(Theme.accent)
+                        .padding(.top, 40)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(asset.node.title).font(.headline)
+                        Text("\(asset.projectName) · \(asset.node.voice) · \(asset.node.emotion)")
+                            .font(.subheadline).foregroundColor(Theme.muted)
+                        if !asset.node.prompt.isEmpty {
+                            Text(asset.node.prompt).font(.subheadline)
+                                .foregroundColor(Theme.muted).lineLimit(4)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 12) {
+                        PrimaryButton(
+                            title: playback.playingKey == asset.node.id.uuidString
+                                ? "停止" : "播放",
+                            icon: playback.playingKey == asset.node.id.uuidString
+                                ? "stop.circle.fill" : "play.circle.fill") {
+                            playback.toggle(
+                                url: store.refsDir.appendingPathComponent(file),
+                                key: asset.node.id.uuidString)
+                        }
+                        ShareLink(item: store.refsDir.appendingPathComponent(file)) {
+                            Label("分享 / 保存", systemImage: "square.and.arrow.up")
+                                .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity).padding(.vertical, 13)
+                                .background(Theme.card).foregroundColor(.white).cornerRadius(14)
+                        }
+                    }
+                } else if let s = asset.node.resultURL, let url = URL(string: s) {
                     if asset.node.kind == .image {
                         AsyncImage(url: url) { phase in
                             if let image = phase.image {
@@ -162,6 +201,7 @@ struct AssetDetailView: View {
             .background(Theme.bg)
             .navigationTitle(asset.node.kind.label)
             .navigationBarTitleDisplayMode(.inline)
+            .onDisappear { playback.stop() }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }

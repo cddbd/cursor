@@ -83,6 +83,8 @@ enum AssistantFlow {
             "生成镜头", "生成首帧", "生成图片", "生成视频", "生成这张",
             "生成这个", "生成节点", "开始生成", "全部生成", "批量生成",
             "估价", "报价", "要多少token", "要多少 token", "成本估算",
+            "分镜表", "主体卡", "主体库", "批量", "拆镜", "加镜头",
+            "改镜头", "生成配音", "配音节点",
         ]
         if patterns.contains(where: { t.contains($0) }) { return true }
         // "生成「镜头1 首帧」" style with an explicit quoted node title.
@@ -102,6 +104,7 @@ enum AssistantFlow {
     4. 节点位置由 App 自动排版，不要给坐标。引用节点用短 id 或准确标题。
     5. 工具报错时看错误信息修正后重试一次；还不行就如实告诉用户。
     6. 用户只是闲聊或聊创意时正常回答，不要乱动工具。
+    7. 分镜表用 create_storyboard/add_shot/update_shot；角色/场景/道具设定用 create_subject 建主体卡，提示词里 @主体名 引用；一次生成多个节点用 batch_generate（会弹确认）。
     """
 
     /// System prompt for executing a user-confirmed plan via tools.
@@ -117,7 +120,7 @@ enum AssistantFlow {
     4. connect_nodes：每个镜头的首帧→视频；上一镜视频→下一镜首帧，串成一条链。
     5. quote_estimate：估算全部生成的大致耗时。
     6. plan_update 更新 completed 到全部完成，然后用自然语言总结：项目名、几个镜头、怎么生成。不要再调用工具。
-    铁律：节点位置由 App 自动排版，不要给坐标；引用节点用准确标题；除非方案或用户明确要求立即生成，否则不要调用 generate_image/generate_video——建好节点等用户在画布上逐个生成。工具报错就看错误修正重试，不要放弃。
+    铁律：节点位置由 App 自动排版，不要给坐标；引用节点用准确标题；除非方案或用户明确要求立即生成，否则不要调用 generate_image/generate_video/batch_generate——建好节点等用户在画布上生成。方案里有明确人物/场景设定时，可先 create_subject 建主体卡并在提示词里 @主体名 引用；也可以用 create_storyboard 建分镜表节点。工具报错就看错误修正重试，不要放弃。
     """
 
     /// User prompt for the tool-execution turn after plan confirmation

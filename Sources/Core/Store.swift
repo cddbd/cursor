@@ -61,6 +61,15 @@ final class AppStore: ObservableObject {
     @Published var textModel: String { didSet { UserDefaults.standard.set(textModel, forKey: "textModel") } }
     @Published var imageModel: String { didSet { UserDefaults.standard.set(imageModel, forKey: "imageModel") } }
     @Published var videoModel: String { didSet { UserDefaults.standard.set(videoModel, forKey: "videoModel") } }
+    /// 配音模型：默认空 = 本机语音合成（代理 /models 无音频模型，2026-12-22 实测）。
+    /// 填了才走远程 POST /audio/speech。
+    @Published var audioModel: String { didSet { UserDefaults.standard.set(audioModel, forKey: "audioModel") } }
+    /// 批量生成进度（画布批量条渲染）；队列本体在 Generation.swift 维护。
+    @Published var batchSummary: BatchSummary? = nil
+    var batchItems: [BatchItem] = []
+    var batchProjectID: UUID? = nil
+    var batchCancelled = false
+    var batchLoopRunning = false
     @Published var apiKey: String { didSet { Keychain.save(apiKey) } }
     @Published var generatingNodeIDs: Set<UUID> = []
     /// 助手建完分镜后请求画布把镜头对准新节点（跨 Tab 共享状态）
@@ -79,6 +88,7 @@ final class AppStore: ObservableObject {
         textModel = d.string(forKey: "textModel") ?? "muse-spark"
         imageModel = d.string(forKey: "imageModel") ?? "muse-image-2.0"
         videoModel = d.string(forKey: "videoModel") ?? "muse-video-2.0"
+        audioModel = d.string(forKey: "audioModel") ?? ""
         apiKey = Keychain.load()
         load()
     }
@@ -124,6 +134,40 @@ final class AppStore: ObservableObject {
                         if !n.x.isFinite || !n.y.isFinite || abs(n.x) > 100000 || abs(n.y) > 100000 {
                             projects[pi].nodes[ni].x = 40 + Double(ni % 2) * 260
                             projects[pi].nodes[ni].y = 60 + Double(ni / 2) * 300
+                        }
+                    }
+                }
+                // Phase 2 迁移修复：镜头重编号、悬空 group/subject 引用清掉、
+                // 上次会话中断的镜头生成状态复位。
+                for pi in projects.indices {
+                    let groupIDs = Set(projects[pi].nodes
+                        .filter { $0.kind == .group }.map { $0.id })
+                    let subjectIDs = Set(projects[pi].subjects.map { $0.id })
+                    let nodeIDs = Set(projects[pi].nodes.map { $0.id })
+                    for ni in projects[pi].nodes.indices {
+                        if let gid = projects[pi].nodes[ni].groupID,
+                           !groupIDs.contains(gid) {
+                            projects[pi].nodes[ni].groupID = nil
+                        }
+                        if let sid = projects[pi].nodes[ni].subjectID,
+                           !subjectIDs.contains(sid) {
+                            projects[pi].nodes[ni].subjectID = nil
+                        }
+                        if !projects[pi].nodes[ni].shots.isEmpty {
+                            projects[pi].nodes[ni].shots = ShotOps.renumber(
+                                projects[pi].nodes[ni].shots.map { shot in
+                                    var m = shot
+                                    if m.status == "running" || m.status == "queued" {
+                                        m.status = "failed"
+                                    }
+                                    if let img = m.imageNodeID, !nodeIDs.contains(img) {
+                                        m.imageNodeID = nil
+                                    }
+                                    if let vid = m.videoNodeID, !nodeIDs.contains(vid) {
+                                        m.videoNodeID = nil
+                                    }
+                                    return m
+                                })
                         }
                     }
                 }
@@ -192,9 +236,25 @@ final class AppStore: ObservableObject {
         copy.id = UUID(); copy.name = src.name + " 副本"
         copy.createdAt = Date(); copy.updatedAt = Date()
         var idMap: [UUID: UUID] = [:]
+        for n in src.nodes { idMap[n.id] = UUID() }
+        var subjectMap: [UUID: UUID] = [:]
+        copy.subjects = src.subjects.map { card in
+            var m = card; m.id = UUID(); subjectMap[card.id] = m.id
+            return m
+        }
         copy.nodes = src.nodes.map { n in
-            var m = n; m.id = UUID(); idMap[n.id] = m.id
+            var m = n; m.id = idMap[n.id] ?? UUID()
             if m.status == .running || m.status == .queued { m.status = .idle }
+            m.groupID = n.groupID.flatMap { idMap[$0] }
+            m.subjectID = n.subjectID.flatMap { subjectMap[$0] }
+            m.shots = n.shots.map { shot in
+                var sh = shot
+                sh.id = UUID()
+                sh.imageNodeID = shot.imageNodeID.flatMap { idMap[$0] }
+                sh.videoNodeID = shot.videoNodeID.flatMap { idMap[$0] }
+                if sh.status == "running" || sh.status == "queued" { sh.status = "idle" }
+                return sh
+            }
             return m
         }
         copy.connections = src.connections.compactMap { c in
@@ -232,6 +292,64 @@ final class AppStore: ObservableObject {
     func node(projectID: UUID, nodeID: UUID) -> CanvasNode? {
         projects.first(where: { $0.id == projectID })?.nodes.first(where: { $0.id == nodeID })
     }
+    // MARK: Subject library CRUD
+    func subject(projectID: UUID, subjectID: UUID) -> SubjectCard? {
+        projects.first(where: { $0.id == projectID })?.subjects
+            .first(where: { $0.id == subjectID })
+    }
+    @discardableResult
+    func addSubject(projectID: UUID, card: SubjectCard) -> SubjectCard {
+        mutateProject(id: projectID) { $0.subjects.append(card) }
+        return card
+    }
+    func updateSubject(projectID: UUID, subjectID: UUID,
+                       _ body: (inout SubjectCard) -> Void) {
+        guard let pi = projects.firstIndex(where: { $0.id == projectID }),
+              let si = projects[pi].subjects.firstIndex(where: { $0.id == subjectID })
+        else { return }
+        body(&projects[pi].subjects[si])
+        projects[pi].updatedAt = Date()
+        save()
+    }
+    func deleteSubject(projectID: UUID, subjectID: UUID) {
+        mutateProject(id: projectID) { p in
+            p.subjects.removeAll(where: { $0.id == subjectID })
+            for ni in p.nodes.indices where p.nodes[ni].subjectID == subjectID {
+                p.nodes[ni].subjectID = nil
+            }
+        }
+    }
+
+    /// Delete nodes + their connections; deleting a group keeps its
+    /// members (groupID cleared), deleting a shot-linked node clears
+    /// the shot link so the storyboard never points at a ghost.
+    func deleteNodes(projectID: UUID, ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        mutateProject(id: projectID) { p in
+            p.nodes.removeAll(where: { ids.contains($0.id) })
+            p.connections.removeAll(where: {
+                ids.contains($0.from) || ids.contains($0.to)
+            })
+            for ni in p.nodes.indices {
+                if let gid = p.nodes[ni].groupID, ids.contains(gid) {
+                    p.nodes[ni].groupID = nil
+                }
+                for si in p.nodes[ni].shots.indices {
+                    if let img = p.nodes[ni].shots[si].imageNodeID,
+                       ids.contains(img) {
+                        p.nodes[ni].shots[si].imageNodeID = nil
+                        p.nodes[ni].shots[si].status = "idle"
+                    }
+                    if let vid = p.nodes[ni].shots[si].videoNodeID,
+                       ids.contains(vid) {
+                        p.nodes[ni].shots[si].videoNodeID = nil
+                        p.nodes[ni].shots[si].status = "idle"
+                    }
+                }
+            }
+        }
+    }
+
     /// Reference image URL coming from a connected upstream image node, if any.
     func upstreamImageURL(projectID: UUID, nodeID: UUID) -> String? {
         guard let p = projects.first(where: { $0.id == projectID }) else { return nil }

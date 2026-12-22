@@ -119,6 +119,45 @@ struct APIClient {
         return response
     }
 
+    /// Non-streaming chat, returns assistant text. Used where a single
+    /// JSON answer is wanted without delta handling.
+    func chatJSON(model: String, messages: [[String: String]]) async throws -> String {
+        let req = try request("/chat/completions", method: "POST", json: [
+            "model": model, "messages": messages, "stream": false
+        ], timeout: 300)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let obj = try parse(data, resp)
+        let choices = obj["choices"] as? [[String: Any]] ?? []
+        let message = choices.first?["message"] as? [String: Any] ?? [:]
+        if let content = message["content"] as? String, !content.isEmpty {
+            return content
+        }
+        throw APIError(message: "模型没有返回内容，稍后再试")
+    }
+
+    /// Remote TTS: POST /audio/speech -> audio bytes (mp3).
+    /// Only used when the user configured an audio model in Settings;
+    /// the default muse proxy has no audio model (checked 2026-12-22),
+    /// so audio nodes normally synthesize on-device (Speech.swift).
+    func synthesizeSpeech(model: String, input: String, voice: String,
+                          speed: Double) async throws -> Data {
+        let req = try request("/audio/speech", method: "POST", json: [
+            "model": model, "input": input, "voice": voice,
+            "speed": max(0.25, min(4.0, speed)),
+            "response_format": "mp3",
+        ], timeout: 180)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code >= 400 {
+            _ = try parse(data, resp)   // throws with server message
+            throw APIError(message: "配音接口请求失败（HTTP \(code)）")
+        }
+        guard !data.isEmpty else {
+            throw APIError(message: "配音接口没有返回音频")
+        }
+        return data
+    }
+
     // MARK: Image generation (async task + poll)
     func generateImage(model: String, prompt: String, aspectRatio: String,
                        referenceData: Data?, referenceURL: String?,

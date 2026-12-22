@@ -31,6 +31,8 @@ struct ToolExecutionResult {
     var generationProjectID: UUID? = nil   // set by generate_* on success
     var generationNodeID: UUID? = nil
     var planSteps: [PlanStep]? = nil       // set by plan_update
+    var batchProjectID: UUID? = nil        // set by batch_generate
+    var batchNodeIDs: [UUID] = []
 }
 
 // MARK: - Tool registry
@@ -39,13 +41,15 @@ enum AgentTools {
     static let allNames = ["inspect_canvas", "create_project", "create_node",
                            "update_node", "connect_nodes", "delete_node",
                            "generate_image", "generate_video",
-                           "plan_update", "quote_estimate"]
+                           "plan_update", "create_storyboard", "add_shot",
+                           "update_shot", "create_subject", "batch_generate",
+                           "quote_estimate"]
 
     /// Tools that spend generation quota or destroy work: they need the
     /// confirm gate (plan confirmation authorizes them for that plan;
     /// ad-hoc requests show an inline confirm card first).
     static let gatedNames: Set<String> = ["generate_image", "generate_video",
-                                          "delete_node"]
+                                          "delete_node", "batch_generate"]
     static func isGated(_ name: String) -> Bool { gatedNames.contains(name) }
 
     static func label(for name: String) -> String {
@@ -60,6 +64,11 @@ enum AgentTools {
         case "generate_video": return "生成视频"
         case "plan_update": return "制作计划"
         case "quote_estimate": return "费用估算"
+        case "create_storyboard": return "新建分镜表"
+        case "add_shot": return "添加镜头"
+        case "update_shot": return "修改镜头"
+        case "create_subject": return "新建主体卡"
+        case "batch_generate": return "批量生成"
         default: return name
         }
     }
@@ -76,6 +85,11 @@ enum AgentTools {
         case "generate_video": return "film"
         case "plan_update": return "list.bullet.clipboard"
         case "quote_estimate": return "yensign.circle"
+        case "create_storyboard": return "list.bullet.rectangle"
+        case "add_shot": return "plus.rectangle.on.rectangle"
+        case "update_shot": return "pencil.and.list.clipboard"
+        case "create_subject": return "person.crop.rectangle.badge.plus"
+        case "batch_generate": return "square.stack.3d.up"
         default: return "wrench.and.screwdriver"
         }
     }
@@ -133,6 +147,42 @@ enum AgentTools {
                             "items": ["type": "string"]],
                   "completed": int("已完成步数，默认 0")],
                  required: ["steps"]),
+            tool("create_storyboard",
+                 "新建分镜脚本节点（镜头表）。可带 script 剧本文本和 shots 镜头数组；之后用 add_shot/update_shot 维护，用户在节点里逐镜或批量生成首帧/视频。",
+                 ["title": str("分镜表标题，如「分镜脚本」"),
+                  "script": str("剧本文本（可选）"),
+                  "shots": ["type": "array",
+                            "description": "镜头数组（可选），每项含 visual/dialogue/image_prompt/video_prompt/duration/subjects",
+                            "items": ["type": "object"] as [String: Any]] as [String: Any]],
+                 required: ["title"]),
+            tool("add_shot", "给分镜脚本节点添加一个镜头。",
+                 ["node": nodeRef,
+                  "visual": str("画面描述"),
+                  "dialogue": str("台词（可选）"),
+                  "image_prompt": str("首帧图片提示词，可用 @主体名 引用主体卡"),
+                  "video_prompt": str("视频提示词（镜头运动与动作）"),
+                  "duration": int("时长秒，4-15，默认 6"),
+                  "subjects": str("关联主体，如 @少年 @废墟街道（可选）")],
+                 required: ["node", "visual"]),
+            tool("update_shot", "修改分镜脚本里某个镜头，只传要改的字段。",
+                 ["node": nodeRef,
+                  "shot_no": int("镜号（从 1 开始）"),
+                  "visual": str("新画面描述"),
+                  "dialogue": str("新台词"),
+                  "image_prompt": str("新首帧提示词"),
+                  "video_prompt": str("新视频提示词"),
+                  "duration": int("新时长秒，4-15"),
+                  "subjects": str("新关联主体，如 @少年")],
+                 required: ["node", "shot_no"]),
+            tool("create_subject",
+                 "新建主体卡（角色/场景/道具）并在画布上放一个主体节点。之后图片/视频提示词里用 @名字 引用，生成时自动注入主体设定和参考图。",
+                 ["name": str("主体名，如「少年」「废墟街道」"),
+                  "kind": str("类型：角色 / 场景 / 道具，默认角色"),
+                  "desc": str("主体设定描述（外貌/服装/氛围等）")],
+                 required: ["name"]),
+            tool("batch_generate",
+                 "批量生成当前项目里未生成的节点（并发上限 3，画布上看进度）。kind: image 只图 / video 只视频 / audio 只配音 / all 全部可生成节点。",
+                 ["kind": str("image / video / audio / all，默认 all")]),
             tool("quote_estimate",
                  "估算生成成本与耗时（估算值，非实际计费）。不传数量时按当前项目未生成的图片/视频节点数估算。",
                  ["images": int("要生成的图片张数"),
@@ -303,7 +353,13 @@ struct AgentWorkspace {
     /// one row per scene; collisions (existing manual layout) shift down.
     static func nextPosition(kind: NodeKind, in project: Project) -> CGPoint {
         let sameKind = project.nodes.filter { $0.kind == kind }.count
-        let x: Double = kind == .image ? 40 : (kind == .video ? 300 : 560)
+        let x: Double
+        switch kind {
+        case .image, .storyboard, .group: x = 40
+        case .video: x = 300
+        case .text, .markdown, .subject: x = 560
+        case .audio: x = 820
+        }
         var y = 60 + Double(sameKind) * 300
         func collides(_ y: Double) -> Bool {
             project.nodes.contains {
@@ -315,11 +371,28 @@ struct AgentWorkspace {
     }
 
     private func nodeDict(_ n: CanvasNode) -> [String: Any] {
-        ["id": Self.shortID(n.id), "kind": n.kind.rawValue, "title": n.title,
-         "status": n.status.rawValue, "aspect_ratio": n.aspectRatio,
-         "duration": n.duration,
-         "prompt": String(n.prompt.prefix(160)),
-         "has_result": n.resultURL != nil]
+        var d: [String: Any] = [
+            "id": Self.shortID(n.id), "kind": n.kind.rawValue, "title": n.title,
+            "status": n.status.rawValue, "aspect_ratio": n.aspectRatio,
+            "duration": n.duration,
+            "prompt": String(n.prompt.prefix(160)),
+            "has_result": n.resultURL != nil || n.audioFile != nil]
+        if n.kind == .storyboard {
+            d["shots"] = n.shots.map { shot in
+                ["no": shot.no, "visual": String(shot.visual.prefix(80)),
+                 "dialogue": String(shot.dialogue.prefix(60)),
+                 "duration": shot.duration, "status": shot.status,
+                 "subjects": shot.subjectRefs] as [String: Any]
+            }
+            d["script_chars"] = n.scriptText.count
+        }
+        if let sid = n.subjectID { d["subject_id"] = Self.shortID(sid) }
+        if let gid = n.groupID { d["group_id"] = Self.shortID(gid) }
+        if n.kind == .audio {
+            d["voice"] = n.voice; d["emotion"] = n.emotion
+            d["has_audio"] = n.audioFile != nil
+        }
+        return d
     }
 
     mutating func execute(_ call: ToolCallRequest) -> ToolExecutionResult {
@@ -351,13 +424,16 @@ struct AgentWorkspace {
         let args = try AgentTools.parseArguments(call.argumentsJSON)
         func done(_ summary: String, _ payload: [String: Any],
                   created: UUID? = nil, genProject: UUID? = nil,
-                  genNode: UUID? = nil, plan: [PlanStep]? = nil) -> ToolExecutionResult {
+                  genNode: UUID? = nil, plan: [PlanStep]? = nil,
+                  batchProject: UUID? = nil,
+                  batchNodes: [UUID] = []) -> ToolExecutionResult {
             var p = payload; p["ok"] = true
             return ToolExecutionResult(
                 callID: call.id, name: call.name, ok: true, summary: summary,
                 contentForModel: AgentTools.jsonString(p),
                 createdProjectID: created, generationProjectID: genProject,
-                generationNodeID: genNode, planSteps: plan)
+                generationNodeID: genNode, planSteps: plan,
+                batchProjectID: batchProject, batchNodeIDs: batchNodes)
         }
 
         switch call.name {
@@ -369,10 +445,18 @@ struct AgentWorkspace {
                       let t = p.nodes.first(where: { $0.id == c.to }) else { return nil }
                 return "\(f.title) → \(t.title)"
             }
-            return done("项目「\(p.name)」共 \(p.nodes.count) 个节点、\(conns.count) 条连线",
+            return done("项目「\(p.name)」共 \(p.nodes.count) 个节点、\(conns.count) 条连线、\(p.subjects.count) 个主体",
                         ["project": p.name,
                          "nodes": p.nodes.map { nodeDict($0) },
                          "connections": conns,
+                         "subjects": p.subjects.map { card in
+                             ["id": Self.shortID(card.id), "name": card.name,
+                              "kind": card.kind,
+                              "desc": String(card.desc.prefix(120)),
+                              "ref_images": card.refFiles.count,
+                              "version": card.version,
+                              "locked": card.locked] as [String: Any]
+                         },
                          "other_projects": projects.filter { $0.id != p.id }.map { $0.name }])
 
         case "create_project":
@@ -388,10 +472,15 @@ struct AgentWorkspace {
             let i = try requireCurrent()
             let kindRaw = try AgentTools.reqString(args, "kind").lowercased()
             guard let kind = NodeKind(rawValue: kindRaw) else {
-                throw AgentTools.ArgError(message: "kind 必须是 text / image / video，收到「\(kindRaw)」")
+                throw AgentTools.ArgError(message: "kind 必须是 text / image / video / storyboard / audio / subject / markdown / group，收到「\(kindRaw)」")
             }
             let title = try AgentTools.reqString(args, "title")
-            let prompt = try AgentTools.reqString(args, "prompt")
+            let prompt: String
+            if kind.isGeneratable || kind == .text || kind == .markdown {
+                prompt = try AgentTools.reqString(args, "prompt")
+            } else {
+                prompt = AgentTools.optString(args, "prompt") ?? ""
+            }
             let aspect = try AgentTools.validAspect(
                 AgentTools.optString(args, "aspect_ratio")
                     ?? AgentTools.optString(args, "aspect"))
@@ -459,6 +548,21 @@ struct AgentWorkspace {
             let node = try resolveNode(try AgentTools.reqString(args, "node"), in: projects[i])
             projects[i].nodes.removeAll { $0.id == node.id }
             projects[i].connections.removeAll { $0.from == node.id || $0.to == node.id }
+            for ni in projects[i].nodes.indices {
+                if projects[i].nodes[ni].groupID == node.id {
+                    projects[i].nodes[ni].groupID = nil
+                }
+                for si in projects[i].nodes[ni].shots.indices {
+                    if projects[i].nodes[ni].shots[si].imageNodeID == node.id {
+                        projects[i].nodes[ni].shots[si].imageNodeID = nil
+                        projects[i].nodes[ni].shots[si].status = "idle"
+                    }
+                    if projects[i].nodes[ni].shots[si].videoNodeID == node.id {
+                        projects[i].nodes[ni].shots[si].videoNodeID = nil
+                        projects[i].nodes[ni].shots[si].status = "idle"
+                    }
+                }
+            }
             projects[i].updatedAt = Date()
             return done("已删除节点「\(node.title)」",
                         ["deleted": node.title,
@@ -528,6 +632,147 @@ struct AgentWorkspace {
                          "estimated_seconds": quote.estimatedSeconds,
                          "estimated_tokens": quote.estimatedTokens,
                          "note": "估算值，非实际计费"])
+
+        case "create_storyboard":
+            let i = try requireCurrent()
+            let title = try AgentTools.reqString(args, "title")
+            let script = AgentTools.optString(args, "script") ?? ""
+            var shots: [Shot] = []
+            if let raw = args["shots"] as? [[String: Any]] {
+                shots = ShotOps.renumber(raw.enumerated().map {
+                    StoryboardShotsParser.shot(from: $0.element, index: $0.offset)
+                })
+            }
+            let pos = Self.nextPosition(kind: .storyboard, in: projects[i])
+            let node = CanvasNode(kind: .storyboard, title: title,
+                                  x: Double(pos.x), y: Double(pos.y),
+                                  shots: shots, scriptText: script)
+            projects[i].nodes.append(node)
+            projects[i].updatedAt = Date()
+            return done("已建分镜表「\(title)」（\(shots.count) 个镜头）",
+                        ["node": nodeDict(node),
+                         "note": "逐镜生成在分镜节点里，或 batch_generate 批量生成"])
+
+        case "add_shot":
+            let i = try requireCurrent()
+            let node = try resolveNode(try AgentTools.reqString(args, "node"), in: projects[i])
+            guard node.kind == .storyboard else {
+                throw AgentTools.ArgError(message: "「\(node.title)」不是分镜脚本节点")
+            }
+            guard let ni = projects[i].nodes.firstIndex(where: { $0.id == node.id })
+            else { throw AgentTools.ArgError(message: "节点不存在") }
+            let shot = Shot(
+                visual: try AgentTools.reqString(args, "visual"),
+                dialogue: AgentTools.optString(args, "dialogue") ?? "",
+                imagePrompt: AgentTools.optString(args, "image_prompt") ?? "",
+                videoPrompt: AgentTools.optString(args, "video_prompt") ?? "",
+                duration: AgentTools.clampedDuration(AgentTools.optInt(args, "duration")),
+                subjectRefs: AgentTools.optString(args, "subjects") ?? "")
+            projects[i].nodes[ni].shots = ShotOps.add(projects[i].nodes[ni].shots, shot: shot)
+            projects[i].updatedAt = Date()
+            let count = projects[i].nodes[ni].shots.count
+            return done("已给「\(node.title)」加镜头\(count)",
+                        ["storyboard": node.title, "shots": count])
+
+        case "update_shot":
+            let i = try requireCurrent()
+            let node = try resolveNode(try AgentTools.reqString(args, "node"), in: projects[i])
+            guard node.kind == .storyboard else {
+                throw AgentTools.ArgError(message: "「\(node.title)」不是分镜脚本节点")
+            }
+            guard let shotNo = AgentTools.optInt(args, "shot_no") else {
+                throw AgentTools.ArgError(message: "缺少必填参数 shot_no")
+            }
+            guard let ni = projects[i].nodes.firstIndex(where: { $0.id == node.id }),
+                  let si = projects[i].nodes[ni].shots.firstIndex(where: { $0.no == shotNo })
+            else {
+                throw AgentTools.ArgError(
+                    message: "「\(node.title)」没有镜头\(shotNo)，共 \(node.shots.count) 个镜头")
+            }
+            var changed: [String] = []
+            if let v = AgentTools.optString(args, "visual") {
+                projects[i].nodes[ni].shots[si].visual = v; changed.append("画面")
+            }
+            if let v = args["dialogue"] as? String {
+                projects[i].nodes[ni].shots[si].dialogue = v; changed.append("台词")
+            }
+            if let v = AgentTools.optString(args, "image_prompt") {
+                projects[i].nodes[ni].shots[si].imagePrompt = v; changed.append("首帧提示词")
+            }
+            if let v = AgentTools.optString(args, "video_prompt") {
+                projects[i].nodes[ni].shots[si].videoPrompt = v; changed.append("视频提示词")
+            }
+            if let v = AgentTools.optInt(args, "duration") {
+                projects[i].nodes[ni].shots[si].duration = AgentTools.clampedDuration(v)
+                changed.append("时长")
+            }
+            if let v = args["subjects"] as? String {
+                projects[i].nodes[ni].shots[si].subjectRefs = v; changed.append("关联主体")
+            }
+            guard !changed.isEmpty else {
+                throw AgentTools.ArgError(message: "update_shot 没带要改的字段")
+            }
+            projects[i].updatedAt = Date()
+            return done("已改「\(node.title)」镜头\(shotNo)的\(changed.joined(separator: "、"))",
+                        ["storyboard": node.title, "shot_no": shotNo, "changed": changed])
+
+        case "create_subject":
+            let i = try requireCurrent()
+            let name = try AgentTools.reqString(args, "name")
+            let kind = AgentTools.optString(args, "kind") ?? "角色"
+            guard SubjectCard.kinds.contains(kind) else {
+                throw AgentTools.ArgError(message: "主体类型必须是 角色 / 场景 / 道具，收到「\(kind)」")
+            }
+            if projects[i].subjects.contains(where: { $0.name == name }) {
+                throw AgentTools.ArgError(message: "主体「\(name)」已经存在，提示词里直接 @\(name) 引用")
+            }
+            let desc = AgentTools.optString(args, "desc") ?? ""
+            let card = SubjectCard(name: name, kind: kind, desc: desc)
+            projects[i].subjects.append(card)
+            let pos = Self.nextPosition(kind: .subject, in: projects[i])
+            let node = CanvasNode(kind: .subject, title: name, prompt: desc,
+                                  x: Double(pos.x), y: Double(pos.y),
+                                  subjectID: card.id)
+            projects[i].nodes.append(node)
+            projects[i].updatedAt = Date()
+            return done("已建主体卡「\(name)」（\(kind)），提示词里用 @\(name) 引用",
+                        ["subject": ["id": Self.shortID(card.id), "name": name,
+                                     "kind": kind] as [String: Any],
+                         "node": nodeDict(node)])
+
+        case "batch_generate":
+            let i = try requireCurrent()
+            let kindRaw = (AgentTools.optString(args, "kind") ?? "all").lowercased()
+            let wanted: [NodeKind]
+            switch kindRaw {
+            case "all": wanted = [.image, .video, .audio]
+            case "image": wanted = [.image]
+            case "video": wanted = [.video]
+            case "audio": wanted = [.audio]
+            default:
+                throw AgentTools.ArgError(message: "kind 必须是 image / video / audio / all，收到「\(kindRaw)」")
+            }
+            var ids: [UUID] = []
+            var titles: [String] = []
+            for ni in projects[i].nodes.indices {
+                let n = projects[i].nodes[ni]
+                guard wanted.contains(n.kind),
+                      n.status != .running, n.status != .queued,
+                      !n.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                else { continue }
+                projects[i].nodes[ni].status = .queued
+                projects[i].nodes[ni].progress = 0
+                projects[i].nodes[ni].errorMessage = nil
+                ids.append(n.id); titles.append(n.title)
+            }
+            guard !ids.isEmpty else {
+                throw AgentTools.ArgError(message: "没有可批量生成的节点（提示词为空或已在生成中）")
+            }
+            projects[i].updatedAt = Date()
+            return done("已开始批量生成 \(ids.count) 个节点（并发上限 3，画布上看进度）",
+                        ["queued": titles, "count": ids.count,
+                         "note": "异步批量生成已触发，不要声称已经生成完成"],
+                        batchProject: projects[i].id, batchNodes: ids)
 
         default:
             throw AgentTools.ArgError(

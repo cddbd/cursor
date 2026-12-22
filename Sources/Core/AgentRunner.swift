@@ -121,6 +121,9 @@ extension AppStore {
                let nid = result.generationNodeID {
                 generate(projectID: pid, nodeID: nid)
             }
+            if let pid = result.batchProjectID, !result.batchNodeIDs.isEmpty {
+                batchGenerate(projectID: pid, nodeIDs: result.batchNodeIDs)
+            }
             onEvent(.toolFinished(ToolCard(
                 id: call.id, toolName: call.name,
                 label: AgentTools.label(for: call.name),
