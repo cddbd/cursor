@@ -1,0 +1,42 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [beeftv-mobile]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode
+        run: |
+          ls /Applications | grep -i xcode || true
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Restore icon asset (binary travels as base64 text)
+        run: |
+          base64 -D -i Branding/icon-1024.png.b64 -o Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          ls -lh Resources/Assets.xcassets/AppIcon.appiconset/
+      - name: Build unsigned IPA
+        run: bash scripts/build-unsigned.sh
+      - name: Verify IPA
+        run: |
+          ls -lh dist/
+          python3 scripts/verify-ipa.py dist/BeefTV-*-unsigned.ipa
+          shasum -a 256 dist/*.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beeftv-ipa
+          path: |
+            dist/*.ipa
+            dist/*.sha256
+          if-no-files-found: error
