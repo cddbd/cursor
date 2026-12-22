@@ -319,7 +319,11 @@ struct PlayerScreen: View {
                 if dragging || sliding { EmptyView() }
                 else if let error = session.error { errorPanel(error) }
                 else if session.preparing {
-                    if showsLoading { preparationPanel.allowsHitTesting(false) }
+                    // Seamless auto-next keeps the last frame; a small spinner
+                    // only, never the full preparation panel over the picture.
+                    if session.seamlessTransition {
+                        ProgressView().tint(.white).scaleEffect(1.2).allowsHitTesting(false)
+                    } else if showsLoading { preparationPanel.allowsHitTesting(false) }
                 }
                 else if chromeHidden { EmptyView() }
                 else if session.buffering || (!session.rendered && session.player != nil) {

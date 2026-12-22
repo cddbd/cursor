@@ -178,6 +178,8 @@ final class PlayerSession: ObservableObject {
     // Dragging changes the decoder only. A single commit at release updates the saved preference.
     private var speedPreview: Float?
     private var playbackRate: Float { speedPreview ?? app.speed }
+    /// Rate the viewer actually consumes media at right now, long-press included.
+    private var effectiveRate: Float { holding ? holdSpeed : playbackRate }
     var holdSpeed: Float { PlaybackSpeed.holdRate(for: playbackRate) }
 
     init(request: PlaybackRequest, app: AppModel) {
@@ -611,6 +613,7 @@ final class PlayerSession: ObservableObject {
         guard speedPreview != normalized else { return }
         speedPreview = normalized
         applyPlaybackRate(ramped: false)
+        prefetchIfReady()
     }
 
     func cancelSpeedPreview() {
@@ -625,6 +628,7 @@ final class PlayerSession: ObservableObject {
         if app.speed != normalized { app.speed = normalized }
         applyPlaybackRate()
         updateNowPlayingInfo()
+        prefetchIfReady()
     }
 
     private func applyPlaybackRate(ramped: Bool = true) {
@@ -654,7 +658,7 @@ final class PlayerSession: ObservableObject {
         prefetchStarted = false
         load(index: index, startAt: currentPos, autoPlay: shouldAutoPlay, seamless: true, checkQualityFallback: normalized)
     }
-    func beginHold() { guard isPlaying, rendered, !scrubbing, !holding, let player else { return }; holding = true; updateForwardBuffer(); PlaybackRateChange.apply(player, to: holdSpeed); Haptics.holdSpeedBegan() }
+    func beginHold() { guard isPlaying, rendered, !scrubbing, !holding, let player else { return }; holding = true; updateForwardBuffer(); PlaybackRateChange.apply(player, to: holdSpeed); Haptics.holdSpeedBegan(); prefetchIfReady() }
     func endHold() { guard holding else { return }; holding = false; if let player, player.rate > 0 { PlaybackRateChange.apply(player, to: playbackRate) }; updateForwardBuffer() }
 
     /// Forward buffer is measured in media seconds, so at 2x a 10s cushion is
@@ -917,15 +921,22 @@ final class PlayerSession: ObservableObject {
               Date().timeIntervalSince(lastPrefetchFailure) > 10 else { return }
         // PiP and background playback need a queued next item near the end so audio continues seamlessly.
         let allowAutoNext = app.autoNext && !sleepTimer.blocksAutoAdvance
-        let nearEnd = duration > 0 && duration - position <= 15 * Double(playbackRate)
+        let rate = Double(max(0.25, effectiveRate))
+        let nearEnd = duration > 0 && duration - position <= 15 * rate
         let streamNext = (pictureInPicture || app.backgroundPlayback) && allowAutoNext && nearEnd
-        // Warm the next episode early: short episodes end before a late start can
-        // buffer anything. Keep a small downloaded cushion so sharing bandwidth
-        // cannot starve the current episode.
+        // Warm the next episode early, in wall-clock terms: at 2x the boundary
+        // arrives twice as fast, and the download cushion gate below may never
+        // open because playback consumes the cushion as fast as it downloads.
+        // So at speed, start warming almost immediately and drop the cushion
+        // gate; at 1x keep a small cushion so sharing bandwidth cannot starve
+        // the current episode.
         let downloadedAhead = duration > 0 ? progress * duration - position : 0
         let remaining = duration > 0 ? duration - position : .infinity
-        let inPreloadWindow = currentStream == nil || progress >= 0.999
-            || (downloadedAhead >= 4 && (remaining <= 90 * Double(playbackRate)
+        let remainingWall = remaining / rate
+        let speedWarm = rate >= 1.5 && position >= 2
+        let inPreloadWindow = currentStream == nil || progress >= 0.999 || speedWarm
+            || remainingWall <= 45
+            || (downloadedAhead >= 4 && (remainingWall <= 90
                 || (duration <= 180 && position >= duration * 0.4)))
         guard streamNext || (app.preloadNext && allowAutoNext && inPreloadWindow) else { return }
         prefetchStarted = true
@@ -939,7 +950,7 @@ final class PlayerSession: ObservableObject {
             warmDefinition = definition
             warmTask = Task { [weak self] in
                 let item = AVPlayerItem(url: url)
-                item.preferredForwardBufferDuration = 10
+                item.preferredForwardBufferDuration = 10 * rate
                 guard let self, !Task.isCancelled, self.playID == ticket, !self.stopped,
                       self.warmDownload == url, self.app.playbackQuality == quality else { return }
                 self.warmItem = item
@@ -965,7 +976,7 @@ final class PlayerSession: ObservableObject {
                 if let url = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: next.id) {
                     await MediaPreparer.shared.pin(url)
                     let item = AVPlayerItem(url: url)
-                    item.preferredForwardBufferDuration = 10
+                    item.preferredForwardBufferDuration = 10 * rate
                     guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
                           self.app.playbackQuality == quality else {
                         await MediaPreparer.shared.unpin(url); return
@@ -982,8 +993,14 @@ final class PlayerSession: ObservableObject {
                         self.progress = min(max(fraction, 0), 1)
                     }
                 }
+                // Read the opening keyframe blocks and asset values now, while
+                // this episode still plays, so the boundary does not wait on
+                // index/first-frame work. Best effort: queue either way.
+                try? await stream.warmRecommendation(at: 0)
                 let item = AVPlayerItem(asset: stream.asset)
-                item.preferredForwardBufferDuration = 10
+                item.preferredForwardBufferDuration = 10 * rate
+                item.audioTimePitchAlgorithm = .timeDomain
+                _ = try? await item.asset.load(.isPlayable, .duration)
                 guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
                       self.app.playbackQuality == quality else { stream.close(); return }
                 self.warmStream = stream

@@ -1,10 +1,11 @@
 {
-  "version": "1.0.4",
-  "build": 5,
+  "version": "1.0.5",
+  "build": 6,
   "repository": "cddbd/chengduo-hongguo",
   "minimumOSVersion": "16.0",
   "minimumBuildSDK": "17.0",
   "releaseNotes": [
+    "程多短剧 1.0.5：倍速播放时下一集提前预热，切集不卡顿。",
     "程多短剧 1.0.4：点赞数跟随官方显示。",
     "程多短剧 1.0.3：移除响度处理，长按倍速按下松手声音不断档。",
     "程多短剧 1.0.2：长按倍速声音不断档再修复，按下松手都不停顿。",
