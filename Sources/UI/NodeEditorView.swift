@@ -118,7 +118,7 @@ struct NodeEditorView: View {
                                     Text(connLabel(conn, project)).font(.subheadline).lineLimit(1)
                                     Spacer()
                                     Button(role: .destructive) {
-                                        store.mutateCurrent { $0.connections.removeAll(where: { $0.id == conn.id }) }
+                                        store.mutateProject(id: projectID) { $0.connections.removeAll(where: { $0.id == conn.id }) }
                                     } label: { Image(systemName: "trash") }
                                 }
                             }
@@ -163,7 +163,7 @@ struct NodeEditorView: View {
             .confirmationDialog("删除这个节点？相关连线会一起删掉。",
                                 isPresented: $showDelete, titleVisibility: .visible) {
                 Button("删除", role: .destructive) {
-                    store.mutateCurrent { p in
+                    store.mutateProject(id: projectID) { p in
                         p.nodes.removeAll(where: { $0.id == nodeID })
                         p.connections.removeAll(where: { $0.from == nodeID || $0.to == nodeID })
                     }

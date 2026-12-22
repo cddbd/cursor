@@ -2,8 +2,12 @@ import SwiftUI
 import PhotosUI
 import AVKit
 
+/// 画布只在打开某个项目后出现（从项目列表或助手 push 进来），不是顶级页签。
 struct CanvasView: View {
     @EnvironmentObject var store: AppStore
+    var projectID: UUID
+    var goAssistant: () -> Void
+    private var project: Project? { store.project(id: projectID) }
     @State private var offset = CGSize(width: 20, height: 20)
     @State private var lastOffset = CGSize(width: 20, height: 20)
     @State private var scale: CGFloat = 0.62
@@ -19,7 +23,6 @@ struct CanvasView: View {
     private let nodeH: CGFloat = 250
 
     var body: some View {
-        NavigationStack {
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
                     Theme.bg.ignoresSafeArea()
@@ -27,7 +30,7 @@ struct CanvasView: View {
                         .gesture(panGesture)
                         .simultaneousGesture(zoomGesture)
                     grid(size: geo.size)
-                    if let project = store.currentProject {
+                    if let project {
                         connectionsLayer(project)
                         ForEach(project.nodes) { node in
                             nodeCard(node, projectID: project.id)
@@ -37,14 +40,41 @@ struct CanvasView: View {
                                           y: offset.height + (CGFloat(node.y) + nodeH / 2) * scale)
                         }
                         if project.nodes.isEmpty {
-                            VStack(spacing: 10) {
-                                Image(systemName: "plus.square.dashed").font(.largeTitle)
-                                Text("画布是空的，点右上角加节点\n或去「助手」一句话生成分镜")
+                            VStack(spacing: 14) {
+                                Image(systemName: "plus.square.dashed")
+                                    .font(.largeTitle).foregroundColor(Theme.muted)
+                                Text("这个项目还没有节点")
+                                    .font(.headline).foregroundColor(.white)
+                                Text("让助手一句话拆分镜建节点\n或者自己加一个节点开始")
                                     .multilineTextAlignment(.center).font(.subheadline)
+                                    .foregroundColor(Theme.muted)
+                                Button { goAssistant() } label: {
+                                    Label("让助手生成分镜", systemImage: "sparkles")
+                                        .fontWeight(.semibold)
+                                        .padding(.horizontal, 18).padding(.vertical, 11)
+                                        .background(Theme.accent).foregroundColor(.white)
+                                        .cornerRadius(13)
+                                }
+                                HStack(spacing: 10) {
+                                    Button { addNode(.text) } label: { Label("文字", systemImage: "text.alignleft") }
+                                    Button { addNode(.image) } label: { Label("图片", systemImage: "photo") }
+                                    Button { addNode(.video) } label: { Label("视频", systemImage: "film") }
+                                }
+                                .font(.subheadline).foregroundColor(Theme.accent)
                             }
-                            .foregroundColor(Theme.muted)
                             .frame(width: geo.size.width, height: geo.size.height)
                         }
+                    }
+                    if project == nil {
+                        VStack(spacing: 12) {
+                            Image(systemName: "folder.badge.questionmark")
+                                .font(.largeTitle).foregroundColor(Theme.muted)
+                            Text("这个项目已不存在").font(.headline).foregroundColor(.white)
+                            Button { goAssistant() } label: {
+                                Label("回助手", systemImage: "sparkles").fontWeight(.semibold)
+                            }.foregroundColor(Theme.accent)
+                        }
+                        .frame(width: geo.size.width, height: geo.size.height)
                     }
                     if connectFromID != nil {
                         HStack {
@@ -57,20 +87,38 @@ struct CanvasView: View {
                         .cornerRadius(14).padding(14)
                     }
                 }
+                .overlay(alignment: .bottomTrailing) {
+                    if let project, !project.nodes.isEmpty {
+                        Button { fit(size: viewportSize) } label: {
+                            Label("回到节点", systemImage: "scope")
+                                .font(.subheadline).fontWeight(.semibold)
+                                .padding(.horizontal, 14).padding(.vertical, 10)
+                                .background(Theme.card).foregroundColor(Theme.accent)
+                                .cornerRadius(13)
+                                .overlay(RoundedRectangle(cornerRadius: 13)
+                                    .stroke(Theme.cardBorder, lineWidth: 1))
+                        }
+                        .padding(.trailing, 16).padding(.bottom, 28)
+                    }
+                }
                 .onAppear {
                     viewportSize = geo.size
-                    fitIfNeeded(size: geo.size)
-                    applyPendingFocus(size: geo.size)
+                    store.currentProjectID = projectID
+                    // 镜头保证：每次打开画布都对准节点，绝不出现空白画布
+                    if !applyPendingFocus(size: geo.size) {
+                        fit(size: geo.size)
+                    }
+                    ensureNodesVisible(size: geo.size)
                 }
-                .onChange(of: geo.size) { viewportSize = $0 }
-                .onChange(of: store.currentProjectID) { _ in
-                    fittedProjectID = nil; fitIfNeeded(size: geo.size)
+                .onChange(of: geo.size) { newSize in
+                    viewportSize = newSize
+                    if fittedProjectID != projectID { fit(size: newSize) }
                 }
                 .onChange(of: store.canvasFocusToken) { _ in
                     applyPendingFocus(size: geo.size)
                 }
             }
-            .navigationTitle(store.currentProject?.name ?? "画布")
+            .navigationTitle(project?.name ?? "画布")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
@@ -86,16 +134,14 @@ struct CanvasView: View {
                     }
                 }
             }
+            .toolbar(.hidden, for: .tabBar)
             .sheet(item: Binding(
                 get: { editingNodeID.map { IdentifiedID(id: $0) } },
                 set: { editingNodeID = $0?.id })) { item in
-                if let project = store.currentProject {
-                    NodeEditorView(projectID: project.id, nodeID: item.id,
-                                   startConnect: { connectFromID = item.id })
-                        .environmentObject(store)
-                }
+                NodeEditorView(projectID: projectID, nodeID: item.id,
+                               startConnect: { connectFromID = item.id })
+                    .environmentObject(store)
             }
-        }
     }
 
     private struct IdentifiedID: Identifiable { var id: UUID }
@@ -219,7 +265,7 @@ struct CanvasView: View {
         .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
         .onTapGesture {
             if let from = connectFromID, from != node.id {
-                store.mutateCurrent { p in
+                store.mutateProject(id: projectID) { p in
                     if !p.connections.contains(where: { $0.from == from && $0.to == node.id }) {
                         p.connections.append(Connection(from: from, to: node.id))
                     }
@@ -256,31 +302,44 @@ struct CanvasView: View {
     private var zoomGesture: some Gesture {
         MagnificationGesture()
             .onChanged { value in
-                scale = min(1.6, max(0.22, lastScale * value))
+                scale = min(1.5, max(0.15, lastScale * value))
             }
             .onEnded { _ in lastScale = scale; lastOffset = offset }
     }
 
     private func addNode(_ kind: NodeKind) {
         // 新节点落在当前镜头中心，建完就能看见，不按计数排到屏幕外
-        let count = store.currentProject?.nodes.count ?? 0
+        let count = project?.nodes.count ?? 0
         let cascade = Double(count % 5) * 28
         let cx = Double((viewportSize.width / 2 - offset.width) / scale) - Double(nodeW) / 2 + cascade
         let cy = Double((viewportSize.height / 2 - offset.height) / scale) - Double(nodeH) / 2 + cascade
         let node = CanvasNode(kind: kind, title: "新\(kind.label)节点", x: cx, y: cy)
-        store.mutateCurrent { $0.nodes.append(node) }
+        store.mutateProject(id: projectID) { $0.nodes.append(node) }
         editingNodeID = node.id
     }
 
     /// 助手建完分镜后把镜头对准新节点（切 Tab 回来 onAppear 也补一次）
-    private func applyPendingFocus(size: CGSize) {
-        guard store.canvasFocusToken != handledFocusToken,
-              let project = store.currentProject else { return }
+    @discardableResult
+    private func applyPendingFocus(size: CGSize) -> Bool {
+        guard store.canvasFocusToken != handledFocusToken, let project else { return false }
         handledFocusToken = store.canvasFocusToken
         let targets = project.nodes.filter { store.canvasFocusIDs.contains($0.id) }
-        guard !targets.isEmpty else { return }
+        guard !targets.isEmpty else { return false }
         fittedProjectID = project.id
         fitTo(nodes: targets, size: size)
+        return true
+    }
+    /// 若当前镜头里一个节点都看不到，强制重新对准全部节点。
+    private func ensureNodesVisible(size: CGSize) {
+        guard let project, !project.nodes.isEmpty, size.width > 10, size.height > 10 else { return }
+        let viewport = CGRect(origin: .zero, size: size)
+        let anyVisible = project.nodes.contains { node in
+            let rect = CGRect(x: offset.width + CGFloat(node.x) * scale,
+                              y: offset.height + CGFloat(node.y) * scale,
+                              width: nodeW * scale, height: nodeH * scale)
+            return rect.intersects(viewport)
+        }
+        if !anyVisible { fit(size: size) }
     }
     private func fitTo(nodes: [CanvasNode], size: CGSize) {
         let minX = nodes.map { $0.x }.min() ?? 0
@@ -296,13 +355,10 @@ struct CanvasView: View {
         lastOffset = offset
         _ = h
     }
-    private func fitIfNeeded(size: CGSize) {
-        guard let project = store.currentProject, fittedProjectID != project.id else { return }
-        fittedProjectID = project.id
-        fit(size: size)
-    }
     private func fit(size: CGSize) {
-        guard let project = store.currentProject, !project.nodes.isEmpty else {
+        guard size.width > 10, size.height > 10 else { return }
+        fittedProjectID = projectID
+        guard let project, !project.nodes.isEmpty else {
             scale = 0.62; lastScale = scale
             offset = CGSize(width: 20, height: 20); lastOffset = offset
             return
@@ -312,10 +368,10 @@ struct CanvasView: View {
         let maxX = (project.nodes.map { $0.x }.max() ?? 0) + Double(nodeW)
         let maxY = (project.nodes.map { $0.y }.max() ?? 0) + Double(nodeH)
         let w = max(1, maxX - minX), h = max(1, maxY - minY)
-        let s = min(1.1, max(0.22, min(Double(size.width - 32) / w, Double(size.height - 140) / h)))
+        let s = min(1.5, max(0.15, min(Double(size.width - 32) / w, Double(size.height - 140) / h)))
         scale = CGFloat(s); lastScale = scale
-        offset = CGSize(width: 16 - CGFloat(minX) * scale,
-                        height: 24 - CGFloat(minY) * scale)
+        offset = CGSize(width: (size.width - CGFloat(w) * scale) / 2 - CGFloat(minX) * scale,
+                        height: max(16, (size.height - CGFloat(h) * scale) / 2) - CGFloat(minY) * scale)
         lastOffset = offset
     }
 }

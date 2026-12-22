@@ -62,10 +62,15 @@ extension AppStore {
         }
     }
 
-    /// Ask the text model for a structured storyboard and build connected nodes.
-    /// Returns the number of scenes created.
-    func buildStoryboard(idea: String) async throws -> Int {
-        guard let project = currentProject else { throw APIError(message: "没有当前项目") }
+    struct StoryboardResult {
+        var sceneCount: Int
+        var projectID: UUID
+        var title: String
+    }
+
+    /// Ask the text model for a structured storyboard, create a NEW project
+    /// for it (never dump into the sample/current project), build nodes there.
+    func buildStoryboard(idea: String) async throws -> StoryboardResult {
         let system = """
         你是短剧分镜师。把用户的创意拆成 4-8 个镜头，只输出一个 JSON 对象，不要解释、不要代码块标记，格式：
         {"title":"片名","scenes":[{"title":"镜头1","image_prompt":"首帧画面描述，含人物、场景、光线、构图","video_prompt":"镜头运动与动作描述，含声音","duration":6}]}
@@ -81,15 +86,18 @@ extension AppStore {
               let scenes = obj["scenes"] as? [[String: Any]], !scenes.isEmpty else {
             throw APIError(message: "模型没返回可解析的分镜 JSON，换个说法再试")
         }
-        let title = (obj["title"] as? String) ?? ""
-        // 已有节点下方起排；每镜头一行（首帧左、视频右），手机宽度内可读
-        let baseY = project.nodes.isEmpty ? 60 : (project.nodes.map { $0.y }.max() ?? 0) + 300
+        var title = ((obj["title"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.isEmpty {
+            title = String(idea.prefix(14))
+        }
+        // 每镜头一行（首帧左、视频右），从画布左上起排，手机宽度内可读
         var newNodes: [CanvasNode] = []
         var newConns: [Connection] = []
         var prevVideo: CanvasNode? = nil
         for (i, scene) in scenes.enumerated() {
             let name = (scene["title"] as? String) ?? "镜头\(i + 1)"
-            let rowY = baseY + Double(i) * 300
+            let rowY = 60 + Double(i) * 300
             let img = CanvasNode(kind: .image, title: "\(name) 首帧",
                 prompt: (scene["image_prompt"] as? String) ?? "",
                 x: 40, y: rowY)
@@ -103,16 +111,12 @@ extension AppStore {
             if let prev = prevVideo { newConns.append(Connection(from: prev.id, to: img.id)) }
             prevVideo = vid
         }
-        mutateCurrent { p in
-            p.nodes.append(contentsOf: newNodes)
-            p.connections.append(contentsOf: newConns)
-            if !title.isEmpty && (p.name == "未命名项目" || p.name.hasPrefix("示例")
-                                  || p.nodes.count == newNodes.count) {
-                p.name = title
-            }
-        }
-        // 切到画布时镜头直接对准这批新节点，不让用户在旧节点里找
+        let project = Project(name: title, nodes: newNodes, connections: newConns)
+        projects.insert(project, at: 0)
+        currentProjectID = project.id
+        save()
+        // 打开画布时镜头直接对准这批新节点
         requestCanvasFocus(ids: newNodes.map { $0.id })
-        return scenes.count
+        return StoryboardResult(sceneCount: scenes.count, projectID: project.id, title: title)
     }
 }

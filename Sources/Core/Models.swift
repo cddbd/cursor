@@ -61,6 +61,7 @@ struct ChatMessage: Identifiable, Equatable {
     var role: String          // user / assistant / system-note
     var text: String
     var isStoryboardResult: Bool = false
+    var projectID: UUID? = nil
 }
 
 enum AspectOption {

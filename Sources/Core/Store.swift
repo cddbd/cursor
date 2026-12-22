@@ -117,6 +117,16 @@ final class AppStore: ObservableObject {
                         projects[pi].nodes[ni].errorMessage = "上次生成被中断，可重试"
                     }
                 }
+                // 坏坐标（NaN/无穷/天文数字）会让节点渲染到屏幕外，载入时修复
+                for pi in projects.indices {
+                    for ni in projects[pi].nodes.indices {
+                        let n = projects[pi].nodes[ni]
+                        if !n.x.isFinite || !n.y.isFinite || abs(n.x) > 100000 || abs(n.y) > 100000 {
+                            projects[pi].nodes[ni].x = 40 + Double(ni % 2) * 260
+                            projects[pi].nodes[ni].y = 60 + Double(ni / 2) * 300
+                        }
+                    }
+                }
                 currentProjectID = projects.first?.id
                 return
             }
@@ -162,12 +172,16 @@ final class AppStore: ObservableObject {
     }
 
     // MARK: Project CRUD
-    func addProject(name: String) {
-        let p = Project(name: name.isEmpty ? "未命名项目" : name)
+    @discardableResult
+    func addProject(name: String) -> Project {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let p = Project(name: trimmed.isEmpty ? "未命名项目" : trimmed)
         projects.insert(p, at: 0)
         currentProjectID = p.id
         save()
+        return p
     }
+    func project(id: UUID) -> Project? { projects.first(where: { $0.id == id }) }
     func renameProject(id: UUID, name: String) {
         guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
         projects[i].name = name; projects[i].updatedAt = Date(); save()
@@ -192,14 +206,16 @@ final class AppStore: ObservableObject {
     func deleteProject(id: UUID) {
         projects.removeAll(where: { $0.id == id })
         if currentProjectID == id { currentProjectID = projects.first?.id }
-        if projects.isEmpty {
-            let p = Project(name: "未命名项目")
-            projects = [p]; currentProjectID = p.id
-        }
         save()
     }
 
     // MARK: Node / connection mutation on current project
+    func mutateProject(id: UUID, _ body: (inout Project) -> Void) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        body(&projects[i])
+        projects[i].updatedAt = Date()
+        save()
+    }
     func mutateCurrent(_ body: (inout Project) -> Void) {
         guard let i = currentIndex else { return }
         body(&projects[i])
