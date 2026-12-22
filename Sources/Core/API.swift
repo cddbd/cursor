@@ -101,6 +101,24 @@ struct APIClient {
         return full
     }
 
+    // MARK: Chat with tools (non-streaming; proven against the muse
+    // proxy 2026-12-22: finish_reason=tool_calls + standard tool_calls,
+    // role=tool results flattened server-side for the next round)
+    func chatWithTools(model: String, messages: [[String: Any]],
+                       tools: [[String: Any]]) async throws -> AgentResponse {
+        let req = try request("/chat/completions", method: "POST", json: [
+            "model": model, "messages": messages, "tools": tools,
+            "stream": false
+        ], timeout: 300)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let obj = try parse(data, resp)
+        let response = AgentTools.parseChatResponse(obj)
+        if response.text.isEmpty && response.toolCalls.isEmpty {
+            throw APIError(message: "模型没有返回内容，稍后再试")
+        }
+        return response
+    }
+
     // MARK: Image generation (async task + poll)
     func generateImage(model: String, prompt: String, aspectRatio: String,
                        referenceData: Data?, referenceURL: String?,

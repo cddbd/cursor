@@ -68,23 +68,28 @@ extension AppStore {
         var title: String
     }
 
+    /// Convert a user-confirmed plan into a storyboard project. Only called
+    /// after the user taps 确认方案 (or the explicit direct-generate path).
+    func buildStoryboard(plan: String, conversation: [String],
+                         styles: [String]) async throws -> StoryboardResult {
+        let idea = AssistantFlow.conversionPrompt(plan: plan,
+                                                  conversation: conversation,
+                                                  styles: styles)
+        return try await buildStoryboard(idea: idea)
+    }
+
     /// Ask the text model for a structured storyboard, create a NEW project
     /// for it (never dump into the sample/current project), build nodes there.
     func buildStoryboard(idea: String) async throws -> StoryboardResult {
-        let system = """
-        你是短剧分镜师。把用户的创意拆成 4-8 个镜头，只输出一个 JSON 对象，不要解释、不要代码块标记，格式：
-        {"title":"片名","scenes":[{"title":"镜头1","image_prompt":"首帧画面描述，含人物、场景、光线、构图","video_prompt":"镜头运动与动作描述，含声音","duration":6}]}
-        duration 是 4-15 的整数秒。所有描述用中文，具体可拍。
-        """
         let text = try await api.chatStream(model: textModel, messages: [
-            ["role": "system", "content": system],
+            ["role": "system", "content": AssistantFlow.storyboardSystemPrompt],
             ["role": "user", "content": idea]
         ]) { _ in }
         guard let parsed = StoryboardParser.parse(text) else {
             throw APIError(message: "模型没返回可解析的分镜 JSON，换个说法再试")
         }
         var title = parsed.title
-        if title.isEmpty { title = String(idea.prefix(14)) }
+        if title.isEmpty { title = "未命名短剧" }
         let positions = CanvasMath.storyboardPositions(sceneCount: parsed.scenes.count)
         var newNodes: [CanvasNode] = []
         var newConns: [Connection] = []

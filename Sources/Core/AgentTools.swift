@@ -1,0 +1,573 @@
+import Foundation
+import CoreGraphics
+
+/// Assistant tooling (Phase 1): tool definitions, argument parsing,
+/// execution against an in-memory workspace, and the agent-loop state
+/// machine. Pure logic — no SwiftUI, no networking — so CI self-tests
+/// (Tests/main.swift) exercise all of it before every IPA build.
+/// AppStore bridges its live projects into AgentWorkspace, executes,
+/// writes back, and triggers real generation for generate_* tools.
+
+// MARK: - Tool call / response shapes (OpenAI-compatible)
+
+struct ToolCallRequest: Equatable {
+    var id: String
+    var name: String
+    var argumentsJSON: String
+}
+
+struct AgentResponse: Equatable {
+    var text: String = ""
+    var toolCalls: [ToolCallRequest] = []
+}
+
+struct ToolExecutionResult {
+    var callID: String
+    var name: String
+    var ok: Bool
+    var summary: String              // Chinese one-liner for the chat card
+    var contentForModel: String      // JSON string fed back as role=tool
+    var createdProjectID: UUID? = nil
+    var generationProjectID: UUID? = nil   // set by generate_* on success
+    var generationNodeID: UUID? = nil
+    var planSteps: [PlanStep]? = nil       // set by plan_update
+}
+
+// MARK: - Tool registry
+
+enum AgentTools {
+    static let allNames = ["inspect_canvas", "create_project", "create_node",
+                           "update_node", "connect_nodes", "delete_node",
+                           "generate_image", "generate_video",
+                           "plan_update", "quote_estimate"]
+
+    /// Tools that spend generation quota or destroy work: they need the
+    /// confirm gate (plan confirmation authorizes them for that plan;
+    /// ad-hoc requests show an inline confirm card first).
+    static let gatedNames: Set<String> = ["generate_image", "generate_video",
+                                          "delete_node"]
+    static func isGated(_ name: String) -> Bool { gatedNames.contains(name) }
+
+    static func label(for name: String) -> String {
+        switch name {
+        case "inspect_canvas": return "查看画布"
+        case "create_project": return "新建项目"
+        case "create_node": return "新建节点"
+        case "update_node": return "修改节点"
+        case "connect_nodes": return "连接节点"
+        case "delete_node": return "删除节点"
+        case "generate_image": return "生成图片"
+        case "generate_video": return "生成视频"
+        case "plan_update": return "制作计划"
+        case "quote_estimate": return "费用估算"
+        default: return name
+        }
+    }
+
+    static func icon(for name: String) -> String {
+        switch name {
+        case "inspect_canvas": return "magnifyingglass"
+        case "create_project": return "folder.badge.plus"
+        case "create_node": return "plus.square.on.square"
+        case "update_node": return "pencil"
+        case "connect_nodes": return "link"
+        case "delete_node": return "trash"
+        case "generate_image": return "photo"
+        case "generate_video": return "film"
+        case "plan_update": return "list.bullet.clipboard"
+        case "quote_estimate": return "yensign.circle"
+        default: return "wrench.and.screwdriver"
+        }
+    }
+
+    private static func tool(_ name: String, _ desc: String,
+                             _ props: [String: [String: Any]],
+                             required: [String] = []) -> [String: Any] {
+        ["type": "function",
+         "function": ["name": name, "description": desc,
+                      "parameters": ["type": "object", "properties": props,
+                                     "required": required] as [String: Any]] as [String: Any]]
+    }
+    private static func str(_ desc: String) -> [String: Any] {
+        ["type": "string", "description": desc]
+    }
+    private static func int(_ desc: String) -> [String: Any] {
+        ["type": "integer", "description": desc]
+    }
+
+    /// OpenAI-format tool definitions sent with every agent chat turn.
+    static func definitions() -> [[String: Any]] {
+        let nodeRef = str("节点引用：inspect_canvas 给出的短 id，或节点标题")
+        return [
+            tool("inspect_canvas",
+                 "查看当前项目画布：节点（短 id/类型/标题/状态/提示词）和连线。改画布前先看一眼，不要编造节点。",
+                 [:]),
+            tool("create_project", "新建一个项目并切换为当前项目，后续节点建在里面。",
+                 ["name": str("项目名（片名）")], required: ["name"]),
+            tool("create_node",
+                 "在当前项目新建节点，位置由 App 自动排版（分镜竖排），不要给坐标。图片节点是首帧，视频节点连在对应图片后面。",
+                 ["kind": str("节点类型：text / image / video"),
+                  "title": str("节点标题，如「镜头1 首帧」「镜头1 视频」"),
+                  "prompt": str("提示词：图片写画面（人物/场景/光线/构图），视频写镜头运动与动作、声音"),
+                  "aspect_ratio": str("画幅：9:16 / 16:9 / 1:1 / 4:3 / 3:4 / 21:9，默认 9:16"),
+                  "duration": int("视频时长秒，4-15，默认 6")],
+                 required: ["kind", "title", "prompt"]),
+            tool("update_node", "修改已有节点的标题/提示词/画幅/时长，只传要改的字段。",
+                 ["node": nodeRef,
+                  "title": str("新标题"),
+                  "prompt": str("新提示词"),
+                  "aspect_ratio": str("新画幅"),
+                  "duration": int("新时长秒，4-15")],
+                 required: ["node"]),
+            tool("connect_nodes", "把两个节点连起来（上游结果喂给下游，如首帧图→视频）。",
+                 ["from": nodeRef, "to": nodeRef], required: ["from", "to"]),
+            tool("delete_node", "删除一个节点和它的连线。不可恢复。",
+                 ["node": nodeRef], required: ["node"]),
+            tool("generate_image", "对一个图片节点触发生图（异步，画布上看进度）。",
+                 ["node": nodeRef], required: ["node"]),
+            tool("generate_video", "对一个视频节点触发生视频（异步，画布上看进度；上游首帧图会自动作参考）。",
+                 ["node": nodeRef], required: ["node"]),
+            tool("plan_update",
+                 "发布/更新制作计划清单（≤12 步），用户在聊天里能看到进度。开始多步工作前先发计划，做完一步更新 completed。",
+                 ["steps": ["type": "array", "description": "步骤标题数组",
+                            "items": ["type": "string"]],
+                  "completed": int("已完成步数，默认 0")],
+                 required: ["steps"]),
+            tool("quote_estimate",
+                 "估算生成成本与耗时（估算值，非实际计费）。不传数量时按当前项目未生成的图片/视频节点数估算。",
+                 ["images": int("要生成的图片张数"),
+                  "videos": int("要生成的视频条数"),
+                  "avg_video_seconds": int("平均每条视频时长秒，默认 6")]),
+        ]
+    }
+
+    // MARK: Argument parsing
+
+    struct ArgError: Error { var message: String }
+
+    static func parseArguments(_ json: String) throws -> [String: Any] {
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return [:] }
+        guard let data = trimmed.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { throw ArgError(message: "参数不是合法 JSON 对象：\(String(trimmed.prefix(80)))") }
+        return obj
+    }
+
+    static func reqString(_ args: [String: Any], _ key: String) throws -> String {
+        guard let v = args[key] as? String,
+              !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw ArgError(message: "缺少必填参数 \(key)") }
+        return v.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    static func optString(_ args: [String: Any], _ key: String) -> String? {
+        guard let v = args[key] as? String else { return nil }
+        let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+    static func optInt(_ args: [String: Any], _ key: String) -> Int? {
+        if let n = args[key] as? NSNumber { return n.intValue }
+        if let s = args[key] as? String, let n = Int(s) { return n }
+        return nil
+    }
+    static func validAspect(_ raw: String?) throws -> String {
+        guard let raw else { return "9:16" }
+        let v = raw.replacingOccurrences(of: "：", with: ":")
+            .trimmingCharacters(in: .whitespaces)
+        guard AspectOption.all.contains(v) else {
+            throw ArgError(message: "画幅 \(raw) 不支持，可选：\(AspectOption.all.joined(separator: " / "))")
+        }
+        return v
+    }
+    static func clampedDuration(_ raw: Int?) -> Int {
+        max(4, min(15, raw ?? 6))
+    }
+
+    // MARK: Chat response parsing (fake-response testable)
+
+    static func parseChatResponse(_ obj: [String: Any]) -> AgentResponse {
+        let choices = obj["choices"] as? [[String: Any]] ?? []
+        let message = choices.first?["message"] as? [String: Any] ?? [:]
+        var text = ""
+        if let s = message["content"] as? String { text = s }
+        else if let parts = message["content"] as? [[String: Any]] {
+            text = parts.compactMap { $0["text"] as? String }.joined()
+        }
+        var calls: [ToolCallRequest] = []
+        for raw in (message["tool_calls"] as? [[String: Any]] ?? []) {
+            let fn = raw["function"] as? [String: Any] ?? [:]
+            guard let name = fn["name"] as? String, !name.isEmpty else { continue }
+            let args: String
+            if let s = fn["arguments"] as? String { args = s }
+            else if let d = fn["arguments"],
+                    let data = try? JSONSerialization.data(withJSONObject: d),
+                    let s = String(data: data, encoding: .utf8) { args = s }
+            else { args = "{}" }
+            calls.append(ToolCallRequest(
+                id: (raw["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))",
+                name: name, argumentsJSON: args))
+        }
+        return AgentResponse(text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                             toolCalls: calls)
+    }
+
+    /// History continuation: assistant tool_calls turn + one role=tool
+    /// message per result. The muse proxy flattens role=tool into a
+    /// 【工具执行结果】 user turn (verified live 2026-12-22).
+    static func appendingResults(to history: [[String: Any]],
+                                 calls: [ToolCallRequest],
+                                 results: [ToolExecutionResult]) -> [[String: Any]] {
+        var out = history
+        out.append(["role": "assistant", "content": "",
+                    "tool_calls": calls.map {
+                        ["id": $0.id, "type": "function",
+                         "function": ["name": $0.name,
+                                      "arguments": $0.argumentsJSON] as [String: Any]] as [String: Any]
+                    }])
+        for r in results {
+            out.append(["role": "tool", "tool_call_id": r.callID,
+                        "content": r.contentForModel])
+        }
+        return out
+    }
+
+    static func jsonString(_ obj: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(
+                withJSONObject: obj, options: [.sortedKeys]),
+              let s = String(data: data, encoding: .utf8) else { return "{}" }
+        return s
+    }
+}
+
+// MARK: - Quote estimate (stub math, always labeled 估算）
+
+struct QuoteEstimate: Equatable {
+    var images: Int
+    var videos: Int
+    var avgVideoSeconds: Int
+    /// Rough per-unit costs, calibrated from live runs on the user's
+    /// proxy (image ~30s, 4s video ~78s). Estimate only — the proxy
+    /// does not expose real billing, so never present as actual price.
+    var estimatedSeconds: Int { images * 30 + videos * (60 + avgVideoSeconds * 5) }
+    var estimatedTokens: Int { images * 2000 + videos * avgVideoSeconds * 4000 }
+    var summary: String {
+        "估算：\(images) 张图 + \(videos) 条视频（均 \(avgVideoSeconds)s），"
+            + "约 \(estimatedSeconds) 秒、约 \(estimatedTokens) tokens（估算值，非实际计费）"
+    }
+}
+
+// MARK: - In-memory workspace execution
+
+struct AgentWorkspace {
+    var projects: [Project]
+    var currentProjectID: UUID?
+
+    var currentIndex: Int? {
+        if let id = currentProjectID,
+           let i = projects.firstIndex(where: { $0.id == id }) { return i }
+        return projects.isEmpty ? nil : 0
+    }
+
+    static func shortID(_ id: UUID) -> String {
+        String(id.uuidString.prefix(8))
+    }
+
+    /// Resolve a model-supplied node reference: full UUID, short-id
+    /// prefix, exact title, then unique title substring.
+    func resolveNode(_ ref: String, in project: Project) throws -> CanvasNode {
+        let r = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let uuid = UUID(uuidString: r),
+           let n = project.nodes.first(where: { $0.id == uuid }) { return n }
+        if r.count >= 4 {
+            let hits = project.nodes.filter {
+                $0.id.uuidString.lowercased().hasPrefix(r.lowercased())
+            }
+            if hits.count == 1 { return hits[0] }
+            if hits.count > 1 {
+                throw AgentTools.ArgError(message: "短 id「\(r)」匹配多个节点，用完整标题区分")
+            }
+        }
+        if let n = project.nodes.first(where: { $0.title == r }) { return n }
+        let hits = project.nodes.filter { $0.title.contains(r) }
+        if hits.count == 1 { return hits[0] }
+        if hits.count > 1 {
+            throw AgentTools.ArgError(
+                message: "「\(r)」匹配多个节点（\(hits.map { $0.title }.joined(separator: "、"))），请用准确标题或短 id")
+        }
+        throw AgentTools.ArgError(
+            message: "找不到节点「\(r)」。当前节点：\(project.nodes.map { "\($0.title)[\(Self.shortID($0.id))]" }.joined(separator: "、"))")
+    }
+
+    /// Deterministic storyboard layout, assigned by the app — never by
+    /// model coordinates. Image column x=40, video x=300, text x=560,
+    /// one row per scene; collisions (existing manual layout) shift down.
+    static func nextPosition(kind: NodeKind, in project: Project) -> CGPoint {
+        let sameKind = project.nodes.filter { $0.kind == kind }.count
+        let x: Double = kind == .image ? 40 : (kind == .video ? 300 : 560)
+        var y = 60 + Double(sameKind) * 300
+        func collides(_ y: Double) -> Bool {
+            project.nodes.contains {
+                abs($0.x - x) < CanvasMath.nodeW + 20 && abs($0.y - y) < CanvasMath.nodeH + 20
+            }
+        }
+        while collides(y) { y += 300 }
+        return CGPoint(x: x, y: y)
+    }
+
+    private func nodeDict(_ n: CanvasNode) -> [String: Any] {
+        ["id": Self.shortID(n.id), "kind": n.kind.rawValue, "title": n.title,
+         "status": n.status.rawValue, "aspect_ratio": n.aspectRatio,
+         "duration": n.duration,
+         "prompt": String(n.prompt.prefix(160)),
+         "has_result": n.resultURL != nil]
+    }
+
+    mutating func execute(_ call: ToolCallRequest) -> ToolExecutionResult {
+        do {
+            return try executeThrowing(call)
+        } catch let e as AgentTools.ArgError {
+            return ToolExecutionResult(
+                callID: call.id, name: call.name, ok: false,
+                summary: e.message,
+                contentForModel: AgentTools.jsonString(
+                    ["ok": false, "error": e.message]))
+        } catch {
+            let msg = error.localizedDescription
+            return ToolExecutionResult(
+                callID: call.id, name: call.name, ok: false, summary: msg,
+                contentForModel: AgentTools.jsonString(
+                    ["ok": false, "error": msg]))
+        }
+    }
+
+    private mutating func requireCurrent() throws -> Int {
+        guard let i = currentIndex else {
+            throw AgentTools.ArgError(message: "还没有项目，先 create_project")
+        }
+        return i
+    }
+
+    private mutating func executeThrowing(_ call: ToolCallRequest) throws -> ToolExecutionResult {
+        let args = try AgentTools.parseArguments(call.argumentsJSON)
+        func done(_ summary: String, _ payload: [String: Any],
+                  created: UUID? = nil, genProject: UUID? = nil,
+                  genNode: UUID? = nil, plan: [PlanStep]? = nil) -> ToolExecutionResult {
+            var p = payload; p["ok"] = true
+            return ToolExecutionResult(
+                callID: call.id, name: call.name, ok: true, summary: summary,
+                contentForModel: AgentTools.jsonString(p),
+                createdProjectID: created, generationProjectID: genProject,
+                generationNodeID: genNode, planSteps: plan)
+        }
+
+        switch call.name {
+        case "inspect_canvas":
+            let i = try requireCurrent()
+            let p = projects[i]
+            let conns = p.connections.compactMap { c -> String? in
+                guard let f = p.nodes.first(where: { $0.id == c.from }),
+                      let t = p.nodes.first(where: { $0.id == c.to }) else { return nil }
+                return "\(f.title) → \(t.title)"
+            }
+            return done("项目「\(p.name)」共 \(p.nodes.count) 个节点、\(conns.count) 条连线",
+                        ["project": p.name,
+                         "nodes": p.nodes.map { nodeDict($0) },
+                         "connections": conns,
+                         "other_projects": projects.filter { $0.id != p.id }.map { $0.name }])
+
+        case "create_project":
+            let name = try AgentTools.reqString(args, "name")
+            let project = Project(name: name)
+            projects.insert(project, at: 0)
+            currentProjectID = project.id
+            return done("已建项目「\(name)」",
+                        ["project": name, "note": "已切换为当前项目，后续节点建在这里"],
+                        created: project.id)
+
+        case "create_node":
+            let i = try requireCurrent()
+            let kindRaw = try AgentTools.reqString(args, "kind").lowercased()
+            guard let kind = NodeKind(rawValue: kindRaw) else {
+                throw AgentTools.ArgError(message: "kind 必须是 text / image / video，收到「\(kindRaw)」")
+            }
+            let title = try AgentTools.reqString(args, "title")
+            let prompt = try AgentTools.reqString(args, "prompt")
+            let aspect = try AgentTools.validAspect(
+                AgentTools.optString(args, "aspect_ratio")
+                    ?? AgentTools.optString(args, "aspect"))
+            let duration = AgentTools.clampedDuration(AgentTools.optInt(args, "duration"))
+            let pos = Self.nextPosition(kind: kind, in: projects[i])
+            let node = CanvasNode(kind: kind, title: title, prompt: prompt,
+                                  x: Double(pos.x), y: Double(pos.y),
+                                  aspectRatio: aspect, duration: duration)
+            projects[i].nodes.append(node)
+            projects[i].updatedAt = Date()
+            return done("已建\(kind.label)节点「\(title)」",
+                        ["node": nodeDict(node),
+                         "note": "位置已由 App 自动排版"])
+
+        case "update_node":
+            let i = try requireCurrent()
+            let ref = try AgentTools.reqString(args, "node")
+            let node = try resolveNode(ref, in: projects[i])
+            guard let ni = projects[i].nodes.firstIndex(where: { $0.id == node.id })
+            else { throw AgentTools.ArgError(message: "节点不存在") }
+            var changed: [String] = []
+            if let v = AgentTools.optString(args, "title") {
+                projects[i].nodes[ni].title = v; changed.append("标题")
+            }
+            if let v = AgentTools.optString(args, "prompt") {
+                projects[i].nodes[ni].prompt = v; changed.append("提示词")
+            }
+            if AgentTools.optString(args, "aspect_ratio") != nil
+                || AgentTools.optString(args, "aspect") != nil {
+                projects[i].nodes[ni].aspectRatio = try AgentTools.validAspect(
+                    AgentTools.optString(args, "aspect_ratio")
+                        ?? AgentTools.optString(args, "aspect"))
+                changed.append("画幅")
+            }
+            if let v = AgentTools.optInt(args, "duration") {
+                projects[i].nodes[ni].duration = AgentTools.clampedDuration(v)
+                changed.append("时长")
+            }
+            guard !changed.isEmpty else {
+                throw AgentTools.ArgError(message: "update_node 没带要改的字段（title/prompt/aspect_ratio/duration）")
+            }
+            projects[i].updatedAt = Date()
+            let updated = projects[i].nodes[ni]
+            return done("已改「\(updated.title)」的\(changed.joined(separator: "、"))",
+                        ["node": nodeDict(updated), "changed": changed])
+
+        case "connect_nodes":
+            let i = try requireCurrent()
+            let from = try resolveNode(try AgentTools.reqString(args, "from"), in: projects[i])
+            let to = try resolveNode(try AgentTools.reqString(args, "to"), in: projects[i])
+            guard from.id != to.id else {
+                throw AgentTools.ArgError(message: "不能把节点连到它自己")
+            }
+            if projects[i].connections.contains(where: { $0.from == from.id && $0.to == to.id }) {
+                return done("「\(from.title)」→「\(to.title)」已经连着了",
+                            ["from": from.title, "to": to.title, "already_connected": true])
+            }
+            projects[i].connections.append(Connection(from: from.id, to: to.id))
+            projects[i].updatedAt = Date()
+            return done("已连接「\(from.title)」→「\(to.title)」",
+                        ["from": from.title, "to": to.title])
+
+        case "delete_node":
+            let i = try requireCurrent()
+            let node = try resolveNode(try AgentTools.reqString(args, "node"), in: projects[i])
+            projects[i].nodes.removeAll { $0.id == node.id }
+            projects[i].connections.removeAll { $0.from == node.id || $0.to == node.id }
+            projects[i].updatedAt = Date()
+            return done("已删除节点「\(node.title)」",
+                        ["deleted": node.title,
+                         "remaining_nodes": projects[i].nodes.count])
+
+        case "generate_image", "generate_video":
+            let i = try requireCurrent()
+            let want: NodeKind = call.name == "generate_image" ? .image : .video
+            let node = try resolveNode(try AgentTools.reqString(args, "node"), in: projects[i])
+            guard node.kind == want else {
+                throw AgentTools.ArgError(
+                    message: "「\(node.title)」是\(node.kind.label)节点，不能用 \(call.name)")
+            }
+            guard !node.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw AgentTools.ArgError(message: "「\(node.title)」提示词是空的，先 update_node 写提示词")
+            }
+            guard node.status != .running && node.status != .queued else {
+                throw AgentTools.ArgError(message: "「\(node.title)」已经在生成中了")
+            }
+            if let ni = projects[i].nodes.firstIndex(where: { $0.id == node.id }) {
+                projects[i].nodes[ni].status = .queued
+                projects[i].nodes[ni].progress = 0
+                projects[i].nodes[ni].errorMessage = nil
+            }
+            projects[i].updatedAt = Date()
+            return done("已开始生成「\(node.title)」（画布上看进度）",
+                        ["node": node.title, "status": "queued",
+                         "note": "异步生成已触发，不要声称已经生成完成"],
+                        genProject: projects[i].id, genNode: node.id)
+
+        case "plan_update":
+            guard let raw = args["steps"] as? [Any] else {
+                throw AgentTools.ArgError(message: "缺少必填参数 steps（字符串数组）")
+            }
+            let titles = raw.compactMap { ($0 as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !titles.isEmpty else {
+                throw AgentTools.ArgError(message: "steps 不能为空")
+            }
+            let capped = Array(titles.prefix(12))
+            let completed = max(0, min(capped.count,
+                                       AgentTools.optInt(args, "completed") ?? 0))
+            let steps = capped.enumerated().map { idx, title in
+                PlanStep(title: title,
+                         status: idx < completed ? "done"
+                             : (idx == completed ? "running" : "pending"))
+            }
+            return done("计划 \(completed)/\(capped.count)：\(capped[min(completed, capped.count - 1)])",
+                        ["steps": capped, "completed": completed],
+                        plan: steps)
+
+        case "quote_estimate":
+            var images = AgentTools.optInt(args, "images")
+            var videos = AgentTools.optInt(args, "videos")
+            if images == nil && videos == nil, let i = currentIndex {
+                images = projects[i].nodes.filter { $0.kind == .image && $0.status != .done }.count
+                videos = projects[i].nodes.filter { $0.kind == .video && $0.status != .done }.count
+            }
+            let quote = QuoteEstimate(
+                images: max(0, images ?? 0), videos: max(0, videos ?? 0),
+                avgVideoSeconds: AgentTools.clampedDuration(
+                    AgentTools.optInt(args, "avg_video_seconds")))
+            return done(quote.summary,
+                        ["images": quote.images, "videos": quote.videos,
+                         "avg_video_seconds": quote.avgVideoSeconds,
+                         "estimated_seconds": quote.estimatedSeconds,
+                         "estimated_tokens": quote.estimatedTokens,
+                         "note": "估算值，非实际计费"])
+
+        default:
+            throw AgentTools.ArgError(
+                message: "未知工具 \(call.name)，可用：\(AgentTools.allNames.joined(separator: "、"))")
+        }
+    }
+}
+
+// MARK: - Agent loop state machine
+
+struct AgentLoopState {
+    var round: Int = 0
+    var maxRounds: Int = 8
+    /// True when the user confirmed a plan (or explicitly asked to
+    /// generate): gated tools may execute without another confirm card.
+    var authorized: Bool = false
+    var executedCount: Int = 0
+    var createdProjectID: UUID? = nil
+}
+
+enum AgentLoopDecision: Equatable {
+    case execute([ToolCallRequest])
+    case awaitConfirmation([ToolCallRequest])
+    case finished(String)
+    case roundLimit
+}
+
+enum AgentLoop {
+    static func decide(response: AgentResponse,
+                       state: AgentLoopState) -> AgentLoopDecision {
+        if response.toolCalls.isEmpty {
+            return .finished(response.text)
+        }
+        if state.round >= state.maxRounds {
+            return .roundLimit
+        }
+        if !state.authorized
+            && response.toolCalls.contains(where: { AgentTools.isGated($0.name) }) {
+            return .awaitConfirmation(response.toolCalls)
+        }
+        return .execute(response.toolCalls)
+    }
+}

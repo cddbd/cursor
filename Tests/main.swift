@@ -128,6 +128,247 @@ check("sanitize inf", CanvasMath.sanitized(.infinity, fallback: 60) == 60)
 check("sanitize huge", CanvasMath.sanitized(1e12, fallback: 40) == 40)
 check("sanitize normal kept", CanvasMath.sanitized(300, fallback: 40) == 300)
 
+// 8. Assistant discuss-first flow: plan detection, latest plan wins,
+//    conversion prompt carries plan + discussion, styles are visible.
+let planText = """
+【方案】最后一瓶水
+概念：末日少年分水给陌生人，钩子是身后脚步声。
+镜头大纲：镜头1废墟找水；镜头2陌生人出现；镜头3分水；镜头4反转。
+时长/画幅：36秒，竖屏9:16。这个方向行吗？
+"""
+check("plan detected", AssistantFlow.looksLikePlan(planText))
+check("plain chat not plan", !AssistantFlow.looksLikePlan("好的，你说得对。"))
+check("short scheme mention not plan",
+      !AssistantFlow.looksLikePlan("这个方案不错，镜头也好。"))
+let flowMsgs = [
+    ChatMessage(role: "assistant", text: "问候"),
+    ChatMessage(role: "user", text: "想法"),
+    ChatMessage(role: "assistant", text: planText, isPlan: true),
+    ChatMessage(role: "user", text: "改一下结尾"),
+    ChatMessage(role: "assistant", text: planText + "（新版）", isPlan: true),
+]
+check("latest plan is newest",
+      AssistantFlow.latestPlanIndex(in: flowMsgs) == 4)
+check("no plan yet",
+      AssistantFlow.latestPlanIndex(in: Array(flowMsgs.prefix(2))) == nil)
+let conv = AssistantFlow.conversionPrompt(
+    plan: planText, conversation: ["用户：结尾要反转"], styles: ["竖屏9:16"])
+check("conversion includes plan", conv.contains("【方案】最后一瓶水"))
+check("conversion includes discussion", conv.contains("结尾要反转"))
+check("conversion includes styles", conv.contains("风格要求：竖屏9:16"))
+check("outgoing appends styles visibly",
+      AssistantFlow.outgoingText("拍猫", styles: ["动漫风"]) == "拍猫\n风格要求：动漫风")
+check("outgoing no double styles",
+      AssistantFlow.outgoingText("拍猫\n风格要求：动漫风", styles: ["动漫风"])
+        == "拍猫\n风格要求：动漫风")
+check("plan prompt forbids building",
+      AssistantFlow.planSystemPrompt.contains("绝不声称已经建好项目"))
+
+// 9. Assistant tooling: definitions, argument parsing, workspace
+//    execution, layout assignment, quote math, agent-loop gating.
+let defs = AgentTools.definitions()
+let defNames = defs.compactMap {
+    ($0["function"] as? [String: Any])?["name"] as? String
+}
+check("tool definitions complete", defNames == AgentTools.allNames)
+check("gated tools", AgentTools.isGated("generate_image")
+      && AgentTools.isGated("generate_video")
+      && AgentTools.isGated("delete_node")
+      && !AgentTools.isGated("create_node")
+      && !AgentTools.isGated("inspect_canvas"))
+check("args empty ok", (try? AgentTools.parseArguments(""))?.isEmpty == true)
+check("args valid", (try? AgentTools.parseArguments(#"{"kind":"image"}"#))?["kind"] as? String == "image")
+check("args invalid rejected", (try? AgentTools.parseArguments("not json")) == nil)
+check("args array rejected", (try? AgentTools.parseArguments("[1,2]")) == nil)
+check("aspect default", (try? AgentTools.validAspect(nil)) == "9:16")
+check("aspect fullwidth colon", (try? AgentTools.validAspect("16：9")) == "16:9")
+check("aspect invalid rejected", (try? AgentTools.validAspect("2:1")) == nil)
+check("duration clamped", AgentTools.clampedDuration(99) == 15
+      && AgentTools.clampedDuration(1) == 4
+      && AgentTools.clampedDuration(nil) == 6)
+
+var ws = AgentWorkspace(projects: [], currentProjectID: nil)
+func toolCall(_ name: String, _ args: String) -> ToolCallRequest {
+    ToolCallRequest(id: "call_\(name)", name: name, argumentsJSON: args)
+}
+check("inspect without project fails",
+      !ws.execute(toolCall("inspect_canvas", "{}")).ok)
+let created = ws.execute(toolCall("create_project", #"{"name":"测试片"}"#))
+check("create_project ok", created.ok && created.createdProjectID != nil
+      && ws.currentProjectID == created.createdProjectID)
+check("create_project missing name fails",
+      !ws.execute(toolCall("create_project", "{}")).ok)
+let img1 = ws.execute(toolCall("create_node",
+    #"{"kind":"image","title":"镜头1 首帧","prompt":"废墟少年","aspect_ratio":"9:16"}"#))
+let vid1 = ws.execute(toolCall("create_node",
+    #"{"kind":"video","title":"镜头1 视频","prompt":"镜头推近","duration":99}"#))
+let img2 = ws.execute(toolCall("create_node",
+    #"{"kind":"image","title":"镜头2 首帧","prompt":"递水"}"#))
+check("create_node ok", img1.ok && vid1.ok && img2.ok)
+check("create_node bad kind fails",
+      !ws.execute(toolCall("create_node",
+          #"{"kind":"audio","title":"x","prompt":"y"}"#)).ok)
+check("create_node missing prompt fails",
+      !ws.execute(toolCall("create_node",
+          #"{"kind":"image","title":"x"}"#)).ok)
+check("create_node bad aspect fails",
+      !ws.execute(toolCall("create_node",
+          #"{"kind":"image","title":"x","prompt":"y","aspect_ratio":"2:1"}"#)).ok)
+if let proj = ws.projects.first(where: { $0.id == created.createdProjectID }) {
+    let nImg1 = proj.nodes.first { $0.title == "镜头1 首帧" }
+    let nVid1 = proj.nodes.first { $0.title == "镜头1 视频" }
+    let nImg2 = proj.nodes.first { $0.title == "镜头2 首帧" }
+    check("layout image col row0", nImg1?.x == 40 && nImg1?.y == 60)
+    check("layout video col row0", nVid1?.x == 300 && nVid1?.y == 60)
+    check("layout image row1", nImg2?.x == 40 && nImg2?.y == 360)
+    check("layout duration clamped in node", nVid1?.duration == 15)
+} else {
+    check("layout project exists", false)
+}
+let inspect = ws.execute(toolCall("inspect_canvas", "{}"))
+check("inspect ok with short ids", inspect.ok
+      && inspect.contentForModel.contains("镜头1 首帧")
+      && inspect.summary.contains("3 个节点"))
+let conn = ws.execute(toolCall("connect_nodes",
+    #"{"from":"镜头1 首帧","to":"镜头1 视频"}"#))
+check("connect by title ok", conn.ok)
+check("connect duplicate idempotent",
+      ws.execute(toolCall("connect_nodes",
+          #"{"from":"镜头1 首帧","to":"镜头1 视频"}"#)).ok
+      && ws.projects[0].connections.count == 1)
+check("connect self rejected",
+      !ws.execute(toolCall("connect_nodes",
+          #"{"from":"镜头1 首帧","to":"镜头1 首帧"}"#)).ok)
+check("connect unknown rejected",
+      !ws.execute(toolCall("connect_nodes",
+          #"{"from":"不存在","to":"镜头1 视频"}"#)).ok)
+// Update by short id and by unique substring; ambiguous substring fails.
+let shortID = AgentWorkspace.shortID(ws.projects[0].nodes[0].id)
+check("update by short id", ws.execute(toolCall("update_node",
+    "{\"node\":\"\(shortID)\",\"prompt\":\"新画面\"}")).ok
+    && ws.projects[0].nodes[0].prompt == "新画面")
+check("update ambiguous rejected",
+      !ws.execute(toolCall("update_node",
+          #"{"node":"镜头","prompt":"x"}"#)).ok)
+check("update no fields rejected",
+      !ws.execute(toolCall("update_node",
+          #"{"node":"镜头2 首帧"}"#)).ok)
+// Generate: kind mismatch, then success marks queued + generation ids.
+check("generate wrong kind rejected",
+      !ws.execute(toolCall("generate_video",
+          #"{"node":"镜头1 首帧"}"#)).ok)
+let gen = ws.execute(toolCall("generate_image", #"{"node":"镜头1 首帧"}"#))
+check("generate_image ok queued", gen.ok
+      && gen.generationNodeID == ws.projects[0].nodes[0].id
+      && gen.generationProjectID == ws.projects[0].id
+      && ws.projects[0].nodes[0].status == .queued)
+check("generate while queued rejected",
+      !ws.execute(toolCall("generate_image",
+          #"{"node":"镜头1 首帧"}"#)).ok)
+// Plan + quote.
+let plan = ws.execute(toolCall("plan_update",
+    #"{"steps":["建项目","建节点","连接","汇总"],"completed":2}"#))
+check("plan_update steps", plan.ok && plan.planSteps?.count == 4
+      && plan.planSteps?[0].status == "done"
+      && plan.planSteps?[2].status == "running"
+      && plan.planSteps?[3].status == "pending")
+check("plan_update empty rejected",
+      !ws.execute(toolCall("plan_update", #"{"steps":[]}"#)).ok)
+let quote = QuoteEstimate(images: 6, videos: 6, avgVideoSeconds: 6)
+check("quote math seconds", quote.estimatedSeconds == 6 * 30 + 6 * 90)
+check("quote math tokens", quote.estimatedTokens == 6 * 2000 + 6 * 6 * 4000)
+check("quote labeled estimate", quote.summary.contains("估算")
+      && quote.summary.contains("非实际计费"))
+let quoteTool = ws.execute(toolCall("quote_estimate",
+    #"{"images":2,"videos":1,"avg_video_seconds":10}"#))
+check("quote tool ok", quoteTool.ok
+      && quoteTool.contentForModel.contains("estimated_seconds"))
+// Delete removes node + its connections.
+let del = ws.execute(toolCall("delete_node", #"{"node":"镜头1 视频"}"#))
+check("delete ok", del.ok && ws.projects[0].nodes.count == 2
+      && ws.projects[0].connections.isEmpty)
+check("unknown tool rejected",
+      !ws.execute(toolCall("fly_to_moon", "{}")).ok)
+
+// 10. Chat response parsing + history continuation shape.
+let fakeResp: [String: Any] = ["choices": [[
+    "finish_reason": "tool_calls",
+    "message": ["content": NSNull(),
+                "tool_calls": [[
+                    "id": "call_abc", "type": "function",
+                    "function": ["name": "create_node",
+                                 "arguments": #"{"kind":"image","title":"镜头2 首帧","prompt":"递水"}"#],
+                ]]],
+]]]
+let parsedResp = AgentTools.parseChatResponse(fakeResp)
+check("parse tool_calls", parsedResp.toolCalls.count == 1
+      && parsedResp.toolCalls[0].id == "call_abc"
+      && parsedResp.toolCalls[0].name == "create_node"
+      && parsedResp.text.isEmpty)
+let plainResp = AgentTools.parseChatResponse(
+    ["choices": [["message": ["content": "建好了"]]]])
+check("parse plain text", plainResp.text == "建好了"
+      && plainResp.toolCalls.isEmpty)
+let history = AgentTools.appendingResults(
+    to: [["role": "user", "content": "建节点"]],
+    calls: parsedResp.toolCalls,
+    results: [ToolExecutionResult(callID: "call_abc", name: "create_node",
+                                  ok: true, summary: "ok",
+                                  contentForModel: #"{"ok":true}"#)])
+check("history assistant tool_calls turn",
+      (history[1]["tool_calls"] as? [[String: Any]])?.count == 1)
+check("history tool result turn", history[2]["role"] as? String == "tool"
+      && history[2]["tool_call_id"] as? String == "call_abc")
+
+// 11. Agent loop state machine with fake responses.
+let genCall = ToolCallRequest(id: "c1", name: "generate_image",
+                              argumentsJSON: #"{"node":"镜头1 首帧"}"#)
+let readCall = ToolCallRequest(id: "c2", name: "inspect_canvas",
+                               argumentsJSON: "{}")
+check("loop plain text finishes",
+      AgentLoop.decide(response: AgentResponse(text: "好了"),
+                       state: AgentLoopState()) == .finished("好了"))
+check("loop read tool executes unauthorized",
+      AgentLoop.decide(response: AgentResponse(toolCalls: [readCall]),
+                       state: AgentLoopState()) == .execute([readCall]))
+check("loop gated tool awaits confirmation",
+      AgentLoop.decide(response: AgentResponse(toolCalls: [genCall]),
+                       state: AgentLoopState())
+          == .awaitConfirmation([genCall]))
+check("loop gated batch with read still gated",
+      AgentLoop.decide(response: AgentResponse(toolCalls: [readCall, genCall]),
+                       state: AgentLoopState())
+          == .awaitConfirmation([readCall, genCall]))
+check("loop authorized gated executes",
+      AgentLoop.decide(response: AgentResponse(toolCalls: [genCall]),
+                       state: AgentLoopState(authorized: true))
+          == .execute([genCall]))
+check("loop round limit",
+      AgentLoop.decide(response: AgentResponse(toolCalls: [readCall]),
+                       state: AgentLoopState(round: 8, maxRounds: 8))
+          == .roundLimit)
+check("loop round limit plain text still finishes",
+      AgentLoop.decide(response: AgentResponse(text: "总结"),
+                       state: AgentLoopState(round: 8, maxRounds: 8))
+          == .finished("总结"))
+
+// 12. Tool-request routing: operations vs ideation.
+check("route generate shot", AssistantFlow.isToolRequest("生成镜头1首帧"))
+check("route delete", AssistantFlow.isToolRequest("删掉镜头2视频节点"))
+check("route edit prompt",
+      AssistantFlow.isToolRequest("把镜头2提示词改成夜晚"))
+check("route inspect", AssistantFlow.isToolRequest("看看画布里有什么"))
+check("route quote", AssistantFlow.isToolRequest("全部生成要多少token，估价一下"))
+check("route idea not hijacked",
+      !AssistantFlow.isToolRequest("做一部末日短剧，少年找到最后一瓶水"))
+check("route chat not hijacked",
+      !AssistantFlow.isToolRequest("你觉得这个结尾怎么样"))
+check("execute prompt sequence",
+      AssistantFlow.agentExecuteSystemPrompt.contains("plan_update")
+      && AssistantFlow.agentExecuteSystemPrompt.contains("create_project")
+      && AssistantFlow.agentExecuteSystemPrompt.contains("connect_nodes")
+      && AssistantFlow.agentExecuteSystemPrompt.contains("不要给坐标"))
+
 if failures > 0 {
     print("SELF-TESTS FAILED: \(failures)")
     exit(1)

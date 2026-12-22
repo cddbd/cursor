@@ -10,3 +10,7 @@
 1.0.2: assistant-first navigation; canvas inside project; preset prompts; drag fix + CI self-tests.
 
 Build retrigger: 2026-12-22 (run #10 cancelled by runner capacity).
+
+1.0.3: discuss-first assistant flow; preset fills composer; confirm plan before building.
+
+1.1.0: Phase 1 assistant tooling — muse-spark tool_calls drive canvas tools (inspect/create/update/connect/delete/generate/plan/quote), plan-confirm executes via tools, tool cards + plan checklist in chat, gated generate/delete confirm.

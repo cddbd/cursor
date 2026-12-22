@@ -1,0 +1,138 @@
+import Foundation
+
+/// Pure assistant conversation-flow logic (discuss first, confirm, then build).
+/// Shared by AssistantView/AppStore and the CI self-tests. No SwiftUI here.
+enum AssistantFlow {
+    /// System prompt for the discussion phase: propose a plan, never build.
+    static let planSystemPrompt = """
+    你是 BeefTV 的创作助手，和用户一起把一个想法聊成可拍的短片方案。
+    规则：
+    1. 先讨论、后动手。这一阶段你只出方案，绝不声称已经建好项目、拆好分镜或生成了节点——建项目是用户确认方案之后的事。
+    2. 用户给出创意（哪怕只有一句话）时，给出一个具体方案，用这个结构：
+    【方案】片名（暂定）
+    概念：一句话讲清拍什么、钩子在哪
+    人物/世界：主要人物和场景设定
+    镜头大纲：逐个镜头一句话（4-8 个），标明每个镜头画面和声音
+    时长/画幅：总时长、画幅（如竖屏 9:16）
+    结尾问一句：这个方向行吗？想改哪儿，或者确认后我就建项目拆分镜。
+    3. 用户要求修改时，给出更新后的完整方案（同样用【方案】结构），不要只说改了哪儿。
+    4. 用户只是闲聊或提问时正常回答，不要硬凑方案。
+    5. 语气像创作伙伴，具体、不空泛，不用套话。
+    """
+
+    /// System prompt for converting a confirmed plan into storyboard JSON.
+    static let storyboardSystemPrompt = """
+    你是短剧分镜师。用户已经确认了下面的创作方案，把它拆成 4-8 个镜头，只输出一个 JSON 对象，不要解释、不要代码块标记，格式：
+    {"title":"片名","scenes":[{"title":"镜头1","image_prompt":"首帧画面描述，含人物、场景、光线、构图","video_prompt":"镜头运动与动作描述，含声音","duration":6}]}
+    duration 是 4-15 的整数秒。忠实于已确认方案的人物、场景和镜头顺序。所有描述用中文，具体可拍。
+    """
+
+    /// User prompt for the conversion call: confirmed plan + conversation
+    /// context so refinements discussed earlier are not lost.
+    static func conversionPrompt(plan: String, conversation: [String],
+                                 styles: [String]) -> String {
+        var parts: [String] = []
+        if !conversation.isEmpty {
+            parts.append("之前的讨论：\n" + conversation.joined(separator: "\n"))
+        }
+        parts.append("已确认的方案：\n" + plan)
+        if !styles.isEmpty {
+            parts.append("风格要求：" + styles.joined(separator: "、"))
+        }
+        parts.append("请按这个方案拆分镜。")
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// Append selected style chips to the outgoing message, visibly,
+    /// instead of silently changing what the user typed.
+    static func outgoingText(_ text: String, styles: [String]) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !styles.isEmpty else { return trimmed }
+        let line = "风格要求：" + styles.joined(separator: "、")
+        if trimmed.contains(line) { return trimmed }
+        return trimmed + "\n" + line
+    }
+
+    /// A reply counts as a confirmable plan when it carries the plan
+    /// structure the system prompt asks for. Plain chat answers don't.
+    static func looksLikePlan(_ text: String) -> Bool {
+        if text.contains("【方案】") { return true }
+        let hasPlanWord = text.contains("方案")
+        let hasShots = text.contains("镜头") || text.contains("分镜")
+        return hasPlanWord && hasShots && text.count >= 80
+    }
+
+    /// Index of the latest plan message — the only one that can be
+    /// confirmed; older plans are superseded by newer discussion.
+    static func latestPlanIndex(in messages: [ChatMessage]) -> Int? {
+        messages.lastIndex(where: { $0.role == "assistant" && $0.isPlan })
+    }
+
+    /// Ad-hoc canvas operations ("生成镜头1首帧", "把镜头2提示词改成…",
+    /// "删掉那个节点", "看看画布") go through the tool loop; creative
+    /// ideation stays in the discuss-first plan flow. Deliberately
+    /// narrow patterns so "做一部…生成…" ideas are not hijacked.
+    static func isToolRequest(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [
+            "看看画布", "查看画布", "画布里有", "画布上有什么", "有哪些节点",
+            "删掉", "删除节点", "删了", "移除节点",
+            "改成", "修改节点", "改一下节点", "把提示词改", "提示词改成",
+            "连接节点", "连起来", "连到",
+            "新建节点", "加一个节点", "添加节点", "加个节点",
+            "生成镜头", "生成首帧", "生成图片", "生成视频", "生成这张",
+            "生成这个", "生成节点", "开始生成", "全部生成", "批量生成",
+            "估价", "报价", "要多少token", "要多少 token", "成本估算",
+        ]
+        if patterns.contains(where: { t.contains($0) }) { return true }
+        // "生成「镜头1 首帧」" style with an explicit quoted node title.
+        if t.hasPrefix("生成") && (t.contains("「") || t.contains("节点")) {
+            return true
+        }
+        return false
+    }
+
+    /// System prompt for ad-hoc tool chat on the current project.
+    static let agentChatSystemPrompt = """
+    你是 BeefTV 的创作助手，可以用工具直接操作当前项目的画布。
+    规则：
+    1. 需要了解画布时先 inspect_canvas，不要编造节点、标题或状态。
+    2. 用户要求改/删/连/生成节点时，用工具真的执行，不要只口头描述；执行完根据工具结果汇报。
+    3. 生成和删除会先弹确认卡给用户，你只管发起工具调用，不要声称已经生成完成（生成是异步的）。
+    4. 节点位置由 App 自动排版，不要给坐标。引用节点用短 id 或准确标题。
+    5. 工具报错时看错误信息修正后重试一次；还不行就如实告诉用户。
+    6. 用户只是闲聊或聊创意时正常回答，不要乱动工具。
+    """
+
+    /// System prompt for executing a user-confirmed plan via tools.
+    /// The model must build the storyboard with plan_update +
+    /// create_project + create_node/connect_nodes, batched, and must
+    /// not start generation unless the plan/user explicitly asked.
+    static let agentExecuteSystemPrompt = """
+    你是 BeefTV 的创作助手。用户已经确认了创作方案，现在用工具把它建成项目分镜。
+    严格按这个顺序，尽量把多个工具调用放在同一次回复的数组里批量发出：
+    1. plan_update：发布制作计划（建项目、逐镜建首帧和视频节点、连接、汇总）。
+    2. create_project：用方案片名建新项目。
+    3. 每个镜头两个节点：create_node image「镜头N 首帧」（prompt 写首帧画面：人物、场景、光线、构图）和 create_node video「镜头N 视频」（prompt 写镜头运动与动作、声音，duration 4-15）。共 4-8 个镜头，忠实于已确认方案的人物、场景和顺序。画幅按方案/风格要求，默认 9:16。
+    4. connect_nodes：每个镜头的首帧→视频；上一镜视频→下一镜首帧，串成一条链。
+    5. quote_estimate：估算全部生成的大致耗时。
+    6. plan_update 更新 completed 到全部完成，然后用自然语言总结：项目名、几个镜头、怎么生成。不要再调用工具。
+    铁律：节点位置由 App 自动排版，不要给坐标；引用节点用准确标题；除非方案或用户明确要求立即生成，否则不要调用 generate_image/generate_video——建好节点等用户在画布上逐个生成。工具报错就看错误修正重试，不要放弃。
+    """
+
+    /// User prompt for the tool-execution turn after plan confirmation
+    /// (or the explicit direct-generate shortcut).
+    static func executionPrompt(plan: String, conversation: [String],
+                                styles: [String]) -> String {
+        var parts: [String] = []
+        if !conversation.isEmpty {
+            parts.append("之前的讨论：\n" + conversation.joined(separator: "\n"))
+        }
+        parts.append("已确认的方案：\n" + plan)
+        if !styles.isEmpty {
+            parts.append("风格要求：" + styles.joined(separator: "、"))
+        }
+        parts.append("现在按方案用工具建项目拆分镜。")
+        return parts.joined(separator: "\n\n")
+    }
+}

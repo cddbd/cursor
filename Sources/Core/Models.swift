@@ -56,12 +56,31 @@ struct Project: Identifiable, Codable, Equatable {
     }
 }
 
+/// One step of the agent's visible plan checklist (plan_update tool).
+struct PlanStep: Identifiable, Equatable {
+    var id: UUID = UUID()
+    var title: String
+    var status: String = "pending"   // pending / running / done
+}
+
+/// A tool execution shown as a card in chat (running / done / failed).
+struct ToolCard: Identifiable, Equatable {
+    var id: String               // tool call id
+    var toolName: String
+    var label: String            // Chinese display label
+    var summary: String
+    var status: String = "running"   // running / done / failed / awaiting
+}
+
 struct ChatMessage: Identifiable, Equatable {
     var id: UUID = UUID()
-    var role: String          // user / assistant / system-note
+    var role: String          // user / assistant / tool / plan / confirm
     var text: String
     var isStoryboardResult: Bool = false
+    var isPlan: Bool = false   // assistant plan reply, confirmable
     var projectID: UUID? = nil
+    var toolCard: ToolCard? = nil
+    var planSteps: [PlanStep]? = nil
 }
 
 enum AspectOption {

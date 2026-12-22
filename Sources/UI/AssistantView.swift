@@ -41,17 +41,30 @@ enum AssistantPresets {
 struct AssistantView: View {
     @EnvironmentObject var store: AppStore
     var openProject: (UUID) -> Void
+    private static let greeting = "先聊聊你的想法，我出方案，你点头我再建项目拆分镜。点下面的灵感起点，或者直接说你想拍什么。"
     @State private var messages: [ChatMessage] = [
-        ChatMessage(role: "assistant",
-                    text: "我是创作助手。选一个预设，或者一句话告诉我想拍什么——我会新建一个项目、拆好分镜、把节点建进画布。")
+        ChatMessage(role: "assistant", text: AssistantView.greeting)
     ]
     @State private var input = ""
-    @State private var storyboardMode = true
-    @State private var busy = false
+    @State private var busy = false          // discussing / streaming a reply
+    @State private var building = false      // confirmed: building project
+    @State private var confirmedPlanIDs: Set<UUID> = []
     @State private var selectedStyles: Set<String> = ["竖屏9:16"]
     @State private var showNewProject = false
     @State private var newProjectName = ""
+    @State private var statusText = "正在想方案…"
+    @State private var planMessageID: UUID? = nil
+    @State private var pendingConfirmID: UUID? = nil
+    @State private var confirmContinuation: CheckedContinuation<Bool, Never>? = nil
     @FocusState private var inputFocused: Bool
+
+    private var latestPlanID: UUID? {
+        guard let i = AssistantFlow.latestPlanIndex(in: messages) else { return nil }
+        return messages[i].id
+    }
+    private var styles: [String] {
+        AssistantPresets.styles.filter { selectedStyles.contains($0) }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -59,13 +72,13 @@ struct AssistantView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(messages) { msg in bubble(msg) }
-                        if messages.count <= 1 && !busy {
+                        if messages.count <= 1 && !busy && !building {
                             presetSection
                         }
-                        if busy {
+                        if busy || building {
                             HStack(spacing: 8) {
                                 ProgressView()
-                                Text(storyboardMode ? "正在建项目、拆分镜…" : "正在思考…")
+                                Text(statusText)
                                     .font(.subheadline).foregroundColor(Theme.muted)
                             }
                             .id("typing")
@@ -81,39 +94,39 @@ struct AssistantView: View {
                 .onChange(of: busy) { _ in
                     if busy { withAnimation { proxy.scrollTo("typing", anchor: .bottom) } }
                 }
+                .onChange(of: building) { _ in
+                    if building { withAnimation { proxy.scrollTo("typing", anchor: .bottom) } }
+                }
             }
             Divider()
             VStack(spacing: 10) {
-                Picker("模式", selection: $storyboardMode) {
-                    Text("生成短剧项目").tag(true)
-                    Text("聊聊").tag(false)
+                HStack(spacing: 6) {
+                    Image(systemName: "bubble.left.and.bubble.right").font(.caption)
+                    Text("先聊方案，确认后建项目；也能直接让我改节点、生成")
+                        .font(.caption).lineLimit(1)
+                    Spacer()
+                    Button("跳过讨论直接生成") { directGenerate() }
+                        .font(.caption)
+                        .foregroundColor(Theme.muted)
+                        .disabled(!canSend)
                 }
-                .pickerStyle(.segmented)
-                if storyboardMode {
-                    HStack(spacing: 6) {
-                        Image(systemName: "folder.badge.plus").font(.caption)
-                        Text("发送后会新建一个项目并把分镜建进它的画布")
-                            .font(.caption).lineLimit(1)
-                        Spacer()
-                    }
-                    .foregroundColor(Theme.muted)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(AssistantPresets.styles, id: \.self) { style in
-                                styleChip(style)
-                            }
+                .foregroundColor(Theme.muted)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(AssistantPresets.styles, id: \.self) { style in
+                            styleChip(style)
                         }
                     }
                 }
                 HStack(alignment: .bottom, spacing: 10) {
-                    TextField(storyboardMode ? "一句话创意，比如：末日少年分水给陌生人" : "和助手聊聊…",
+                    TextField("说说你的想法，比如：末日少年分水给陌生人",
                               text: $input, axis: .vertical)
                         .lineLimit(1...4)
                         .padding(12)
                         .background(Theme.card)
                         .cornerRadius(14)
                         .focused($inputFocused)
-                    Button(action: { send(input) }) {
+                    Button(action: { send() }) {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 34))
                             .foregroundColor(canSend ? Theme.accent : Theme.muted)
@@ -137,7 +150,11 @@ struct AssistantView: View {
                     Label("新建项目", systemImage: "folder.badge.plus")
                 }
                 Button {
-                    messages = [ChatMessage(role: "assistant", text: "新对话开始。想拍点什么？")]
+                    resolveConfirmation(false)
+                    messages = [ChatMessage(role: "assistant", text: AssistantView.greeting)]
+                    confirmedPlanIDs = []
+                    planMessageID = nil
+                    input = ""
                 } label: { Image(systemName: "square.and.pencil") }
             }
         }
@@ -148,7 +165,7 @@ struct AssistantView: View {
                 let project = store.addProject(name: newProjectName)
                 messages.append(ChatMessage(
                     role: "assistant",
-                    text: "项目「\(project.name)」建好了，画布是空的——点下面打开，或者直接告诉我创意，我来拆分镜建节点。",
+                    text: "项目「\(project.name)」建好了，画布是空的——点下面打开，或者先和我聊聊想法，确认方案后我来拆分镜建节点。",
                     isStoryboardResult: true, projectID: project.id))
                 openProject(project.id)
             }
@@ -157,14 +174,15 @@ struct AssistantView: View {
 
     private var presetSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("预设提示词，点一个直接生成")
+            Text("灵感起点，点一个填进输入框，先聊再建")
                 .font(.subheadline).fontWeight(.semibold).foregroundColor(Theme.muted)
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
                                 GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 ForEach(AssistantPresets.all) { preset in
                     Button {
-                        storyboardMode = true
-                        send(preset.prompt)
+                        // Fill the composer only — never auto-send or build.
+                        input = preset.prompt
+                        inputFocused = true
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             Image(systemName: preset.icon)
@@ -202,10 +220,108 @@ struct AssistantView: View {
     }
 
     private var canSend: Bool {
-        !busy && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !busy && !building &&
+            !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    @ViewBuilder
     private func bubble(_ msg: ChatMessage) -> some View {
+        if let card = msg.toolCard {
+            toolCardView(card)
+        } else if let steps = msg.planSteps {
+            planView(steps)
+        } else if msg.role == "confirm" {
+            confirmView(msg)
+        } else {
+            textBubble(msg)
+        }
+    }
+
+    private func toolCardView(_ card: ToolCard) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: AgentTools.icon(for: card.toolName))
+                .foregroundColor(Theme.accent).frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(card.label).font(.subheadline).fontWeight(.semibold)
+                    .foregroundColor(.white)
+                Text(card.summary).font(.caption).foregroundColor(Theme.muted)
+            }
+            Spacer()
+            switch card.status {
+            case "running", "awaiting":
+                ProgressView().scaleEffect(0.8)
+            case "done":
+                Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+            default:
+                Image(systemName: "xmark.circle.fill").foregroundColor(.red)
+            }
+        }
+        .padding(12)
+        .background(Theme.card).cornerRadius(14)
+        .overlay(RoundedRectangle(cornerRadius: 14)
+            .stroke(Theme.cardBorder, lineWidth: 1))
+        .padding(.trailing, 44)
+    }
+
+    private func planView(_ steps: [PlanStep]) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label("制作计划", systemImage: "list.bullet.clipboard")
+                .font(.subheadline).fontWeight(.semibold)
+                .foregroundColor(Theme.accent)
+            ForEach(steps) { step in
+                HStack(spacing: 8) {
+                    switch step.status {
+                    case "done":
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.green).font(.caption)
+                    case "running":
+                        ProgressView().scaleEffect(0.65).frame(width: 14)
+                    default:
+                        Image(systemName: "circle")
+                            .foregroundColor(Theme.muted).font(.caption)
+                    }
+                    Text(step.title).font(.subheadline)
+                        .foregroundColor(step.status == "pending"
+                                         ? Theme.muted : .white)
+                }
+            }
+        }
+        .padding(12)
+        .background(Theme.card).cornerRadius(14)
+        .overlay(RoundedRectangle(cornerRadius: 14)
+            .stroke(Theme.cardBorder, lineWidth: 1))
+        .padding(.trailing, 44)
+    }
+
+    private func confirmView(_ msg: ChatMessage) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("需要你确认", systemImage: "exclamationmark.shield")
+                .font(.subheadline).fontWeight(.semibold)
+                .foregroundColor(Theme.accent)
+            Text(msg.text).font(.body).foregroundColor(.white.opacity(0.92))
+            if msg.id == pendingConfirmID {
+                HStack(spacing: 12) {
+                    Button { resolveConfirmation(true) } label: {
+                        Label("确认执行", systemImage: "checkmark")
+                            .font(.subheadline).fontWeight(.semibold)
+                    }
+                    .foregroundColor(Theme.accent)
+                    Button { resolveConfirmation(false) } label: {
+                        Label("取消", systemImage: "xmark")
+                            .font(.subheadline)
+                    }
+                    .foregroundColor(Theme.muted)
+                }
+            }
+        }
+        .padding(12)
+        .background(Theme.card).cornerRadius(14)
+        .overlay(RoundedRectangle(cornerRadius: 14)
+            .stroke(Theme.accent.opacity(0.5), lineWidth: 1))
+        .padding(.trailing, 44)
+    }
+
+    private func textBubble(_ msg: ChatMessage) -> some View {
         HStack {
             if msg.role == "user" { Spacer(minLength: 44) }
             VStack(alignment: .leading, spacing: 8) {
@@ -213,6 +329,25 @@ struct AssistantView: View {
                     .font(.body)
                     .foregroundColor(msg.role == "user" ? .white : .white.opacity(0.92))
                     .textSelection(.enabled)
+                if msg.isPlan && msg.id == latestPlanID
+                    && !confirmedPlanIDs.contains(msg.id) {
+                    Divider().background(Theme.cardBorder)
+                    Button { confirmPlan(msg) } label: {
+                        Label("确认方案，建项目拆分镜", systemImage: "folder.badge.plus")
+                            .font(.subheadline).fontWeight(.semibold)
+                    }
+                    .foregroundColor(Theme.accent)
+                    .disabled(busy || building)
+                    Button {
+                        input = "换个方向："
+                        inputFocused = true
+                    } label: {
+                        Label("换个方向 / 继续聊", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.subheadline)
+                    }
+                    .foregroundColor(Theme.muted)
+                    .disabled(busy || building)
+                }
                 if msg.isStoryboardResult, let pid = msg.projectID {
                     Button { openProject(pid) } label: {
                         Label("打开项目画布", systemImage: "square.grid.3x3")
@@ -228,54 +363,240 @@ struct AssistantView: View {
         }
     }
 
-    private func send(_ raw: String) {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !busy else { return }
+    /// Discussion phase: send the idea, get a plan back. Never builds.
+    /// Explicit canvas operations route to the tool loop instead.
+    private func send() {
+        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, !busy, !building else { return }
+        if AssistantFlow.isToolRequest(raw) {
+            runToolChat(raw)
+            return
+        }
+        let text = AssistantFlow.outgoingText(raw, styles: styles)
         input = ""; busy = true
+        statusText = "正在想方案…"
         inputFocused = false
         messages.append(ChatMessage(role: "user", text: text))
-        if storyboardMode {
-            let styles = AssistantPresets.styles.filter { selectedStyles.contains($0) }
-            let idea = styles.isEmpty ? text
-                : text + "\n风格要求：" + styles.joined(separator: "、")
-            Task {
-                do {
-                    let result = try await store.buildStoryboard(idea: idea)
-                    messages.append(ChatMessage(
-                        role: "assistant",
-                        text: "项目「\(result.title)」建好了：\(result.sceneCount) 个镜头，每个镜头一张首帧图连一个视频节点，竖排在画布里。打开画布点节点就能逐个生成。",
-                        isStoryboardResult: true, projectID: result.projectID))
-                } catch {
-                    messages.append(ChatMessage(role: "assistant",
-                        text: "没建成：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"))
-                }
-                busy = false
-            }
-        } else {
-            let history: [[String: String]] = messages
-                .filter { $0.role == "user" || $0.role == "assistant" }
-                .suffix(12)
-                .map { ["role": $0.role, "content": $0.text] }
-            let replyID = UUID()
-            Task {
-                var started = false
-                do {
-                    _ = try await store.api.chatStream(model: store.textModel, messages: history) { piece in
-                        Task { @MainActor in
-                            if !started {
-                                started = true; busy = false
-                                messages.append(ChatMessage(id: replyID, role: "assistant", text: piece))
-                            } else if let i = messages.firstIndex(where: { $0.id == replyID }) {
-                                messages[i].text += piece
-                            }
+        var history: [[String: String]] = [
+            ["role": "system", "content": AssistantFlow.planSystemPrompt]
+        ]
+        history += messages
+            .filter { $0.role == "user" || $0.role == "assistant" }
+            .suffix(12)
+            .map { ["role": $0.role, "content": $0.text] }
+        let replyID = UUID()
+        Task {
+            var started = false
+            do {
+                let full = try await store.api.chatStream(
+                    model: store.textModel, messages: history) { piece in
+                    Task { @MainActor in
+                        if !started {
+                            started = true; busy = false
+                            messages.append(ChatMessage(id: replyID, role: "assistant", text: piece))
+                        } else if let i = messages.firstIndex(where: { $0.id == replyID }) {
+                            messages[i].text += piece
                         }
                     }
-                } catch {
-                    messages.append(ChatMessage(role: "assistant",
-                        text: "出错了：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"))
                 }
-                busy = false
+                // Mark confirmable only once the full plan has arrived.
+                if let i = messages.firstIndex(where: { $0.id == replyID }) {
+                    if messages[i].text.isEmpty { messages[i].text = full }
+                    messages[i].isPlan = AssistantFlow.looksLikePlan(messages[i].text)
+                } else if !full.isEmpty {
+                    messages.append(ChatMessage(
+                        id: replyID, role: "assistant", text: full,
+                        isPlan: AssistantFlow.looksLikePlan(full)))
+                }
+            } catch {
+                messages.append(ChatMessage(role: "assistant",
+                    text: "出错了：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"))
             }
+            busy = false
+        }
+    }
+
+    // MARK: Agent tool execution
+
+    /// Render one agent event: tool cards update in place by call id,
+    /// the plan checklist is a single message updated per plan_update.
+    private func handleAgentEvent(_ event: AgentEvent) {
+        switch event {
+        case .toolStarted(let card), .toolFinished(let card):
+            if let i = messages.firstIndex(where: { $0.toolCard?.id == card.id }) {
+                messages[i].toolCard = card
+            } else {
+                messages.append(ChatMessage(role: "tool", text: card.summary,
+                                            toolCard: card))
+            }
+            if card.status == "running" {
+                statusText = "正在\(card.label)…"
+            }
+        case .planUpdated(let steps):
+            if let pid = planMessageID,
+               let i = messages.firstIndex(where: { $0.id == pid }) {
+                messages[i].planSteps = steps
+            } else {
+                let msg = ChatMessage(role: "plan", text: "制作计划",
+                                      planSteps: steps)
+                planMessageID = msg.id
+                messages.append(msg)
+            }
+        }
+    }
+
+    /// Inline confirm card for gated tools in ad-hoc chat. The agent
+    /// loop suspends here until the user taps 确认执行 / 取消.
+    private func requestConfirmation(_ calls: [ToolCallRequest]) async -> Bool {
+        let gated = calls.filter { AgentTools.isGated($0.name) }
+        let lines = gated.map { call -> String in
+            let args = (try? AgentTools.parseArguments(call.argumentsJSON)) ?? [:]
+            let target = AgentTools.optString(args, "node") ?? ""
+            return "· \(AgentTools.label(for: call.name))「\(target)」"
+        }
+        let msg = ChatMessage(
+            role: "confirm",
+            text: "助手想执行：\n" + lines.joined(separator: "\n")
+                + "\n生成会消耗额度，删除不可恢复。")
+        pendingConfirmID = msg.id
+        messages.append(msg)
+        statusText = "等你确认…"
+        return await withCheckedContinuation { continuation in
+            confirmContinuation = continuation
+        }
+    }
+
+    private func resolveConfirmation(_ approved: Bool) {
+        pendingConfirmID = nil
+        let continuation = confirmContinuation
+        confirmContinuation = nil
+        continuation?.resume(returning: approved)
+    }
+
+    /// Ad-hoc canvas operation via the tool loop (gated tools confirm).
+    private func runToolChat(_ raw: String) {
+        input = ""; busy = true
+        statusText = "正在操作画布…"
+        inputFocused = false
+        planMessageID = nil
+        messages.append(ChatMessage(role: "user", text: raw))
+        var history: [[String: Any]] = [
+            ["role": "system", "content": AssistantFlow.agentChatSystemPrompt]
+        ]
+        history += messages
+            .filter { $0.role == "user" || $0.role == "assistant" }
+            .suffix(10)
+            .map { ["role": $0.role, "content": $0.text] as [String: Any] }
+        Task {
+            do {
+                let outcome = try await store.runAgent(
+                    messages: history, authorized: false,
+                    onEvent: { event in handleAgentEvent(event) },
+                    confirmHandler: { calls in
+                        await requestConfirmation(calls)
+                    })
+                let text = outcome.text.isEmpty
+                    ? "执行完了（\(outcome.executedCount) 步），画布上能看到结果。"
+                    : outcome.text
+                messages.append(ChatMessage(
+                    role: "assistant", text: text,
+                    isStoryboardResult: outcome.createdProjectID != nil,
+                    projectID: outcome.createdProjectID))
+            } catch {
+                messages.append(ChatMessage(role: "assistant",
+                    text: "出错了：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"))
+            }
+            busy = false
+        }
+    }
+
+    /// Build a confirmed plan (or direct-generate idea) through the
+    /// tool loop. Falls back to the storyboard-JSON builder only when
+    /// the tool run created no project at all, so a partial tool build
+    /// is never duplicated.
+    private func executePlanWithTools(plan: String, conversation: [String],
+                                      planStyles: [String]) async -> Bool {
+        planMessageID = nil
+        statusText = "正在按方案建项目、拆分镜…"
+        let history: [[String: Any]] = [
+            ["role": "system",
+             "content": AssistantFlow.agentExecuteSystemPrompt],
+            ["role": "user",
+             "content": AssistantFlow.executionPrompt(
+                plan: plan, conversation: conversation, styles: planStyles)],
+        ]
+        do {
+            let outcome = try await store.runAgent(
+                messages: history, authorized: true,
+                onEvent: { event in handleAgentEvent(event) },
+                confirmHandler: { _ in true })
+            if let pid = outcome.createdProjectID,
+               let project = store.project(id: pid), !project.nodes.isEmpty {
+                let summary = outcome.text.isEmpty
+                    ? "按方案建好了：项目「\(project.name)」，\(project.nodes.count) 个节点竖排在画布里。打开画布点节点就能逐个生成。"
+                    : outcome.text
+                messages.append(ChatMessage(
+                    role: "assistant", text: summary,
+                    isStoryboardResult: true, projectID: pid))
+                return true
+            }
+            if let pid = outcome.createdProjectID {
+                // Project exists but no nodes: report honestly, no dup.
+                messages.append(ChatMessage(
+                    role: "assistant",
+                    text: "项目建了但节点没建完（工具执行 \(outcome.executedCount) 步）。打开画布看看，或者再点一次确认重试。",
+                    isStoryboardResult: true, projectID: pid))
+                return false
+            }
+            // No project at all: model didn't use tools — JSON fallback.
+            statusText = "工具没建起来，换分镜拆解补建…"
+            let result = try await store.buildStoryboard(
+                plan: plan, conversation: conversation, styles: planStyles)
+            messages.append(ChatMessage(
+                role: "assistant",
+                text: "建好了：项目「\(result.title)」，\(result.sceneCount) 个镜头，每个镜头一张首帧图连一个视频节点，竖排在画布里。打开画布点节点就能逐个生成。",
+                isStoryboardResult: true, projectID: result.projectID))
+            return true
+        } catch {
+            messages.append(ChatMessage(role: "assistant",
+                text: "没建成：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription) 方案还在，确认按钮可以再点一次。"))
+            return false
+        }
+    }
+
+    /// The ONLY discussion-path entry to building: user confirmed the
+    /// plan, which also authorizes gated tools for this execution.
+    private func confirmPlan(_ msg: ChatMessage) {
+        guard !busy, !building, !confirmedPlanIDs.contains(msg.id) else { return }
+        building = true
+        inputFocused = false
+        let conversation = messages
+            .filter { $0.id != msg.id && ($0.role == "user" || $0.role == "assistant") }
+            .suffix(10)
+            .map { ($0.role == "user" ? "用户：" : "助手：") + $0.text }
+        let planStyles = styles
+        Task {
+            let built = await executePlanWithTools(
+                plan: msg.text, conversation: conversation,
+                planStyles: planStyles)
+            if built { confirmedPlanIDs.insert(msg.id) }
+            building = false
+        }
+    }
+
+    /// Explicit opt-in shortcut: skip discussion, build from composer
+    /// text through the same tool execution path.
+    private func directGenerate() {
+        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, !busy, !building else { return }
+        let text = AssistantFlow.outgoingText(raw, styles: styles)
+        input = ""; building = true
+        inputFocused = false
+        messages.append(ChatMessage(role: "user", text: text))
+        Task {
+            _ = await executePlanWithTools(plan: text, conversation: [],
+                                           planStyles: styles)
+            building = false
         }
     }
 }
