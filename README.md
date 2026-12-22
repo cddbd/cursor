@@ -6,3 +6,7 @@
 - Bundle ID `cn.7myz.beeftv`，iOS 16+，SwiftUI，无第三方依赖
 - 版本以 `Configuration/Release.json` 为准，工程由 `scripts/generate_project.py` 生成
 - 构建：`bash scripts/build-unsigned.sh` 产出无签名 IPA 到 `dist/`，自己证书签名安装
+
+1.0.2: assistant-first navigation; canvas inside project; preset prompts; drag fix + CI self-tests.
+
+Build retrigger: 2026-12-22 (run #10 cancelled by runner capacity).
