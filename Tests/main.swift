@@ -428,7 +428,12 @@ let p2 = Project(name: "Phase2",
                  connections: [], subjects: [card])
 if let data = try? enc.encode([p2]),
    let back = try? dec.decode([Project].self, from: data), let p = back.first {
-    check("phase2 round-trip equal", p == p2)
+    // iso8601 date strategy truncates sub-second precision, so compare
+    // re-encoded JSON (sorted keys) instead of exact Date equality.
+    let cmpEnc = JSONEncoder(); cmpEnc.dateEncodingStrategy = .iso8601
+    cmpEnc.outputFormatting = [.sortedKeys]
+    check("phase2 round-trip equal",
+          (try? cmpEnc.encode(p)) == (try? cmpEnc.encode(p2)))
     check("phase2 kinds labels", NodeKind.allCases.count == 9
           && NodeKind.storyboard.label == "分镜脚本"
           && NodeKind.audio.isGeneratable
