@@ -35,6 +35,7 @@ struct PlayerScreen: View {
     @State private var playerInsets = EdgeInsets()
     @State private var dragOffset: CGFloat = 0
     @State private var dragging = false
+    @State private var unlockSwipeConsumed = false
     @State private var sliding = false
     @State private var slideTarget: Int?
     @State private var slideCompletionTask: Task<Void, Never>?
@@ -285,8 +286,8 @@ struct PlayerScreen: View {
                     .allowsHitTesting(false).transition(.opacity).zIndex(1.7)
             }
             // 长按加速：控制栏淡出后，顶部中央提示加速进行中；开始拖动时由 SeekDragBadge 接管。
-            if session.holding {
-                HoldSpeedBadge(speed: session.holdSpeed)
+            if session.holding || session.lockedSpeed != nil {
+                HoldSpeedBadge(speed: session.lockedSpeed ?? session.holdSpeed, locked: session.lockedSpeed != nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).padding(.top, 8)
                     .allowsHitTesting(false).transition(.opacity).zIndex(2.5)
             } else if let notice = session.qualityNotice {
@@ -406,6 +407,9 @@ struct PlayerScreen: View {
             doubleTap: videoDoubleTapped,
             holdBegan: { seekDragAbandoned = false; session.beginHold() },
             holdEnded: session.endHold,
+            speedLocked: session.lockedSpeed != nil,
+            holdLock: { session.lockHoldSpeed() },
+            holdUnlock: { session.unlockSpeed() },
             dragChanged: dragChanged,
             dragEnded: dragEnded,
             dragCancelled: dragCancelled,
@@ -687,6 +691,14 @@ struct PlayerScreen: View {
     }
 
     private func dragChanged(_ translation: CGFloat, _ inLandscape: Bool) {
+        if unlockSwipeConsumed { return }
+        if session.lockedSpeed != nil, translation < -60 {
+            unlockSwipeConsumed = true
+            if dragging { dragging = false; withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { dragOffset = 0 } }
+            session.unlockSpeed()
+            session.releaseGesture()
+            return
+        }
         guard inLandscape == landscape, !sliding, canDragEpisode else { return }
         if !dragging { dragging = true; session.holdForGesture() }
         let atFirst = session.index == 0 && translation > 0
@@ -695,6 +707,7 @@ struct PlayerScreen: View {
     }
 
     private func dragEnded(_ dx: CGFloat, _ dy: CGFloat, _ velocity: CGFloat, _ inLandscape: Bool) {
+        if unlockSwipeConsumed { unlockSwipeConsumed = false; return }
         guard dragging else { return }
         guard inLandscape == landscape, canDragEpisode else { dragCancelled(); return }
         let direction = inLandscape
@@ -711,6 +724,7 @@ struct PlayerScreen: View {
     }
 
     private func dragCancelled() {
+        if unlockSwipeConsumed { unlockSwipeConsumed = false; return }
         guard dragging else { return }
         dragging = false
         withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { dragOffset = 0 }
@@ -1037,7 +1051,7 @@ struct PlayerScreen: View {
 
                     Rectangle().fill(.white.opacity(0.24)).frame(width: 1, height: 18)
                     Button { speedsVisible = true } label: {
-                        Text(PlaybackSpeed.label(model.speed))
+                        speedButtonLabel
                             .fontWeight(.semibold).monospacedDigit()
                             .lineLimit(1)
                             .padding(.horizontal, 12)
@@ -1070,6 +1084,18 @@ struct PlayerScreen: View {
         .padding(.horizontal, 16)
     }
 
+    /// Speed button label; a lock glyph replaces the plain rate while hold-speed is locked.
+    private var speedButtonLabel: some View {
+        Group {
+            if let locked = session.lockedSpeed {
+                Label(PlaybackSpeed.label(locked), systemImage: "lock.fill")
+            } else {
+                Text(PlaybackSpeed.label(model.speed))
+            }
+        }
+        .fontWeight(.semibold).monospacedDigit().lineLimit(1)
+    }
+
     private func landscapeBottomBar(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: compact ? 6 : 13) {
             HStack(spacing: 10) {
@@ -1085,7 +1111,7 @@ struct PlayerScreen: View {
                 DanmakuControl(enabled: model.danmaku.enabled,
                     onToggle: { var next = model.danmaku; next.enabled.toggle(); session.app.setDanmaku(next) },
                     onSettings: { danmakuVisible = true })
-                Button { speedsVisible = true } label: { Text(PlaybackSpeed.label(model.speed)).font(.subheadline.weight(.semibold)).frame(minWidth: 52, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("播放倍速").accessibilityValue(PlaybackSpeed.label(model.speed)).accessibilityIdentifier("player.speed")
+                Button { speedsVisible = true } label: { speedButtonLabel.font(.subheadline.weight(.semibold)).frame(minWidth: 52, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("播放倍速").accessibilityValue(session.lockedSpeed.map { "已锁定 \(PlaybackSpeed.label($0))" } ?? PlaybackSpeed.label(model.speed)).accessibilityIdentifier("player.speed")
                 Button { episodesVisible = true } label: { Label("选集", systemImage: "square.grid.2x2").font(.subheadline.weight(.semibold)).frame(minHeight: 44).contentShape(Rectangle()) }.accessibilityIdentifier("player.episodes")
                 Button(action: exitFullScreen) { Image(systemName: "arrow.down.right.and.arrow.up.left").frame(width: 40, height: 44).contentShape(Rectangle()) }.accessibilityLabel("退出全屏").accessibilityIdentifier("player.exitFullScreen")
             }.buttonStyle(.plain)
@@ -1458,6 +1484,10 @@ private struct VideoGestureView: UIViewRepresentable {
     let doubleTap: (CGFloat) -> Void
     let holdBegan: () -> Void
     let holdEnded: () -> Void
+    /// Hold-speed lock state and the swipe-down/up actions while holding.
+    var speedLocked = false
+    var holdLock: () -> Void = {}
+    var holdUnlock: () -> Void = {}
     let dragChanged: (CGFloat, Bool) -> Void
     let dragEnded: (CGFloat, CGFloat, CGFloat, Bool) -> Void
     let dragCancelled: () -> Void
@@ -1505,6 +1535,9 @@ private struct VideoGestureView: UIViewRepresentable {
         private var pinchDecided = false
         /// Where the finger was when the hold began, then where the seek began once it moved past the threshold.
         private var holdAnchorX: CGFloat?
+        private var holdAnchorY: CGFloat?
+        private var holdLockFired = false
+        private var holdUnlockFired = false
         private var holdSeeking = false
         private var portraitSeeking = false
         private var activeLandscapeKind: LandscapeGestureKind?
@@ -1525,12 +1558,30 @@ private struct VideoGestureView: UIViewRepresentable {
         @objc func hold(_ gesture: UILongPressGestureRecognizer) {
             guard let view = gesture.view, view.bounds.width > 0 else { return }
             let x = gesture.location(in: view).x
+            let y = gesture.location(in: view).y
             switch gesture.state {
             case .began:
-                holdAnchorX = x; holdSeeking = false
+                holdAnchorX = x; holdAnchorY = y; holdSeeking = false
+                holdLockFired = false; holdUnlockFired = false
                 parent.holdBegan()
             case .changed:
                 guard let anchor = holdAnchorX else { return }
+                // Swipe down while holding locks the speed; swipe up unlocks.
+                // Vertical-dominant movement never falls through to seek or paging.
+                if !holdSeeking, let anchorY = holdAnchorY {
+                    let dy = y - anchorY
+                    if dy > Self.lockThreshold, abs(dy) > abs(x - anchor), !parent.speedLocked, !holdLockFired {
+                        holdLockFired = true
+                        parent.holdLock()
+                        return
+                    }
+                    if dy < -Self.lockThreshold, abs(dy) > abs(x - anchor), parent.speedLocked, !holdUnlockFired {
+                        holdUnlockFired = true
+                        parent.holdUnlock()
+                        return
+                    }
+                    if abs(dy) > Self.seekThreshold, abs(dy) >= abs(x - anchor) { return }
+                }
                 if !holdSeeking {
                     guard abs(x - anchor) > Self.seekThreshold else { return }
                     holdSeeking = true; holdAnchorX = x
@@ -1540,15 +1591,16 @@ private struct VideoGestureView: UIViewRepresentable {
                 parent.seekChanged((x - (holdAnchorX ?? x)) / view.bounds.width)
             case .ended:
                 if holdSeeking { parent.seekEnded((x - (holdAnchorX ?? x)) / view.bounds.width) } else { parent.holdEnded() }
-                holdAnchorX = nil; holdSeeking = false
+                holdAnchorX = nil; holdAnchorY = nil; holdSeeking = false
             case .cancelled, .failed:
                 if holdSeeking { parent.seekCancelled() }
                 parent.holdEnded()
-                holdAnchorX = nil; holdSeeking = false
+                holdAnchorX = nil; holdAnchorY = nil; holdSeeking = false
             default: break
             }
         }
         static let seekThreshold: CGFloat = 10
+        static let lockThreshold: CGFloat = 60
         @objc func panned(_ gesture: UIPanGestureRecognizer) {
             guard let view = gesture.view else { return }
             if let kind = activeLandscapeKind {

@@ -100,6 +100,8 @@ final class PlayerSession: ObservableObject {
     /// True during seamless auto-next or quality switch while keeping the previous frame visible.
     @Published private(set) var seamlessTransition = false
     @Published private(set) var holding = false
+    /// Speed locked by swiping down during a hold; survives release, pause and episode changes until swiped up or changed manually.
+    @Published private(set) var lockedSpeed: Float?
     @Published private(set) var endMessage: String?
     /// Transient notice shown once when a manually selected quality fell back to the closest available track.
     @Published private(set) var qualityNotice: String?
@@ -177,10 +179,10 @@ final class PlayerSession: ObservableObject {
     var episode: Episode { detail.episodes[index] }
     // Dragging changes the decoder only. A single commit at release updates the saved preference.
     private var speedPreview: Float?
-    private var playbackRate: Float { speedPreview ?? app.speed }
+    private var playbackRate: Float { lockedSpeed ?? speedPreview ?? app.speed }
     /// Rate the viewer actually consumes media at right now, long-press included.
     private var effectiveRate: Float { holding ? holdSpeed : playbackRate }
-    var holdSpeed: Float { PlaybackSpeed.holdRate(for: playbackRate) }
+    var holdSpeed: Float { lockedSpeed ?? PlaybackSpeed.holdRate(for: speedPreview ?? app.speed) }
 
     init(request: PlaybackRequest, app: AppModel) {
         detail = request.detail; index = request.index; initialPosition = request.position
@@ -609,6 +611,7 @@ final class PlayerSession: ObservableObject {
     }
     func previewSpeed(_ speed: Float) {
         guard !stopped else { return }
+        lockedSpeed = nil
         let normalized = PlaybackSpeed.normalize(speed)
         guard speedPreview != normalized else { return }
         speedPreview = normalized
@@ -623,6 +626,7 @@ final class PlayerSession: ObservableObject {
     }
 
     func setSpeed(_ speed: Float) {
+        lockedSpeed = nil
         let normalized = PlaybackSpeed.normalize(speed)
         speedPreview = nil
         if app.speed != normalized { app.speed = normalized }
@@ -660,13 +664,30 @@ final class PlayerSession: ObservableObject {
     }
     func beginHold() { guard isPlaying, rendered, !scrubbing, !holding, let player else { return }; holding = true; updateForwardBuffer(); PlaybackRateChange.apply(player, to: holdSpeed); Haptics.holdSpeedBegan(); prefetchIfReady() }
     func endHold() { guard holding else { return }; holding = false; if let player, player.rate > 0 { PlaybackRateChange.apply(player, to: playbackRate) }; updateForwardBuffer() }
+    /// Swipe down while holding: keep the hold speed after the finger lifts.
+    func lockHoldSpeed() {
+        guard holding, lockedSpeed == nil else { return }
+        lockedSpeed = holdSpeed
+        Haptics.holdSpeedBegan()
+        updateForwardBuffer(); updateNowPlayingInfo(); prefetchIfReady()
+    }
+    /// Swipe up while locked: back to the chosen speed. Returns true when a lock was actually cleared.
+    @discardableResult
+    func unlockSpeed() -> Bool {
+        guard lockedSpeed != nil else { return false }
+        lockedSpeed = nil
+        Haptics.holdSpeedBegan()
+        if !holding, let player, player.rate > 0 { PlaybackRateChange.apply(player, to: playbackRate) }
+        updateForwardBuffer(); updateNowPlayingInfo()
+        showNotice("已取消倍速锁定")
+        return true
+    }
 
     /// Forward buffer is measured in media seconds, so at 2x a 10s cushion is
     /// only 5 real seconds. Scale the target with the effective rate so a
     /// speed-up does not instantly look buffer-starved.
     private func updateForwardBuffer() {
-        let rate = holding ? holdSpeed : playbackRate
-        let target = 10 * Double(max(1, rate))
+        let target = 10 * Double(max(1, effectiveRate))
         for item in [activeItem, queuedItem, warmItem] {
             if let item, item.preferredForwardBufferDuration != target {
                 item.preferredForwardBufferDuration = target
@@ -1130,6 +1151,7 @@ final class PlayerSession: ObservableObject {
 
     func stop() {
         guard !stopped else { return }
+        lockedSpeed = nil
         WatchTimeTracker.shared.close(watchToken)
         watchToken = nil
         endHold()
@@ -1241,7 +1263,7 @@ final class PlayerSession: ObservableObject {
             MPMediaItemPropertyTitle: detail.drama.title,
             MPMediaItemPropertyArtist: "第 \(episode.index) 集 / 共 \(detail.episodes.count) 集",
             MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, position),
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(holding ? holdSpeed : playbackRate) : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(effectiveRate) : 0.0,
         ]
         if duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration
