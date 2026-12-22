@@ -3,7 +3,7 @@ set -euo pipefail
 TASK_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$TASK_ROOT"
 mkdir -p build dist
-printf 'Building BeefTV unsigned IPA...\n'
+printf 'Building BeefTV unsigned IPA (retry)...\n'
 TASK_VERSION="$(/usr/bin/python3 -c 'import json; print(json.load(open("Configuration/Release.json"))["version"])')"
 if [[ -n "${1:-}" ]]; then
     TASK_VERSION="${1#v}"
