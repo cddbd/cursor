@@ -169,6 +169,11 @@ struct AccountRulesSelfTest {
             ["video_data":["series_id":"702","title":"乙","create_time":3]],
             ["video_data":["series_id":"bad","title":"无效"]], ["other":1]]]])
         try check(liked.map(\.id) == ["701"] && liked[0].episodeCount == 80 && liked[0].coverURL == "https://p/1.jpg", "likes-parsed-only-real-digg")
+        let likedEpisodes = AccountRules.likedEpisodeIDs(["data":["mixed_data_list":[
+            ["video_data":["series_id":"701","vid":"9001","user_digg_timestamp_ms":2000]],
+            ["video_data":["series_id":"701","vid":"9002"]],
+            ["item_id":"9003","user_digg_timestamp_ms":3000,"video_data":["series_id":"702"]]]]])
+        try check(likedEpisodes == ["9001","9003"], "likes-are-per-episode")
         let records = try AccountRules.readHistory(["data":["data_list":[
             ["book_id":"701","vid":"801","vid_index":3,"series_title":"甲","current_play_position":5000,"read_timestamp_ms":1700000000000,"episode_cnt":80],
             ["book_id":"701","vid":"800","vid_index":2,"series_title":"甲","read_timestamp_ms":1600000000000],

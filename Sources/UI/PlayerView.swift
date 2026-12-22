@@ -116,6 +116,8 @@ struct PlayerScreen: View {
                         let videoHeight = commentsVisible
                             ? min(full.size.height, layout.stage.height + geometry.safeAreaInsets.top) : full.size.height
                         pages(height: videoHeight)
+                            .offset(y: landscape && !chromeHidden ? -16 : 0)
+                            .animation(.easeOut(duration: 0.18), value: chromeHidden)
                             .frame(width: beside ? layout.stage.width : full.size.width)
                             .padding(.leading, beside ? geometry.safeAreaInsets.leading : 0)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -291,13 +293,16 @@ struct PlayerScreen: View {
             // 长按加速：控制栏淡出后，顶部中央提示加速进行中；开始拖动时由 SeekDragBadge 接管。
             if session.holding || session.lockedSpeed != nil {
                 HoldSpeedBadge(speed: session.lockedSpeed ?? session.holdSpeed, locked: session.lockedSpeed != nil)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).padding(.top, 8)
+                    // Below the title bar, never over the drama title.
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, chromeHidden ? 8 : 58)
                     .allowsHitTesting(false).transition(.opacity).zIndex(2.5)
             } else if let notice = session.qualityNotice {
                 Text(notice).font(.caption.weight(.semibold)).foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(.black.opacity(0.68), in: Capsule())
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).padding(.top, 8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, chromeHidden ? 8 : 58)
                     .allowsHitTesting(false).transition(.opacity).zIndex(2.5)
                     .accessibilityIdentifier("player.qualityNotice")
             }
@@ -371,6 +376,7 @@ struct PlayerScreen: View {
                     if landscape {
                         landscapeBottomBar(compact: geometry.size.height < 420)
                             .padding(.horizontal, 20)
+                            .padding(.bottom, 8)
                     } else {
                         portraitBottomBar
                     }
@@ -378,11 +384,12 @@ struct PlayerScreen: View {
             }.zIndex(2)
                 .allowsHitTesting(!sliding && !touchLocked).accessibilityHidden(touchLocked)
             if !surface.pipActive, touchLocked || (landscape && !chromeHidden && openLevel == nil) {
-                PlayerTouchLock(locked: touchLocked, alwaysShow: voiceOver || switchControl, onToggle: toggleTouchLock)
+                PlayerTouchLock(locked: touchLocked, alwaysShow: voiceOver || switchControl,
+                                leadingInset: landscape ? playerInsets.leading + 12 : 12, onToggle: toggleTouchLock)
                     .zIndex(3)
             }
             chrome { playerActions }
-                .padding(.trailing, landscape && geometry.size.height < 312 ? 68 : 12)
+                .padding(.trailing, landscape ? playerInsets.trailing + (geometry.size.height < 312 ? 68 : 12) : 12)
                 .padding(.bottom, landscape ? 96 : 114)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                 .opacity(openLevel == .volume ? 0 : 1)
@@ -413,7 +420,9 @@ struct PlayerScreen: View {
                 PlayerLevelButton(kind: .volume, volume: volumeController, height: height,
                                   selection: $openLevel, touching: $touchingLevel)
             }
-            .padding(.horizontal, 12)
+            // Inside the safe area, and clear of the right action rail (like/favorite).
+            .padding(.leading, playerInsets.leading + 12)
+            .padding(.trailing, playerInsets.trailing + 72)
             .padding(.top, top)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -681,7 +690,7 @@ struct PlayerScreen: View {
             // 带子从顶部开始（竖屏让出顶栏和底部控制，横屏保留窄顶距），底部信息区不受影响。
             if model.danmaku.enabled, !surface.pipActive, session.duration > 0 {
                 let headerPad: CGFloat = landscape ? 5 : max(80, playerInsets.top + 48)
-                let footerPad: CGFloat = landscape || commentsVisible ? 0 : max(116, playerInsets.bottom + 98)
+                let footerPad: CGFloat = commentsVisible ? 0 : (landscape ? 118 : max(116, playerInsets.bottom + 98))
                 let usableHeight = max(0, height - headerPad - footerPad)
                 let band = usableHeight * CGFloat(DanmakuPrefs.coverageFraction(model.danmaku.coverage))
                 let slack = CGFloat(18 * DanmakuPrefs.fontScale(model.danmaku.font)) * 0.8
@@ -948,8 +957,8 @@ struct PlayerScreen: View {
             ? session.detail.episodes[session.index].commentCount
             : 0
         let commentText = SeriesMetricFormat.railCount(currentEpisodeCommentCount, fallback: "评论")
-        let liked = account.isLiked(session.detail.drama)
-        let likeBusy = account.likeBusyIDs.contains(session.detail.drama.id)
+        let liked = account.isLiked(episodeID: session.episode.id)
+        let likeBusy = account.likeBusyIDs.contains(session.episode.id)
         let initialLike = initialLiked ?? liked
         let likeDelta: Int64 = (liked && !initialLike) ? 1 : ((!liked && initialLike) ? -1 : 0)
         let episodeLikes = session.detail.episodes.indices.contains(session.index)
@@ -1024,8 +1033,8 @@ struct PlayerScreen: View {
         }
         .shadow(color: .black.opacity(0.65), radius: 4, y: 1)
         .buttonStyle(.plain)
-        .onAppear { initialFavorite = model.isFavorite(session.detail.drama); initialLiked = account.isLiked(session.detail.drama) }
-        .onChange(of: session.detail.drama.id) { _ in initialFavorite = model.isFavorite(session.detail.drama); initialLiked = account.isLiked(session.detail.drama) }
+        .onAppear { initialFavorite = model.isFavorite(session.detail.drama); initialLiked = account.isLiked(episodeID: session.episode.id) }
+        .onChange(of: session.episode.id) { _ in initialFavorite = model.isFavorite(session.detail.drama); initialLiked = account.isLiked(episodeID: session.episode.id) }
     }
 
     private var preparationPanel: some View {
@@ -1128,7 +1137,21 @@ struct PlayerScreen: View {
         VStack(alignment: .leading, spacing: compact ? 6 : 13) {
             HStack(spacing: 10) {
                 Text(timeLabel(session.scrubbing ? session.previewPosition : session.position)).font(.caption.monospacedDigit()).frame(minWidth: 36)
-                Slider(value: Binding(get: { session.scrubbing ? session.previewPosition : session.position }, set: { session.previewPosition = $0 }), in: 0...max(session.duration, 1), onEditingChanged: session.setSeeking).tint(Color(hex: 0xF08058)).disabled(session.duration <= 0).accessibilityLabel("播放进度")
+                ThinPortraitSeekBar(
+                    value: session.scrubbing ? session.previewPosition : session.position,
+                    duration: session.duration,
+                    enabled: session.duration > 0,
+                    onScrubChanged: { next in
+                        if !session.scrubbing { session.setSeeking(true) }
+                        session.previewPosition = next
+                    },
+                    onScrubEnded: { next in
+                        session.previewPosition = next
+                        if session.scrubbing { session.setSeeking(false) }
+                    }
+                )
+                .frame(height: 28)
+                .accessibilityLabel("播放进度")
                 Text(timeLabel(session.duration)).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.6)).frame(minWidth: 36)
             }
             HStack(spacing: 8) {
@@ -1797,6 +1820,7 @@ private struct PlayerLoadingPhase: Equatable {
 private struct PlayerTouchLock: View {
     let locked: Bool
     let alwaysShow: Bool
+    var leadingInset: CGFloat = 12
     let onToggle: () -> Void
     @State private var reveal = 0
     @State private var showUnlock = true
@@ -1816,7 +1840,7 @@ private struct PlayerTouchLock: View {
                     Image(systemName: locked ? "lock.open.fill" : "lock.fill")
                         .frame(width: 48, height: 48).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
                 }
-                .buttonStyle(.plain).padding(.leading, 12)
+                .buttonStyle(.plain).padding(.leading, leadingInset)
                 .accessibilityLabel(locked ? "解锁播放器" : "锁定播放器")
                 .accessibilityIdentifier(locked ? "player.touchUnlock" : "player.touchLock")
             }

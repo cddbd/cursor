@@ -504,16 +504,15 @@ struct NewDramaCalendarView: View {
                         }
                     }
                 }
-                let groups = groupedUpcoming(upcoming)
-                ForEach(groups, id: \.heading) { group in
+                if !upcoming.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 6) {
                             Circle().fill(model.appearance.accent).frame(width: 7, height: 7)
-                            Text(group.heading).font(.subheadline.bold()).foregroundStyle(model.appearance.ink)
-                            Text("\(group.items.count) 部").font(.caption).foregroundStyle(model.appearance.muted)
+                            Text("即将上线").font(.subheadline.bold()).foregroundStyle(model.appearance.ink)
+                            Text("\(upcoming.count) 部 · 按上线日期排序").font(.caption).foregroundStyle(model.appearance.muted)
                         }
                         LazyVGrid(columns: threePosterColumns, spacing: 16) {
-                            ForEach(group.items) { item in
+                            ForEach(upcoming) { item in
                                 reservationTile(item)
                             }
                         }
@@ -528,23 +527,21 @@ struct NewDramaCalendarView: View {
         return VStack(alignment: .leading, spacing: 4) {
             if item.canOpen {
                 NavigationLink { DetailView(drama: item.drama) } label: {
-                    EditorialPosterTile(drama: item.drama, badge: "已上线", badgeColor: .green, caption: "已上线 · 点击观看")
+                    EditorialPosterTile(drama: item.drama, badge: "已上线", badgeColor: .green)
                 }.buttonStyle(.plain)
             } else if item.online {
-                EditorialPosterTile(drama: item.drama, badge: "已上线", badgeColor: .green, caption: "已上线")
+                EditorialPosterTile(drama: item.drama, badge: "已上线", badgeColor: .green)
             } else {
                 let label = releaseLabel(item.publishText, publishAtMs: item.publishAt ?? 0)
                 EditorialPosterTile(drama: item.drama, badge: "预约", caption: label.isEmpty ? "待公布上线时间" : label)
             }
-            Text(row.cloud == nil ? "本机" : (row.local == nil ? "账号" : "本机 · 账号"))
-                .font(.caption2).foregroundStyle(model.appearance.muted)
             if item.online {
                 HStack(spacing: 8) {
                     Button {
                         model.play(item.drama)
                     } label: {
                         Text("去观看").font(.caption.weight(.semibold)).foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .frame(maxWidth: .infinity, minHeight: 38)
                             .background(Color(hex: 0xC94426), in: Capsule())
                     }.buttonStyle(.plain)
                     Menu {
@@ -557,7 +554,9 @@ struct NewDramaCalendarView: View {
                     } label: {
                         Image(systemName: "xmark").font(.caption.weight(.bold))
                             .foregroundStyle(model.appearance.muted)
-                            .frame(width: 36, height: 44).contentShape(Rectangle())
+                            .frame(width: 38, height: 38)
+                            .background(model.appearance.soft, in: Circle())
+                            .contentShape(Circle())
                     }
                     .accessibilityLabel("从预约列表移除《\(item.drama.title)》")
                 }
@@ -569,7 +568,8 @@ struct NewDramaCalendarView: View {
                     }.disabled(account.busy)
                 } label: {
                     Text("取消预约").font(.caption.weight(.semibold)).foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(Color.red.opacity(0.10), in: Capsule())
                 }
             } else {
                 ReservationCancelButton(drama: item.drama, disabled: row.cloud != nil && account.busy) {
@@ -580,14 +580,4 @@ struct NewDramaCalendarView: View {
         }
     }
 
-    private func groupedUpcoming(_ items: [ReservationListing]) -> [(heading: String, items: [ReservationListing])] {
-        var order: [String] = []
-        var map: [String: [ReservationListing]] = [:]
-        for item in items {
-            let key = releaseDateHeading(item.item.publishText, publishAtMs: item.item.publishAt ?? 0)
-            if map[key] == nil { order.append(key) }
-            map[key, default: []].append(item)
-        }
-        return order.map { ($0, map[$0] ?? []) }
-    }
 }

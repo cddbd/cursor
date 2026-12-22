@@ -15,6 +15,7 @@ private struct AccountSnapshot: Codable {
     var reservations: [CloudReservation]
     var pendingProgress: [CloudProgressUpload]?
     var likes: [Drama]?
+    var likedEpisodeIDs: [String]?
 }
 
 private struct CloudProgressUpload: Codable {
@@ -105,6 +106,8 @@ final class AccountService: ObservableObject {
     @Published private(set) var history: [LibraryEntry] = []
     @Published private(set) var reservations: [CloudReservation] = []
     @Published private(set) var likes: [Drama] = []
+    /// Per-episode like state; liking one episode never marks its neighbours.
+    @Published private(set) var likedEpisodeIDs: Set<String> = []
     @Published private(set) var stats: AccountStats?
     @Published private(set) var listErrors: [String] = []
     @Published private(set) var pendingFavorites = Set<String>()
@@ -162,7 +165,7 @@ final class AccountService: ObservableObject {
             guard let snapshot else { state = "未登录"; return }
             credentials = snapshot.credentials; profileID = snapshot.profileID; nickname = snapshot.nickname
             avatarURL = snapshot.avatarURL.flatMap(AccountRules.safeImageURL) ?? ""
-            favorites = snapshot.favorites; history = snapshot.history; reservations = snapshot.reservations; likes = snapshot.likes ?? []
+            favorites = snapshot.favorites; history = snapshot.history; reservations = snapshot.reservations; likes = snapshot.likes ?? []; likedEpisodeIDs = Set(snapshot.likedEpisodeIDs ?? [])
             if progressUploadsEnabled { for entry in snapshot.pendingProgress ?? [] { pendingProgress[entry.drama.id] = entry } }
             pendingProgressCount = pendingProgress.count
             state = "登录态待验证"
@@ -273,7 +276,7 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); authenticated = false
-        profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; likeBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
+        profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; likedEpisodeIDs = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; likeBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         progressUploadsEnabled = false
         credentials = candidate
         await verify()
@@ -364,7 +367,7 @@ final class AccountService: ObservableObject {
         authenticated = false; busy = false; state = "未登录"
         waitingForNetwork = false; progressUploadsEnabled = false
         finishInitialVerificationWaiters()
-        favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
+        favorites = []; history = []; reservations = []; likes = []; likedEpisodeIDs = []; stats = nil; listErrors = []; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         do { try AccountVault.clear(); message = nil } catch { message = "账号已退出，但本机加密缓存清理失败，请重试退出。" }
     }
 
@@ -405,7 +408,10 @@ final class AccountService: ObservableObject {
         do {
             let result = try await fetchLikes(candidate)
             guard ticket == generation else { return }
-            likes = result
+            likes = result.dramas
+            // Server rows name the liked episode; keep local optimistic ids the
+            // list page (50 rows) may not reach yet.
+            likedEpisodeIDs = result.episodeIDs.union(likedEpisodeIDs)
         } catch {
             guard ticket == generation else { return }
             if handleExpired(error) { return }
@@ -507,6 +513,7 @@ final class AccountService: ObservableObject {
 
     func isFavorite(_ drama: Drama) -> Bool { favorites.contains { $0.id == drama.id } }
     func isLiked(_ drama: Drama) -> Bool { likes.contains { $0.id == drama.id } }
+    func isLiked(episodeID: String) -> Bool { likedEpisodeIDs.contains(episodeID) }
     func resumePendingUploads() { scheduleUploads(force: false) }
     /// Called only for the current player after a displayed frame; never scans local history.
     func observePlayback(drama: Drama, episode: Episode, position: Double, duration: Double, token: UUID, force: Bool) {
@@ -738,22 +745,24 @@ final class AccountService: ObservableObject {
             message = "请先登录账号再点赞。"
             return
         }
-        guard !likeBusyIDs.contains(drama.id) else { return }
+        guard !likeBusyIDs.contains(episodeID) else { return }
         guard let bookID = Int64(drama.id), ProtocolJSON.identifier(episodeID) != nil else {
             message = "剧集编号无效，无法点赞。"
             return
         }
         let ticket = generation
-        let add = !isLiked(drama)
-        let wasPresent = !add
-        likeBusyIDs.insert(drama.id)
+        // Likes are per episode: only this episode's state flips.
+        let add = !isLiked(episodeID: episodeID)
+        let dramaWasPresent = likes.contains { $0.id == drama.id }
+        likeBusyIDs.insert(episodeID)
         if add {
-            if !likes.contains(where: { $0.id == drama.id }) { likes.insert(drama, at: 0) }
+            likedEpisodeIDs.insert(episodeID)
+            if !dramaWasPresent { likes.insert(drama, at: 0) }
         } else {
-            likes.removeAll { $0.id == drama.id }
+            likedEpisodeIDs.remove(episodeID)
         }
         message = nil
-        defer { if ticket == generation { likeBusyIDs.remove(drama.id) } }
+        defer { if ticket == generation { likeBusyIDs.remove(episodeID) } }
         do {
             let body = try ProtocolJSON.data([
                 "object_id": drama.id, "object_type": 6,
@@ -786,10 +795,11 @@ final class AccountService: ObservableObject {
             message = add ? "已点赞" : "已取消点赞"
         } catch {
             guard ticket == generation else { return }
-            if wasPresent {
-                if !likes.contains(where: { $0.id == drama.id }) { likes.insert(drama, at: 0) }
+            if add {
+                likedEpisodeIDs.remove(episodeID)
+                if !dramaWasPresent { likes.removeAll { $0.id == drama.id } }
             } else {
-                likes.removeAll { $0.id == drama.id }
+                likedEpisodeIDs.insert(episodeID)
             }
             if !handleExpired(error) {
                 if let failure = error as? AccountFailure {
@@ -1029,19 +1039,21 @@ final class AccountService: ObservableObject {
         return unique(result)
     }
     /// The endpoint intermittently answers with an empty body, so one read is repeated once.
-    private func fetchLikes(_ candidate: AccountCredentials) async throws -> [Drama] {
+    private func fetchLikes(_ candidate: AccountCredentials) async throws -> (dramas: [Drama], episodeIDs: Set<String>) {
         let ticket = generation
         let params = ["count":"50","object_type_list":"6,15,10","offset":"0","action_type":"3"]
-        let liked: [Drama]
-        do { liked = AccountRules.likes(try await appJSON(candidate, path: "/reading/ugc/action/mget/v1/", params: params).0) }
+        let raw: [String: Any]
+        do { raw = try await appJSON(candidate, path: "/reading/ugc/action/mget/v1/", params: params).0 }
         catch let failure as AccountFailure where failure.expired { throw failure }
         catch is CancellationError { throw CancellationError() }
         catch {
             guard ticket == generation else { throw CancellationError() }
-            liked = AccountRules.likes(try await appJSON(candidate, path: "/reading/ugc/action/mget/v1/", params: params).0)
+            raw = try await appJSON(candidate, path: "/reading/ugc/action/mget/v1/", params: params).0
         }
-        guard !liked.isEmpty else { return liked }
-        return try await enrich(liked, candidate: candidate, ticket: ticket)
+        let liked = AccountRules.likes(raw)
+        let episodeIDs = AccountRules.likedEpisodeIDs(raw)
+        guard !liked.isEmpty else { return (liked, episodeIDs) }
+        return (try await enrich(liked, candidate: candidate, ticket: ticket), episodeIDs)
     }
 
     /// Watch records add works the progress list leaves out; a failure there keeps the progress list.
@@ -1167,6 +1179,25 @@ final class AccountService: ObservableObject {
                                         publishAt: row.publishAt, itemID: row.itemID, itemType: row.itemType)
             }
         }
+        // Unreleased works are absent from the detail batch; their cover only
+        // exists on the search reservation card.
+        var coverFilled = 0
+        for index in collected.indices where !collected[index].online && coverFilled < 16 {
+            guard AccountRules.needsMetadata(collected[index].drama) else { continue }
+            let rawID = collected[index].itemID ?? CloudReservation.unprefixed(collected[index].id)
+            guard ProtocolJSON.identifier(rawID) != nil else { continue }
+            coverFilled += 1
+            let cover = await DramaAPI.shared.upcomingCover(id: rawID, title: collected[index].drama.title)
+            guard ticket == generation else { throw CancellationError() }
+            if !cover.isEmpty {
+                let row = collected[index]
+                collected[index] = CloudReservation(
+                    drama: Drama(id: row.drama.id, title: row.drama.title, coverURL: cover,
+                                 summary: row.drama.summary, episodeCount: row.drama.episodeCount),
+                    online: row.online, publishText: row.publishText,
+                    publishAt: row.publishAt, itemID: row.itemID, itemType: row.itemType)
+            }
+        }
         guard !online else { return collected }
         var enriched = 0
         for index in collected.indices {
@@ -1208,7 +1239,7 @@ final class AccountService: ObservableObject {
     }
     private func persist() throws {
         guard let credentials else { return }
-        try AccountVault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL, favorites: favorites, history: history, reservations: reservations, pendingProgress:Array(pendingProgress.values), likes: likes))
+        try AccountVault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL, favorites: favorites, history: history, reservations: reservations, pendingProgress:Array(pendingProgress.values), likes: likes, likedEpisodeIDs: Array(likedEpisodeIDs)))
     }
     private func handleExpired(_ error: Error) -> Bool {
         guard let failure = error as? AccountFailure, failure.expired else { return false }
@@ -1219,7 +1250,7 @@ final class AccountService: ObservableObject {
         generation = UUID(); AccountTransport.shared.cancelAndReset()
         credentials = nil; authenticated = false; busy = false; state = "登录已过期"
         waitingForNetwork = false; progressUploadsEnabled = false
-        nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
+        nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; likedEpisodeIDs = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         message = "登录会话已失效，请重新登录。"
         try? AccountVault.clear()
     }

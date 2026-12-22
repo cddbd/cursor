@@ -316,6 +316,30 @@ enum AccountRules {
         return rows.sorted { $0.at > $1.at }.map(\.drama)
     }
 
+    /// Episode ids the account has liked, from the same mixed_data_list rows.
+    /// Likes are per episode: a row only marks the episode it names
+    /// (vid/item_id/video_id), never the whole series.
+    static func likedEpisodeIDs(_ raw: [String: Any]) -> Set<String> {
+        var ids = Set<String>()
+        for value in ProtocolJSON.array(ProtocolJSON.dictionary(raw["data"])["mixed_data_list"]) {
+            let row = ProtocolJSON.dictionary(value)
+            let video = ProtocolJSON.dictionary(row["video_data"] ?? row["book_data"])
+            func first(_ values: Any?...) -> String { values.map { ProtocolJSON.text($0) }.first { !$0.isEmpty } ?? "" }
+            let seriesID = first(video["series_id"], row["series_id"], row["book_id"])
+            let liked = Int64(ProtocolJSON.integer(video["user_digg_timestamp_ms"] ?? row["user_digg_timestamp_ms"]))
+            let diggFlag = ["is_digg", "user_digg", "has_digg", "digged", "is_liked"].contains {
+                ProtocolJSON.bool(video[$0]) || ProtocolJSON.bool(row[$0])
+            }
+            guard liked > 0 || diggFlag else { continue }
+            let business = ProtocolJSON.dictionary(row["business_param"] ?? video["business_param"])
+            let episodeID = first(video["vid"], video["item_id"], video["video_id"], video["episode_id"],
+                                  row["vid"], row["item_id"], row["video_id"], row["episode_id"],
+                                  business["video_id"])
+            if ProtocolJSON.identifier(episodeID) != nil, episodeID != seriesID { ids.insert(episodeID) }
+        }
+        return ids
+    }
+
     static func readHistory(_ raw: [String: Any]) throws -> [LibraryEntry] {
         guard let rows = (ProtocolJSON.dictionary(raw["data"])["data_list"] ?? raw["data_list"]) as? [Any] else { throw HGError.message("账户观看记录格式发生变化") }
         var newest = [String: LibraryEntry]()

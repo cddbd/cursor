@@ -3,30 +3,49 @@ import SwiftUI
 struct PosterView: View {
     let drama: Drama
     var ratio: CGFloat = 0.7
+    /// Shown on the placeholder instead of repeating the title below the poster.
+    var placeholderText: String? = nil
     @EnvironmentObject private var model: AppModel
     var body: some View {
         GeometryReader { geometry in
             AsyncImage(url: URL(string: drama.coverURL)) { phase in
                 if let image = phase.image { image.resizable().scaledToFill() }
-                else {
-                    ZStack {
-                        LinearGradient(colors: [model.appearance.soft, model.appearance.surface],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing)
-                        VStack(spacing: 8) {
-                            Image(systemName: "play.rectangle.fill").font(.title2)
-                                .foregroundStyle(model.appearance.accent)
-                            Text(drama.title).font(.caption.weight(.medium))
-                                .foregroundStyle(model.appearance.ink)
-                                .multilineTextAlignment(.center).lineLimit(3)
-                        }.padding(12)
-                    }
-                }
+                else { placeholder }
             }
             .frame(width: geometry.size.width, height: geometry.size.height).clipped()
         }
         .aspectRatio(ratio, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 13))
         .accessibilityHidden(true)
+    }
+}
+
+extension PosterView {
+    /// No-cover placeholder: a title-seeded gradient with a glass play mark and
+    /// the release label, so a grid of unreleased works still reads as posters.
+    private var placeholder: some View {
+        let seed = drama.title.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) % 360 }
+        let hue = Double(seed) / 360
+        return ZStack {
+            LinearGradient(colors: [Color(hue: hue, saturation: 0.42, brightness: 0.30),
+                                    Color(hue: (hue + 0.08).truncatingRemainder(dividingBy: 1),
+                                          saturation: 0.55, brightness: 0.16)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            Circle().fill(.white.opacity(0.10)).frame(width: 86, height: 86)
+                .offset(x: 34, y: -44)
+            Circle().fill(.white.opacity(0.07)).frame(width: 56, height: 56)
+                .offset(x: -38, y: 52)
+            VStack(spacing: 9) {
+                Image(systemName: "play.fill").font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 42, height: 42)
+                    .background(.white.opacity(0.16), in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.28), lineWidth: 1))
+                Text(placeholderText ?? "即将上线").font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.88)).lineLimit(2)
+                    .multilineTextAlignment(.center)
+            }.padding(.horizontal, 10)
+        }
     }
 }
 
@@ -39,7 +58,7 @@ struct DramaPoster: View {
                 .overlay(alignment: .bottomTrailing) {
                     if drama.episodeCount > 0 { Text("全 \(drama.episodeCount) 集").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white).padding(.horizontal, 6).padding(.vertical, 4).background(.black.opacity(0.62), in: Capsule()).padding(7) }
                 }
-            Text(drama.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(model.appearance.ink).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+            Text(drama.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(model.appearance.ink).lineLimit(2, reservesSpace: true).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

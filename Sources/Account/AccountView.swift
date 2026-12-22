@@ -266,7 +266,7 @@ struct AccountPosterLists: View {
                             model.play(row.drama)
                         } label: {
                             Text("去观看").font(.caption.weight(.semibold)).foregroundStyle(.white)
-                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .frame(maxWidth: .infinity, minHeight: 38)
                                 .background(Color(hex: 0xC94426), in: Capsule())
                         }.buttonStyle(.plain)
                     } else if canCancelReservation {
@@ -346,8 +346,9 @@ struct ReservationCancelButton: View {
             Text("取消预约")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Color.red)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
+                .frame(maxWidth: .infinity, minHeight: 38)
+                .background(Color.red.opacity(0.10), in: Capsule())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .disabled(disabled)

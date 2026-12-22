@@ -36,6 +36,24 @@ struct DeviceReservation: Codable, Identifiable, Sendable {
         return ProtocolJSON.identifier(value)
     }
 
+    /// Cover carried by a reservation card, under whichever alias this payload
+    /// version uses. Unreleased works are absent from the detail batch, so the
+    /// search reservation card is their only cover source.
+    static func coverURL(from row: [String: Any]) -> String {
+        let sources = [row, ProtocolJSON.dictionary(row["subscribe_data"]), ProtocolJSON.dictionary(row["video_data"])]
+        for source in sources {
+            for key in ["thumb_url", "cover", "cover_url", "series_cover", "series_cover_url",
+                        "poster", "poster_url", "image", "image_url", "vertical_cover", "horiz_cover"] {
+                if let url = ProtocolJSON.safeImageURL(source[key]) { return url }
+                let nested = ProtocolJSON.dictionary(source[key])
+                for url in ProtocolJSON.array(nested["url_list"]) {
+                    if let safe = ProtocolJSON.safeImageURL(url) { return safe }
+                }
+            }
+        }
+        return ""
+    }
+
     /// Reservation cards are the authority for mappings. Conflicting ids must not trigger a reminder.
     mutating func applySchedule(_ response: [String: Any]) -> Bool {
         func value(_ row: [String: Any], _ key: String) -> String? {
@@ -50,6 +68,13 @@ struct DeviceReservation: Codable, Identifiable, Sendable {
                     guard value(row, "item_id") == id else { continue }
                     for source in [row, ProtocolJSON.dictionary(row["subscribe_data"]), ProtocolJSON.dictionary(row["video_data"])] {
                         if let linked = value(source, "series_id") { mapped.insert(linked) }
+                    }
+                    if drama.coverURL.isEmpty {
+                        let cover = Self.coverURL(from: row)
+                        if !cover.isEmpty {
+                            drama = Drama(id: drama.id, title: drama.title, coverURL: cover,
+                                          summary: drama.summary, episodeCount: drama.episodeCount)
+                        }
                     }
                     guard !foundDate else { continue }
                     let raw = ProtocolJSON.int64(row["schedule_publish_time"])

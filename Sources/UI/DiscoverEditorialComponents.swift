@@ -228,9 +228,11 @@ struct EditorialPosterTile: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        let bottomText = caption ?? (drama.episodeCount > 0 ? "全 \(drama.episodeCount) 集" : nil)
+        let hasCover = !drama.coverURL.trimmingCharacters(in: .whitespaces).isEmpty
+        // Without a cover the caption lives on the placeholder; don't repeat it below.
+        let bottomText = hasCover ? (caption ?? (drama.episodeCount > 0 ? "全 \(drama.episodeCount) 集" : nil)) : nil
         VStack(alignment: .leading, spacing: 7) {
-            PosterView(drama: drama)
+            PosterView(drama: drama, placeholderText: caption)
                 .overlay(alignment: .bottom) {
                     if bottomText != nil {
                         LinearGradient(
@@ -268,7 +270,7 @@ struct EditorialPosterTile: View {
             Text(drama.title)
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(model.appearance.ink)
-                .lineLimit(2)
+                .lineLimit(2, reservesSpace: true)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }

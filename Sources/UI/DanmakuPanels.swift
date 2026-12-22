@@ -10,23 +10,24 @@ struct DanmakuControl: View {
     let onSettings: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            Button(action: onToggle) {
-                DanmakuGlyph(enabled: enabled, tint: enabled ? Color(hex: 0xF08058) : .white.opacity(0.6))
-                    .frame(width: 34, height: 44)
-                    .background(enabled ? Color(hex: 0xF08058).opacity(0.22) : .white.opacity(0.10),
-                                in: RoundedRectangle(cornerRadius: 9))
-            }
-            .accessibilityLabel(enabled ? "关闭弹幕" : "开启弹幕")
-            .accessibilityIdentifier("player.danmaku")
-            Button(action: onSettings) {
-                DanmakuGlyph(enabled: true, tint: .white.opacity(0.82), settings: true)
-                    .frame(width: 34, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("弹幕设置")
-            .accessibilityIdentifier("player.danmakuSettings")
-        }.buttonStyle(.plain)
+        // One button: tap toggles danmaku, long-press opens its settings.
+        Button(action: onToggle) {
+            DanmakuGlyph(enabled: enabled, tint: enabled ? Color(hex: 0xF08058) : .white.opacity(0.6))
+                .frame(width: 38, height: 44)
+                .background(enabled ? Color(hex: 0xF08058).opacity(0.22) : .white.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 9))
+                .overlay(alignment: .bottomTrailing) {
+                    Image(systemName: "gearshape.fill").font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.75)).padding(3)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in onSettings() })
+        .accessibilityLabel(enabled ? "关闭弹幕" : "开启弹幕")
+        .accessibilityHint("长按打开弹幕设置")
+        .accessibilityIdentifier("player.danmaku")
+        .accessibilityAction(named: "弹幕设置") { onSettings() }
     }
 }
 

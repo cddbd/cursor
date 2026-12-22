@@ -156,6 +156,31 @@ actor DramaAPI {
         return label
     }
 
+    /// Cover for an unreleased work: search its title and take the cover from
+    /// the reservation card with the same id (detail batch omits unreleased works).
+    func upcomingCover(id: String, title: String) async -> String {
+        let query = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+        guard ProtocolJSON.identifier(id) != nil, !query.isEmpty else { return "" }
+        guard let response = try? await api(path: "/reading/bookapi/search/tab/v", extra: [["query",query],["tab_name","feed"],["search_source","1"],
+            ["offset","0"],["count","10"],["use_correct","true"]]) else { return "" }
+        for tab in ProtocolJSON.array(response["search_tabs"]) {
+            for cell in ProtocolJSON.array(ProtocolJSON.dictionary(tab)["data"]) {
+                let cellRow = ProtocolJSON.dictionary(cell)
+                for value in ProtocolJSON.array(cellRow["subscribe_items"]) {
+                    let row = ProtocolJSON.dictionary(value)
+                    let itemID = ProtocolJSON.text(row["item_id_str"]).isEmpty ? ProtocolJSON.text(row["item_id"]) : ProtocolJSON.text(row["item_id_str"])
+                    guard itemID.trimmingCharacters(in: .whitespaces) == id else { continue }
+                    let cover = DeviceReservation.coverURL(from: row)
+                    if !cover.isEmpty { return cover }
+                }
+                // A released-already cell for the same series also carries a cover.
+                let cellID = firstText(cellRow["book_id"], cellRow["search_result_id"], cellRow["series_id"])
+                if cellID == id, let drama = parseSearch(cellRow), !drama.coverURL.isEmpty { return drama.coverURL }
+            }
+        }
+        return ""
+    }
+
     /// Always refresh the public schedule. A passed estimate alone never means a work is playable.
     func checkDeviceReservation(_ saved: DeviceReservation) async -> DeviceReservation {
         var next = saved
