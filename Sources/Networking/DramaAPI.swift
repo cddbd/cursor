@@ -323,10 +323,11 @@ actor DramaAPI {
         )
     }
 
-    /// Like count field name varies by payload version; digg_stat is requested
-    /// explicitly (disable_digg_stat=false), so check it and flat aliases.
+    /// Episode rows carry the official like count as `digged_count`
+    /// (verified against a live multi_video_detail payload); the other
+    /// aliases cover payload variants, digg_stat/stat nesting included.
     static func likeCount(in dict: [String: Any]) -> Int64 {
-        for key in ["digg_count", "digg_cnt", "like_count", "like_cnt", "digg_num"] {
+        for key in ["digged_count", "digg_count", "digg_cnt", "like_count", "like_cnt", "digg_num"] {
             let value = ProtocolJSON.int64(dict[key])
             if value > 0 { return value }
         }
