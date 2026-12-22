@@ -47,7 +47,12 @@ struct RootView: View {
             AccountService.shared.setAppActive(scenePhase == .active)
             await AccountService.shared.restoreAtLaunch()
         }
-        .task(id: scenePhase) { if scenePhase == .active { await reservations.refresh() } }
+        .task(id: scenePhase) {
+            if scenePhase == .active {
+                await reservations.refresh()
+                await ProgressiveCache.shared.prune()
+            }
+        }
         .sheet(isPresented: Binding(get: { reservations.showReservations && !welcomeVisible && model.playback == nil },
                                     set: { reservations.showReservations = $0 })) {
             NavigationStack { NewDramaCalendarView(showReservations: true) }

@@ -60,8 +60,22 @@ enum AccountRules {
         let id = first(video["series_id"], row["series_id"], row["book_id"], video["book_id"])
         guard ProtocolJSON.identifier(id) != nil else { return nil }
         let title = first(row["book_name"], row["series_title"], video["series_title"], video["book_name"], video["title"], row["title"])
-        let urls = [row["thumb_url"], row["series_cover_url"], row["series_cover"], video["series_cover_url"], video["series_cover"], video["cover"], video["cover_url"], video["thumb_url"]]
-        let cover = urls.compactMap { ($0 as? String).map { $0.replacingOccurrences(of: "\\/", with: "/") } }.compactMap(safeImageURL).first ?? ""
+        // Cover arrives under many aliases, sometimes nested as {url:...} or
+        // in a list; walk all of them before giving up.
+        func coverCandidates(_ value: Any?) -> [String] {
+            switch value {
+            case let text as String: return [text]
+            case let dict as [String: Any]:
+                return ["url", "uri", "url_list", "thumb_url", "cover_url"].flatMap { coverCandidates(dict[$0]) }
+            case let list as [Any]: return list.flatMap { coverCandidates($0) }
+            default: return []
+            }
+        }
+        let coverKeys = ["thumb_url", "series_cover_url", "series_cover", "cover", "cover_url",
+                         "poster", "poster_url", "vertical_cover", "vertical_poster_url",
+                         "image_url", "pic_url", "cover_image", "thumb", "image"]
+        let urls = coverKeys.flatMap { coverCandidates(row[$0]) + coverCandidates(video[$0]) }
+        let cover = urls.map { $0.replacingOccurrences(of: "\\/", with: "/") }.compactMap(safeImageURL).first ?? ""
         let count = [row["episode_cnt"], row["episode_count"], video["episode_cnt"], video["episode_count"]].map { ProtocolJSON.integer($0) }.first { $0 > 0 } ?? 0
         return Drama(id: id, title: title, coverURL: cover,
                      summary: first(row["abstract"], row["series_intro"], video["series_intro"], video["video_desc"]), episodeCount: count)

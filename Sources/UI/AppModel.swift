@@ -271,7 +271,7 @@ final class AppModel: ObservableObject {
             if account.authenticated {
                 Task { await account.setFavorite(drama, add: false) }
             } else if !onDevice {
-                openError = "当前未连接红果账号，请重新验证后再取消该收藏。"
+                openError = "当前未连接账号，请重新验证后再取消该收藏。"
             }
         }
     }

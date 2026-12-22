@@ -24,6 +24,22 @@ struct CacheSnapshot: Equatable, Sendable {
     }
 }
 
+/// Automatic video-cache cleanup preferences. Manual offline downloads live
+/// outside the progressive cache and are never auto-deleted.
+enum CacheAutoClean {
+    static let enabledKey = "cache.autoClean.enabled"
+    static let limitKey = "cache.autoClean.limitBytes"
+    static let defaultLimit: Int64 = 2 * 1024 * 1024 * 1024
+    static let retentionDays = 7
+    static var enabled: Bool {
+        UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
+    }
+    static var limitBytes: Int64 {
+        let value = UserDefaults.standard.object(forKey: limitKey) as? Int64 ?? 0
+        return value > 0 ? value : defaultLimit
+    }
+}
+
 /// Measures and clears only temporary cache locations; never touches favorites, history, preferences, or account files.
 enum CacheStorage {
     static var defaultUpdatesDirectory: URL {

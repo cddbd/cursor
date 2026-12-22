@@ -266,7 +266,7 @@ private struct LibraryGrid: View {
                 else {
                     LazyVGrid(columns: threePosterColumns, spacing: 18) { ForEach(entries) { entry in libraryCell(entry) } }
                 }
-                if owner == nil && !entries.isEmpty { Text("未登录时收藏与历史各最多保留 200 部，登录红果账号后可跨设备同步。").font(.caption).lineSpacing(4).foregroundStyle(model.appearance.muted).padding(.top, 12) }
+                if owner == nil && !entries.isEmpty { Text("未登录时收藏与历史各最多保留 200 部，登录账号后可跨设备同步。").font(.caption).lineSpacing(4).foregroundStyle(model.appearance.muted).padding(.top, 12) }
         }
         .onChange(of: entries.isEmpty) { empty in if empty { editing = false } }
         .task(id: "\(favorites)-\(owner ?? "")") {

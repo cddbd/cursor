@@ -316,7 +316,7 @@ final class AccountService: ObservableObject {
             let data = ProtocolJSON.dictionary(json["data"])
             guard let rawID = AccountRules.businessID(data["biz_user_id"]) else {
 
-                throw HGError.message(candidate.source == "APP" && ProtocolJSON.text(data["biz_user_id"]).isEmpty ? "该账号还没有红果账号资料，请先用官方红果 App 登录一次后再试" : "账号资料未返回有效的业务身份，请重新验证。")
+                throw HGError.message(candidate.source == "APP" && ProtocolJSON.text(data["biz_user_id"]).isEmpty ? "该账号还没有账号资料，请先用官方官方 App 登录一次后再试" : "账号资料未返回有效的业务身份，请重新验证。")
             }
             let gateway = response.value(forHTTPHeaderField: "X-Tt-Agw-Login")
             guard rawID != candidate.deviceID, rawID != candidate.installID,
@@ -328,7 +328,7 @@ final class AccountService: ObservableObject {
                 expire(); message = "账号身份发生变化，请重新登录后再同步数据。"; return
             }
             profileID = rawID; nickname = ProtocolJSON.text(data["user_name"])
-            if nickname.isEmpty { nickname = website.name ?? "红果用户" }
+            if nickname.isEmpty { nickname = website.name ?? "用户" }
             avatarURL = AccountRules.avatarURL(data) ?? website.avatar ?? ""
             credentials = candidate
             try persist()
@@ -735,7 +735,7 @@ final class AccountService: ObservableObject {
     /// rollback; the write is never replayed.
     func toggleLike(_ drama: Drama, episodeID: String) async {
         guard authenticated, let candidate = credentials else {
-            message = "请先登录红果账号再点赞。"
+            message = "请先登录账号再点赞。"
             return
         }
         guard !likeBusyIDs.contains(drama.id) else { return }
@@ -1154,6 +1154,18 @@ final class AccountService: ObservableObject {
             if let cursorSession = data["session_id"] as? String, !cursorSession.isEmpty { sessionID = cursorSession }
         }
         if requireComplete && !complete { throw HGError.message("预约列表未读取完整") }
+        // The subscribe list often carries no cover at all; fill missing
+        // posters from the detail batch, same as favorites/history/likes.
+        let missing = collected.filter { AccountRules.needsMetadata($0.drama) && ProtocolJSON.identifier($0.drama.id) != nil }
+        if !missing.isEmpty, let enriched = try? await enrich(missing.map(\.drama), candidate: candidate) {
+            let byID = Dictionary(uniqueKeysWithValues: enriched.map { ($0.id, $0) })
+            collected = collected.map { row in
+                guard let update = byID[row.drama.id] else { return row }
+                return CloudReservation(drama: AccountRules.mergingMetadata(row.drama, update: update),
+                                        online: row.online, publishText: row.publishText,
+                                        publishAt: row.publishAt, itemID: row.itemID, itemType: row.itemType)
+            }
+        }
         guard !online else { return collected }
         var enriched = 0
         for index in collected.indices {

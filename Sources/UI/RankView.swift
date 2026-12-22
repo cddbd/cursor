@@ -28,7 +28,7 @@ struct RankView: View {
         VStack(spacing: 0) {
             EditorialHeroHeader(onBack: { dismiss() }) {
                 VStack(spacing: 2) {
-                    Text("红果热播榜单")
+                    Text("热播榜单")
                         .font(.system(size: 17, weight: .black))
                         .foregroundStyle(.white)
                     Text("每日实时更新 · 发现当下最火")

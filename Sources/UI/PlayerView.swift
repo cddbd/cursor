@@ -1232,7 +1232,7 @@ struct PlayerScreen: View {
     private func openDanmakuComposer() {
         guard !dragging, !sliding, !playerPanelOpen else { return }
         guard account.authenticated else {
-            session.showNotice("请先登录红果账号再发弹幕。")
+            session.showNotice("请先登录账号再发弹幕。")
             return
         }
         session.endHold()
@@ -1302,7 +1302,7 @@ struct PlayerScreen: View {
             } catch let error as EpisodeCommentError {
                 switch error {
                 case .notSignedIn:
-                    session.showNotice("请先登录红果账号再发弹幕。")
+                    session.showNotice("请先登录账号再发弹幕。")
                 case .sendUnconfirmed:
                     session.showNotice("发送结果尚未确认，请稍后刷新核对，避免重复发送。")
                     danmakuComposerVisible = false

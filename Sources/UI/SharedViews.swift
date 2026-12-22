@@ -3,14 +3,22 @@ import SwiftUI
 struct PosterView: View {
     let drama: Drama
     var ratio: CGFloat = 0.7
+    @EnvironmentObject private var model: AppModel
     var body: some View {
         GeometryReader { geometry in
             AsyncImage(url: URL(string: drama.coverURL)) { phase in
                 if let image = phase.image { image.resizable().scaledToFill() }
                 else {
                     ZStack {
-                        LinearGradient(colors: [Color(hex: 0xDDC3AF), Color(hex: 0x8E7062)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                        VStack(spacing: 8) { Image(systemName: "film").font(.title); Text(drama.title).font(.caption).multilineTextAlignment(.center).lineLimit(3) }.foregroundStyle(.white.opacity(0.9)).padding(12)
+                        LinearGradient(colors: [model.appearance.soft, model.appearance.surface],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                        VStack(spacing: 8) {
+                            Image(systemName: "play.rectangle.fill").font(.title2)
+                                .foregroundStyle(model.appearance.accent)
+                            Text(drama.title).font(.caption.weight(.medium))
+                                .foregroundStyle(model.appearance.ink)
+                                .multilineTextAlignment(.center).lineLimit(3)
+                        }.padding(12)
                     }
                 }
             }

@@ -127,7 +127,7 @@ struct EpisodeCommentsPanel: View {
     }
 
     private func commentRow(_ comment: EpisodeComment) -> some View {
-        let author = comment.author.isEmpty ? "红果用户" : comment.author
+        let author = comment.author.isEmpty ? "用户" : comment.author
         return HStack(alignment: .top, spacing: 10) {
             AccountAvatar(url: comment.avatarURL ?? "", size: 34) {
                 Text(String(author.prefix(1)))

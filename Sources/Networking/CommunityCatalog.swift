@@ -172,7 +172,7 @@ enum CommunityCatalog {
             guard !id.isEmpty, id.count <= 120, !text.isEmpty, seen.insert(id).inserted else { return nil }
             let author = ProtocolJSON.text(ProtocolJSON.dictionary(row["user_info"])["user_name"]).trimmingCharacters(in: .whitespacesAndNewlines)
             let timestamp = ProtocolJSON.integer(row["create_timestamp"])
-            return SeriesReview(id: id, author: author.isEmpty ? "红果用户" : String(author.prefix(60)), text: String(text.prefix(2000)),
+            return SeriesReview(id: id, author: author.isEmpty ? "用户" : String(author.prefix(60)), text: String(text.prefix(2000)),
                                 date: timestamp > 0 ? Date(timeIntervalSince1970: Double(timestamp > 10_000_000_000 ? timestamp / 1000 : timestamp)) : nil,
                                 score: score(row["score"]), likes: max(0, ProtocolJSON.integer(row["digg_count"])))
         }

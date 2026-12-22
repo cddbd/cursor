@@ -137,7 +137,7 @@ final class HongguoQATests: XCTestCase {
     func testInternationalPhoneInput() {
         let app = darkApp()
         tap(app.buttons["我的"].firstMatch)
-        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "登录红果账号")).firstMatch)
+        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "登录账号")).firstMatch)
         let region = app.buttons["account.phoneRegion"]
         let field = app.textFields["account.phoneNumber"]
         let send = app.buttons["获取验证码"]
@@ -276,7 +276,7 @@ final class HongguoQATests: XCTestCase {
         tap(app.buttons["返回"])
 
         tap(app.buttons["榜单"])
-        XCTAssertTrue(app.staticTexts["红果热播榜单"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["热播榜单"].waitForExistence(timeout: 5))
         capture("discover-dark-rank")
         tap(app.buttons["返回"])
 

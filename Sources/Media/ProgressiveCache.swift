@@ -55,14 +55,41 @@ actor ProgressiveCache {
         }
         let existing = ((try? fm.attributesOfItem(atPath: file.path)[.size]) as? NSNumber)?.intValue ?? 0
         let needed = bytes.count + 32 - existing
-        for (directory, size, _) in sizes.sorted(by: { $0.2 < $1.2 }) where used + needed > limit {
+        let effectiveLimit = CacheAutoClean.enabled ? max(limit, Int(CacheAutoClean.limitBytes)) : limit
+        for (directory, size, _) in sizes.sorted(by: { $0.2 < $1.2 }) where used + needed > effectiveLimit {
             guard directory != folder, leases[directory.lastPathComponent, default: 0] == 0 else { continue }
             try fm.removeItem(at: directory); used -= size
         }
         // Streaming can continue from memory when every cache directory is in use.
-        guard used + needed <= limit else { return }
+        guard used + needed <= effectiveLimit else { return }
         try (Data(SHA256.hash(data: bytes)) + bytes).write(to: file, options: .atomic)
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: folder.path)
+    }
+    /// Automatic cleanup, run at launch/foreground: drop episodes untouched
+    /// for the retention window, then evict least-recently-watched folders
+    /// until under the configured limit. Leased (playing/prewarming) folders
+    /// are never touched; manual offline downloads are not in this cache.
+    func prune() {
+        guard CacheAutoClean.enabled, fm.fileExists(atPath: root.path),
+              let directories = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        let cutoff = Date().addingTimeInterval(-Double(CacheAutoClean.retentionDays) * 86_400)
+        var kept: [(URL, Int64, Date)] = []
+        var used: Int64 = 0
+        for directory in directories {
+            let modified = (try? directory.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if leases[directory.lastPathComponent, default: 0] == 0, modified < cutoff {
+                try? fm.removeItem(at: directory)
+                continue
+            }
+            let files = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            let size = files.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+            used += size
+            kept.append((directory, size, modified))
+        }
+        for (directory, size, _) in kept.sorted(by: { $0.2 < $1.2 }) where used > CacheAutoClean.limitBytes {
+            guard leases[directory.lastPathComponent, default: 0] == 0 else { continue }
+            try? fm.removeItem(at: directory); used -= size
+        }
     }
     func clear() throws {
         guard fm.fileExists(atPath: root.path) else { return }

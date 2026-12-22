@@ -612,17 +612,17 @@ struct AccountSettingsView: View {
 
     private var displayTitle: String {
         if account.authenticated {
-            return account.nickname.isEmpty ? "红果用户" : account.nickname
+            return account.nickname.isEmpty ? "用户" : account.nickname
         }
         if account.hasCredentials {
             return account.nickname.isEmpty ? "已保存账号" : account.nickname
         }
-        return account.localReadFailed ? "暂时无法读取本机账号" : "未登录红果账号"
+        return account.localReadFailed ? "暂时无法读取本机账号" : "未登录账号"
     }
 
     private var displaySubtitle: String {
         if account.authenticated {
-            return account.profileID.isEmpty ? "账号已连接" : "红果号 \(account.profileID) · 账号已连接"
+            return account.profileID.isEmpty ? "账号已连接" : "账号ID \(account.profileID) · 账号已连接"
         }
         if account.hasCredentials {
             return account.state
@@ -639,7 +639,7 @@ struct AccountSettingsView: View {
         if account.hasCredentials {
             return "重新验证并连接云账号后，可管理观看进度同步。"
         }
-        return "登录红果账号后默认开启同步，本机旧记录可一键补传。"
+        return "登录账号后默认开启同步，本机旧记录可一键补传。"
     }
 
     private var uploadStatusSubtitle: String {
@@ -805,7 +805,7 @@ struct AccountSettingsView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text((!account.authenticated && account.hasCredentials) ? "重新验证并刷新账号" : "刷新账号数据")
-                            Text(account.busy ? "正在与红果云端同步数据…" : (account.authenticated ? "更新观看历史、收藏、点赞和预约" : (account.hasCredentials ? "恢复网络后可重新验证并刷新数据" : "登录红果账号后可手动刷新")))
+                            Text(account.busy ? "正在与云端同步数据…" : (account.authenticated ? "更新观看历史、收藏、点赞和预约" : (account.hasCredentials ? "恢复网络后可重新验证并刷新数据" : "登录账号后可手动刷新")))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -850,7 +850,7 @@ struct AccountSettingsView: View {
                     Button(role: .destructive) {
                         showLogout = true
                     } label: {
-                        Label("退出红果账号", systemImage: "rectangle.portrait.and.arrow.right")
+                        Label("退出账号", systemImage: "rectangle.portrait.and.arrow.right")
                     }
                     .disabled(account.busy)
                     .accessibilityIdentifier("settings.account.logout")
@@ -879,7 +879,7 @@ struct AccountSettingsView: View {
                 Task { await account.importCookie(cookie, source: source, deviceID: device, installID: install) }
             }
         }
-        .alert("退出红果账号？", isPresented: $showLogout) {
+        .alert("退出账号？", isPresented: $showLogout) {
             Button("退出", role: .destructive) { account.logout() }
             Button("取消", role: .cancel) {}
         } message: {
@@ -924,6 +924,8 @@ struct StorageSettingsView: View {
     @State private var clearing = false
     @State private var feedback: String?
     @State private var errorMessage: String?
+    @AppStorage(CacheAutoClean.enabledKey) private var autoCleanEnabled = true
+    @AppStorage(CacheAutoClean.limitKey) private var autoCleanLimit: Int64 = CacheAutoClean.defaultLimit
 
     private var isDownloadingUpdate: Bool {
         updates.phase == .downloading
@@ -1037,6 +1039,25 @@ struct StorageSettingsView: View {
             } footer: {
                 Text("清理缓存仅删除临时播放、图片与安装包文件，不会移除登录状态、收藏与观看记录。")
             }
+
+            Section {
+                Toggle("自动清理视频缓存", isOn: $autoCleanEnabled)
+                    .accessibilityIdentifier("storage.autoClean")
+                Picker("缓存上限", selection: $autoCleanLimit) {
+                    Text("512 MB").tag(Int64(512 * 1024 * 1024))
+                    Text("1 GB").tag(Int64(1024 * 1024 * 1024))
+                    Text("2 GB").tag(Int64(2 * 1024 * 1024 * 1024))
+                    Text("4 GB").tag(Int64(4 * 1024 * 1024 * 1024))
+                }
+                .disabled(!autoCleanEnabled)
+                .accessibilityIdentifier("storage.autoCleanLimit")
+            } header: {
+                Text("自动清理")
+            } footer: {
+                Text("开启后，启动或回到前台时自动清理：超过上限按最久未看删除，看完超过 7 天的缓存过期删除；正在播放或预热的剧集不会被删，手动下载的离线剧不自动清理。")
+            }
+            .onChange(of: autoCleanEnabled) { _ in Task { await ProgressiveCache.shared.prune(); await measure() } }
+            .onChange(of: autoCleanLimit) { _ in Task { await ProgressiveCache.shared.prune(); await measure() } }
 
             Section("观看统计") {
                 WatchStatsReader { stats, _ in

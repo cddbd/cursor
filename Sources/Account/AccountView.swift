@@ -37,7 +37,7 @@ struct AccountView: View {
             showImport = false
             Task { await account.importCookie(cookie, source: source, deviceID: device, installID: install) }
         } }
-        .alert("退出红果账号？", isPresented: $showLogout) {
+        .alert("退出账号？", isPresented: $showLogout) {
             Button("退出", role: .destructive) { account.logout() }
             Button("取消", role: .cancel) { }
         } message: { Text("将清理本机登录态并停止云端同步，未登录时的记录会继续保留，不会操作官方账号的数据。") }
@@ -87,8 +87,8 @@ struct AccountView: View {
         HStack(spacing: 14) {
             AccountAvatar(url: account.avatarURL, size: 56) { Image(systemName: "person.crop.circle.fill").font(.system(size: 52)).foregroundStyle(.orange) }
             VStack(alignment: .leading, spacing: 4) {
-                Text(account.nickname.isEmpty ? "个人红果账号" : account.nickname).font(.title3.bold()).foregroundStyle(model.appearance.ink).lineLimit(1)
-                Text(account.profileID.isEmpty ? account.state : "红果号 \(account.profileID)").font(.caption).foregroundStyle(model.appearance.muted).lineLimit(1)
+                Text(account.nickname.isEmpty ? "个人账号" : account.nickname).font(.title3.bold()).foregroundStyle(model.appearance.ink).lineLimit(1)
+                Text(account.profileID.isEmpty ? account.state : "账号ID \(account.profileID)").font(.caption).foregroundStyle(model.appearance.muted).lineLimit(1)
             }
             Spacer(minLength: 0)
             if account.busy { ProgressView() }
@@ -141,7 +141,7 @@ struct AccountView: View {
                 Section {
                     VStack(spacing: 8) {
                         Image("BrandLogo").resizable().scaledToFit().frame(width: 56, height: 56).accessibilityHidden(true)
-                        Text("登录红果账号").font(.title3.bold()).foregroundStyle(model.appearance.ink)
+                        Text("登录账号").font(.title3.bold()).foregroundStyle(model.appearance.ink)
                         Text("登录后可同步收藏、观看历史、点赞与预约").font(.footnote).foregroundStyle(model.appearance.muted)
                         if account.busy { ProgressView().padding(.top, 4) }
                         if let message = account.message { Text(message).font(.footnote).foregroundStyle(model.appearance.muted).multilineTextAlignment(.center) }
@@ -152,7 +152,7 @@ struct AccountView: View {
                 HStack(spacing: 14) {
                     AccountAvatar(url: account.avatarURL, size: 52) { Image(systemName: "person.crop.circle.fill").font(.system(size: 48)).foregroundStyle(.orange) }
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(account.nickname.isEmpty ? "个人红果账号" : account.nickname).font(.headline)
+                        Text(account.nickname.isEmpty ? "个人账号" : account.nickname).font(.headline)
                         Text(account.state).font(.subheadline).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -226,7 +226,7 @@ struct AccountPosterLists: View {
                     .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 12))
                 }.buttonStyle(.plain)
                 let sortedReservations = account.reservations.sorted { lhs, rhs in
-                    if lhs.online != rhs.online { return !lhs.online }
+                    if lhs.online != rhs.online { return lhs.online }
                     let l = lhs.publishAt ?? 0, r = rhs.publishAt ?? 0
                     if (l > 0) != (r > 0) { return l > 0 }
                     return l < r
@@ -237,7 +237,8 @@ struct AccountPosterLists: View {
                 if sortedReservations.isEmpty { empty("暂无已读取的账户预约") }
                 else {
                     posterGrid(sortedReservations.map { ($0.drama, $0.online ? "已上线" : reservationLabel($0), nil, $0.canOpen) },
-                               canCancelReservation: true)
+                               canCancelReservation: true,
+                               watchIDs: Set(sortedReservations.filter(\.online).map(\.drama.id)))
                 }
             }
         }
@@ -251,7 +252,7 @@ struct AccountPosterLists: View {
     }
     private func empty(_ text: String) -> some View { Text(text).foregroundStyle(model.appearance.muted).frame(maxWidth: .infinity).padding(.vertical, 24) }
     private func posterGrid(_ rows: [(drama: Drama, subtitle: String?, resume: LibraryEntry?, opens: Bool)],
-                            canCancelReservation: Bool = false) -> some View {
+                            canCancelReservation: Bool = false, watchIDs: Set<String> = []) -> some View {
         LazyVGrid(columns: threePosterColumns, spacing: 16) {
             ForEach(rows, id: \.drama.id) { row in
                 VStack(alignment: .leading, spacing: 4) {
@@ -260,7 +261,15 @@ struct AccountPosterLists: View {
                             LibraryPosterCell(drama: row.drama, subtitle: row.subtitle).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     } else { LibraryPosterCell(drama: row.drama, subtitle: row.subtitle) }
-                    if canCancelReservation {
+                    if watchIDs.contains(row.drama.id) {
+                        Button {
+                            model.play(row.drama)
+                        } label: {
+                            Text("去观看").font(.caption.weight(.semibold)).foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color(hex: 0xC94426), in: Capsule())
+                        }.buttonStyle(.plain)
+                    } else if canCancelReservation {
                         ReservationCancelButton(drama: row.drama, disabled: account.busy) {
                             reservationChange = .cancel(row.drama, owner: account.playbackToken)
                         }
@@ -294,9 +303,9 @@ enum ReservationChange {
             return "仅取消本机对《\(drama.title)》的预约，账号中的预约不受影响。"
         case .reserve(let work, _, _):
             let release = work.releaseText.isEmpty ? "" : "（\(work.releaseText)）"
-            return "将在红果账号中预约《\(work.drama.title)》\(release)，可在我的预约查看。"
+            return "将在账号中预约《\(work.drama.title)》\(release)，可在我的预约查看。"
         case .cancel(let drama, _, _):
-            return "将在红果账号中取消《\(drama.title)》的预约。"
+            return "将在账号中取消《\(drama.title)》的预约。"
         }
     }
 }
@@ -363,7 +372,7 @@ struct CookieImportSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("登录态来源", selection: $source) { Text("红果官网").tag("WEBSITE"); Text("红果 App").tag("APP") }
+                    Picker("登录态来源", selection: $source) { Text("官网").tag("WEBSITE"); Text("官方 App").tag("APP") }
                     SecureField("Cookie", text: $cookie).textInputAutocapitalization(.never).autocorrectionDisabled()
                     if source == "APP" {
                         TextField("对应的 device_id", text: $device).keyboardType(.numberPad)
@@ -593,7 +602,7 @@ private struct AccountLoginMethods: View {
                 Button("去验证") { method = .website; openWebsite() }
                 Button("稍后", role: .cancel) { }
             } message: {
-                Text("红果要求额外验证。请在官方登录页面重新输入手机号，手动完成验证并登录。")
+                Text("平台要求额外验证。请在官方登录页面重新输入手机号，手动完成验证并登录。")
             }
         }
         fieldBackground {
@@ -712,16 +721,16 @@ private struct AccountLoginMethods: View {
         ZStack {
             if let image = login.qrImage {
                 Image(uiImage: image).interpolation(.none).resizable().scaledToFit().frame(width: 210, height: 210)
-                    .opacity(login.qrRemaining > 0 ? 1 : 0.3).accessibilityLabel("红果账号登录二维码")
+                    .opacity(login.qrRemaining > 0 ? 1 : 0.3).accessibilityLabel("账号登录二维码")
             } else if login.busy { ProgressView() }
         }.frame(maxWidth: .infinity, minHeight: 210)
-        Text(login.qrImage == nil ? "用另一台设备上的红果 App 扫码确认" : login.qrRemaining > 0 ? "用另一台设备上的红果 App 扫码并确认 · \(login.qrRemaining) 秒" : "二维码已过期，请刷新")
+        Text(login.qrImage == nil ? "用另一台设备上的官方 App 扫码确认" : login.qrRemaining > 0 ? "用另一台设备上的官方 App 扫码并确认 · \(login.qrRemaining) 秒" : "二维码已过期，请刷新")
             .font(.footnote).foregroundStyle(model.appearance.muted).multilineTextAlignment(.center)
         HStack(spacing: 20) {
             Button(login.qrImage == nil ? "获取二维码" : "刷新二维码") { login.startQR(onSuccess: completed) }
                 .disabled(login.busy && login.qrImage == nil).foregroundStyle(model.appearance.accent)
             if let image = login.qrImage {
-                ShareLink(item: Image(uiImage: image), preview: SharePreview("红果登录二维码", image: Image(uiImage: image))) { Text("保存或分享") }.foregroundStyle(model.appearance.accent)
+                ShareLink(item: Image(uiImage: image), preview: SharePreview("登录二维码", image: Image(uiImage: image))) { Text("保存或分享") }.foregroundStyle(model.appearance.accent)
             }
         }.font(.subheadline)
     }
@@ -741,7 +750,7 @@ private struct OfficialLoginSheet: View {
                 Button("打开官网登录窗口") { browser.openLogin() }
                     .buttonStyle(.borderedProminent).tint(.orange).padding()
             }
-            .navigationTitle("红果官网登录").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("官网登录").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { browser.close(); dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("完成登录") { browser.finish(completed) } }
@@ -814,7 +823,7 @@ private final class OfficialBrowserModel: NSObject, ObservableObject, WKNavigati
         }
         guard let url = action.request.url, url.scheme == "https", let host = url.host,
               host == "hongguoduanju.com" || host.hasSuffix(".hongguoduanju.com") else {
-            if action.targetFrame?.isMainFrame == true { message = "登录窗口仅允许访问红果官网。" }
+            if action.targetFrame?.isMainFrame == true { message = "登录窗口仅允许访问官网。" }
             decisionHandler(.cancel); return
         }
         decisionHandler(.allow)

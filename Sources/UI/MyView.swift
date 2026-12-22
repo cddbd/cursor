@@ -55,8 +55,8 @@ struct MyView: View {
         let signedIn = account.authenticated
         let displayName: String = {
             if account.localReadFailed { return "暂时无法读取本机账号" }
-            if signedIn { return account.nickname.isEmpty ? "红果用户" : account.nickname }
-            return account.hasCredentials && !account.nickname.isEmpty ? account.nickname : "登录红果账号"
+            if signedIn { return account.nickname.isEmpty ? "用户" : account.nickname }
+            return account.hasCredentials && !account.nickname.isEmpty ? account.nickname : "登录账号"
         }()
         let subtitle: String = {
             if signedIn {

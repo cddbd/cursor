@@ -64,13 +64,13 @@ enum WebLoginRules {
 
     static func failure(code: Int, needsVerification: Bool) -> String {
         let message: String
-        if needsVerification { message = "红果要求完成滑块验证，请到官网登录页面完成" }
+        if needsVerification { message = "平台要求完成滑块验证，请到官网登录页面完成" }
         else {
             switch code {
             case 13, 1003: message = "登录会话已失效，请重新扫码或重新获取验证码"
             case 1102: message = "验证码有误，请检查后重新输入"
             case 1103, 1104: message = "验证码已失效，请重新获取后再试"
-            case 1105: message = "红果要求额外验证，请到官网登录页面完成"
+            case 1105: message = "平台要求额外验证，请到官网登录页面完成"
             case 1106, 1107: message = "请求过于频繁，请稍后再试"
             default: message = "官网登录失败，请稍后重试"
             }
@@ -366,14 +366,14 @@ final class AppPhoneLogin {
         let code = international ? (status == 0 ? nil : status) : (data["error_code"] == nil ? -1 : status)
         let needsWebsite = verification || captcha || code == 1105
         let message: String
-        if verification { message = "红果要求完成滑块验证，请到官网登录页面完成" }
-        else if captcha { message = "红果要求额外验证，请到官网登录页面完成" }
+        if verification { message = "平台要求完成滑块验证，请到官网登录页面完成" }
+        else if captcha { message = "平台要求额外验证，请到官网登录页面完成" }
         else {
             switch code {
             case 1102, 1202: message = "验证码有误，请检查后重新输入"
             case 1, 1003: message = "登录会话已失效，请重新获取验证码"
             case 1103, 1104: message = "验证码已失效，请重新获取后再试"
-            case 1105: message = "红果要求额外验证，请到官网登录页面完成"
+            case 1105: message = "平台要求额外验证，请到官网登录页面完成"
             case 1106, 1107: message = "请求过于频繁，请稍后再试"
             case 1203: message = "错误次数过多或验证码已过期，请重新获取验证码"
             default: message = international && sending ? "获取验证码失败" : "手机号登录失败，请稍后重试"

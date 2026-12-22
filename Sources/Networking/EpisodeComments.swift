@@ -29,7 +29,7 @@ enum EpisodeCommentError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .notSignedIn: return "请先登录红果账号再发表评论。"
+        case .notSignedIn: return "请先登录账号再发表评论。"
         case .loginExpired: return "登录会话已失效，请重新登录。"
         case .invalidResponse: return "评论服务未返回有效数据，请稍后重试。"
         case .invalidCursor: return "评论分页未能继续，请刷新评论。"
@@ -239,7 +239,7 @@ enum EpisodeCommentProtocol {
         let author = ProtocolJSON.text(base["user_name"] ?? user["user_name"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let timestamp = ProtocolJSON.int64(common["create_timestamp"])
         let likes = ProtocolJSON.integer(ProtocolJSON.dictionary(comment["stat"])["digg_count"])
-        return EpisodeComment(id: id, author: author.isEmpty ? "红果用户" : String(author.prefix(120)),
+        return EpisodeComment(id: id, author: author.isEmpty ? "用户" : String(author.prefix(120)),
                               avatarURL: avatarURL(base: base, user: user),
                               text: String(text.prefix(2000)), createdAt: timestamp > 0 ? Date(timeIntervalSince1970: Double(timestamp)) : nil,
                               likes: max(0, likes))

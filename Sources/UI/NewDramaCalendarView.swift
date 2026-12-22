@@ -490,6 +490,20 @@ struct NewDramaCalendarView: View {
                     message: "在「官方预约榜」或剧集详情页预约待上线作品后，这里会按上线日期自动分组展示。"
                 )
             } else {
+                if !online.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Circle().fill(Color.green).frame(width: 7, height: 7)
+                            Text("已上线预约作品").font(.subheadline.bold()).foregroundStyle(model.appearance.ink)
+                            Text("\(online.count) 部").font(.caption).foregroundStyle(model.appearance.muted)
+                        }
+                        LazyVGrid(columns: threePosterColumns, spacing: 16) {
+                            ForEach(online) { item in
+                                reservationTile(item)
+                            }
+                        }
+                    }
+                }
                 let groups = groupedUpcoming(upcoming)
                 ForEach(groups, id: \.heading) { group in
                     VStack(alignment: .leading, spacing: 10) {
@@ -500,20 +514,6 @@ struct NewDramaCalendarView: View {
                         }
                         LazyVGrid(columns: threePosterColumns, spacing: 16) {
                             ForEach(group.items) { item in
-                                reservationTile(item)
-                            }
-                        }
-                    }
-                }
-                if !online.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 6) {
-                            Circle().fill(Color.green).frame(width: 7, height: 7)
-                            Text("已上线预约作品").font(.subheadline.bold()).foregroundStyle(model.appearance.ink)
-                            Text("\(online.count) 部").font(.caption).foregroundStyle(model.appearance.muted)
-                        }
-                        LazyVGrid(columns: threePosterColumns, spacing: 16) {
-                            ForEach(online) { item in
                                 reservationTile(item)
                             }
                         }
@@ -538,7 +538,30 @@ struct NewDramaCalendarView: View {
             }
             Text(row.cloud == nil ? "本机" : (row.local == nil ? "账号" : "本机 · 账号"))
                 .font(.caption2).foregroundStyle(model.appearance.muted)
-            if let record = row.local, let cloud = row.cloud {
+            if item.online {
+                HStack(spacing: 8) {
+                    Button {
+                        model.play(item.drama)
+                    } label: {
+                        Text("去观看").font(.caption.weight(.semibold)).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(Color(hex: 0xC94426), in: Capsule())
+                    }.buttonStyle(.plain)
+                    Menu {
+                        Button("从预约列表移除", role: .destructive) {
+                            if let record = row.local { LocalReservations.shared.remove(record.drama) }
+                            if let cloud = row.cloud {
+                                reservationChange = .cancel(cloud.drama, owner: account.playbackToken)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "xmark").font(.caption.weight(.bold))
+                            .foregroundStyle(model.appearance.muted)
+                            .frame(width: 36, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("从预约列表移除《\(item.drama.title)》")
+                }
+            } else if let record = row.local, let cloud = row.cloud {
                 Menu {
                     Button("取消本机预约", role: .destructive) { reservationChange = .removeLocal(record.drama) }
                     Button("取消账号预约", role: .destructive) {
