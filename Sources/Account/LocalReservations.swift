@@ -2,6 +2,7 @@
 import Foundation
 import Combine
 import UserNotifications
+import UIKit
 
 @MainActor
 final class LocalReservations: NSObject, ObservableObject {
@@ -16,6 +17,9 @@ final class LocalReservations: NSObject, ObservableObject {
     @Published private(set) var requestingPermission = false
     @Published var message: String?
     @Published var showReservations = false
+    /// In-app上线悬浮横幅队列：App 在前台时逐个显示，不打断播放。
+    @Published private(set) var bannerQueue: [DeviceReservation] = []
+    private static let promptedKey = "deviceReservations.promptedOnline"
     private var checkAgain = false
     private var manualPending = false
 
@@ -118,8 +122,22 @@ final class LocalReservations: NSObject, ObservableObject {
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
     }
 
+    func dismissBanner(_ item: DeviceReservation) {
+        bannerQueue.removeAll { $0.token == item.token }
+    }
+
     private func notify(_ item: DeviceReservation) async {
-        guard remindersEnabled, entries.contains(where: { $0.token == item.token && $0.online }) else { return }
+        guard entries.contains(where: { $0.token == item.token && $0.online }) else { return }
+        // 同一部只提示一次，跨启动记录。
+        var prompted = Set(UserDefaults.standard.stringArray(forKey: Self.promptedKey) ?? [])
+        guard !prompted.contains(item.drama.id) else { return }
+        prompted.insert(item.drama.id)
+        UserDefaults.standard.set(Array(prompted.suffix(500)), forKey: Self.promptedKey)
+        if UIApplication.shared.applicationState == .active {
+            if !bannerQueue.contains(where: { $0.token == item.token }) { bannerQueue.append(item) }
+            return
+        }
+        guard remindersEnabled else { return }
         let content = UNMutableNotificationContent()
         content.title = "预约的新剧已上线"
         content.body = "《\(item.drama.title)》已有正片，点此查看我的预约。"

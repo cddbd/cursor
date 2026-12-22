@@ -29,6 +29,7 @@ struct RootView: View {
         RootTabView(selection: model.tabSelection)
         .fullScreenCover(item: $model.playback) { request in PlayerScreen(request: request, model: model).id(request.id).environmentObject(library) }
         .overlay { openingOverlay }
+        .overlay(alignment: .top) { reservationBanner }
         .alert("暂时无法播放", isPresented: openErrorVisible) { Button("好") { model.openError = nil } } message: { Text(model.openError ?? "") }
         .sheet(isPresented: $welcomeVisible, onDismiss: { hasChosenTheme = true }) { themeWelcome }
         .onChange(of: model.windowStyle) { _ in model.applyWindowStyle() }
@@ -51,6 +52,55 @@ struct RootView: View {
                                     set: { reservations.showReservations = $0 })) {
             NavigationStack { NewDramaCalendarView(showReservations: true) }
                 .environmentObject(model).environmentObject(library)
+        }
+    }
+
+    /// 预约上线悬浮横幅：顶部浮出，不打断当前播放；多部排队逐个显示，
+    /// 6 秒自动收起，也可手动关闭；点「去观看」直接打开该剧。
+    @ViewBuilder private var reservationBanner: some View {
+        if let item = reservations.bannerQueue.first {
+            HStack(spacing: 12) {
+                AsyncImage(url: URL(string: item.drama.coverURL)) { phase in
+                    if let image = phase.image {
+                        image.resizable().scaledToFill()
+                    } else {
+                        Color.gray.opacity(0.3)
+                    }
+                }
+                .frame(width: 42, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("预约的新剧已上线").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Text("《\(item.drama.title)》").font(.subheadline.weight(.semibold)).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button("去观看") {
+                    reservations.dismissBanner(item)
+                    model.play(item.drama)
+                }
+                .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                .padding(.horizontal, 14).frame(minHeight: 38)
+                .background(Color(hex: 0xC94426), in: Capsule())
+                Button {
+                    reservations.dismissBanner(item)
+                } label: {
+                    Image(systemName: "xmark").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32).contentShape(Rectangle())
+                }
+                .accessibilityLabel("关闭上线提示")
+            }
+            .padding(12)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+            .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .id(item.token)
+            .task(id: item.token) {
+                try? await Task.sleep(for: .seconds(6))
+                if !Task.isCancelled { reservations.dismissBanner(item) }
+            }
+            .animation(.spring(duration: 0.35), value: reservations.bannerQueue.first?.token)
         }
     }
 
