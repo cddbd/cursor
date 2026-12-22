@@ -1041,11 +1041,11 @@ var wsQuote = AgentWorkspace(projects: [Project(name: "报价")],
                              currentProjectID: nil,
                              channel: pricedChannel)
 wsQuote.currentProjectID = wsQuote.projects[0].id
-let quoteTool = wsQuote.execute(toolCall(
+let quoteToolPriced = wsQuote.execute(toolCall(
     "quote_estimate", #"{"images":2,"videos":1,"avg_video_seconds":10}"#))
-check("tool quote priced", quoteTool.ok
-      && quoteTool.summary.contains("¥4.00")
-      && quoteTool.contentForModel.contains("estimated_amount"))
+check("tool quote priced", quoteToolPriced.ok
+      && quoteToolPriced.summary.contains("¥4.00")
+      && quoteToolPriced.contentForModel.contains("estimated_amount"))
 var wsQuote2 = AgentWorkspace(projects: [Project(name: "报价2")],
                               currentProjectID: nil, channel: migrated)
 wsQuote2.currentProjectID = wsQuote2.projects[0].id
@@ -1355,9 +1355,9 @@ let favTool = ws5.execute(toolCall(
     "set_favorite", #"{"node":"首帧","favorite":false}"#))
 check("tool set_favorite", favTool.ok
       && ws5.projects[0].nodes[0].favorite == false)
-let exportTool = ws5.execute(toolCall("export_project", "{}"))
-check("tool export_project", exportTool.ok
-      && exportTool.packageProjectID == pkgProject.id)
+let exportToolPkg = ws5.execute(toolCall("export_project", "{}"))
+check("tool export_project", exportToolPkg.ok
+      && exportToolPkg.packageProjectID == pkgProject.id)
 let subjectTool = ws5.execute(toolCall(
     "save_to_subject", #"{"node":"首帧"}"#))
 check("tool save_to_subject", subjectTool.ok
