@@ -124,6 +124,9 @@ extension AppStore {
             if let pid = result.batchProjectID, !result.batchNodeIDs.isEmpty {
                 batchGenerate(projectID: pid, nodeIDs: result.batchNodeIDs)
             }
+            if let pid = result.exportProjectID {
+                exportTimeline(projectID: pid)
+            }
             onEvent(.toolFinished(ToolCard(
                 id: call.id, toolName: call.name,
                 label: AgentTools.label(for: call.name),

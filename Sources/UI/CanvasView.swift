@@ -23,6 +23,7 @@ struct CanvasView: View {
     @State private var multiSelect = false
     @State private var selectedIDs: Set<UUID> = []
     @State private var showSubjectLibrary = false
+    @State private var showTimeline = false
 
     private let nodeW: CGFloat = 210
     private let nodeH: CGFloat = 250
@@ -144,6 +145,11 @@ struct CanvasView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button { showTimeline = true } label: {
+                        Label("时间线", systemImage: "timeline.selection")
+                            .font(.subheadline).fontWeight(.semibold)
+                    }
+                    .foregroundColor(Theme.accent)
                     Button { fit(size: viewportSize) } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
@@ -182,6 +188,10 @@ struct CanvasView: View {
             }
             .sheet(isPresented: $showSubjectLibrary) {
                 SubjectLibraryView(projectID: projectID)
+                    .environmentObject(store)
+            }
+            .fullScreenCover(isPresented: $showTimeline) {
+                TimelineView(projectID: projectID)
                     .environmentObject(store)
             }
     }
@@ -661,6 +671,15 @@ struct CanvasView: View {
         } else {
             Button { duplicateNode(node) } label: {
                 Label("复制", systemImage: "doc.on.doc")
+            }
+        }
+        if [.video, .image, .audio, .storyboard, .text, .markdown]
+            .contains(node.kind) {
+            Button {
+                store.addNodeToTimeline(projectID: projectID, nodeID: node.id)
+                showTimeline = true
+            } label: {
+                Label("加入时间线", systemImage: "timeline.selection")
             }
         }
         Button { connectFromID = node.id } label: {

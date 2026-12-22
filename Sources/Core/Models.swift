@@ -158,17 +158,21 @@ struct Project: Identifiable, Codable, Equatable {
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
     var subjects: [SubjectCard] = []   // Phase 2 subject library
+    var timeline: TimelineDoc = .default   // Phase 3 timeline
 
     init(id: UUID = UUID(), name: String, nodes: [CanvasNode] = [],
          connections: [Connection] = [], createdAt: Date = Date(),
-         updatedAt: Date = Date(), subjects: [SubjectCard] = []) {
+         updatedAt: Date = Date(), subjects: [SubjectCard] = [],
+         timeline: TimelineDoc = .default) {
         self.id = id; self.name = name; self.nodes = nodes
         self.connections = connections; self.createdAt = createdAt
         self.updatedAt = updatedAt; self.subjects = subjects
+        self.timeline = timeline
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, nodes, connections, createdAt, updatedAt, subjects
+        case timeline
     }
 
     init(from decoder: Decoder) throws {
@@ -180,6 +184,8 @@ struct Project: Identifiable, Codable, Equatable {
         createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? nil ?? Date()
         updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? nil ?? Date()
         subjects = (try? c.decodeIfPresent([SubjectCard].self, forKey: .subjects)) ?? nil ?? []
+        timeline = (try? c.decodeIfPresent(TimelineDoc.self, forKey: .timeline))
+            ?? nil ?? .default
     }
 
     var coverURL: String? {

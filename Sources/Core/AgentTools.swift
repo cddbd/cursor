@@ -33,6 +33,7 @@ struct ToolExecutionResult {
     var planSteps: [PlanStep]? = nil       // set by plan_update
     var batchProjectID: UUID? = nil        // set by batch_generate
     var batchNodeIDs: [UUID] = []
+    var exportProjectID: UUID? = nil       // set by export_timeline
 }
 
 // MARK: - Tool registry
@@ -43,13 +44,16 @@ enum AgentTools {
                            "generate_image", "generate_video",
                            "plan_update", "create_storyboard", "add_shot",
                            "update_shot", "create_subject", "batch_generate",
+                           "inspect_timeline", "add_to_timeline",
+                           "timeline_rough_cut", "export_timeline",
                            "quote_estimate"]
 
     /// Tools that spend generation quota or destroy work: they need the
     /// confirm gate (plan confirmation authorizes them for that plan;
     /// ad-hoc requests show an inline confirm card first).
     static let gatedNames: Set<String> = ["generate_image", "generate_video",
-                                          "delete_node", "batch_generate"]
+                                          "delete_node", "batch_generate",
+                                          "export_timeline"]
     static func isGated(_ name: String) -> Bool { gatedNames.contains(name) }
 
     static func label(for name: String) -> String {
@@ -69,6 +73,10 @@ enum AgentTools {
         case "update_shot": return "修改镜头"
         case "create_subject": return "新建主体卡"
         case "batch_generate": return "批量生成"
+        case "inspect_timeline": return "查看时间线"
+        case "add_to_timeline": return "加入时间线"
+        case "timeline_rough_cut": return "一键粗剪"
+        case "export_timeline": return "导出成片"
         default: return name
         }
     }
@@ -90,6 +98,10 @@ enum AgentTools {
         case "update_shot": return "pencil.and.list.clipboard"
         case "create_subject": return "person.crop.rectangle.badge.plus"
         case "batch_generate": return "square.stack.3d.up"
+        case "inspect_timeline": return "timeline.selection"
+        case "add_to_timeline": return "plus.rectangle.on.rectangle"
+        case "timeline_rough_cut": return "scissors"
+        case "export_timeline": return "film.stack"
         default: return "wrench.and.screwdriver"
         }
     }
@@ -183,6 +195,20 @@ enum AgentTools {
             tool("batch_generate",
                  "批量生成当前项目里未生成的节点（并发上限 3，画布上看进度）。kind: image 只图 / video 只视频 / audio 只配音 / all 全部可生成节点。",
                  ["kind": str("image / video / audio / all，默认 all")]),
+            tool("inspect_timeline",
+                 "查看当前项目时间线：轨道、片段（标题/起止秒/倍速/转场）、总时长、画幅。剪辑/导出前先看一眼。",
+                 [:]),
+            tool("add_to_timeline",
+                 "把节点加入时间线：视频/图片进主视频轨尾，音频进配音轨尾，分镜脚本节点逐镜展开并带台词字幕。all_shots=true 时把分镜全部镜头（或全部视频节点）按顺序加入。",
+                 ["node": nodeRef,
+                  "all_shots": ["type": "boolean",
+                                "description": "true 时忽略 node，加入全部镜头/视频"] as [String: Any]]),
+            tool("timeline_rough_cut",
+                 "一键粗剪：用分镜镜头（或全部视频节点）重建整条时间线，台词自动变字幕、匹配配音进配音轨。会替换现有时间线。",
+                 [:]),
+            tool("export_timeline",
+                 "把时间线导出成 MP4 成片（异步，进度和分享在时间线页面）。时间线为空时先 timeline_rough_cut。",
+                 [:]),
             tool("quote_estimate",
                  "估算生成成本与耗时（估算值，非实际计费）。不传数量时按当前项目未生成的图片/视频节点数估算。",
                  ["images": int("要生成的图片张数"),
@@ -214,6 +240,14 @@ enum AgentTools {
         guard let v = args[key] as? String else { return nil }
         let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.isEmpty ? nil : t
+    }
+    static func optBool(_ args: [String: Any], _ key: String) -> Bool {
+        if let b = args[key] as? Bool { return b }
+        if let n = args[key] as? NSNumber { return n.boolValue }
+        if let s = args[key] as? String {
+            return ["true", "yes", "1"].contains(s.lowercased())
+        }
+        return false
     }
     static func optInt(_ args: [String: Any], _ key: String) -> Int? {
         if let n = args[key] as? NSNumber { return n.intValue }
@@ -426,14 +460,16 @@ struct AgentWorkspace {
                   created: UUID? = nil, genProject: UUID? = nil,
                   genNode: UUID? = nil, plan: [PlanStep]? = nil,
                   batchProject: UUID? = nil,
-                  batchNodes: [UUID] = []) -> ToolExecutionResult {
+                  batchNodes: [UUID] = [],
+                  exportProject: UUID? = nil) -> ToolExecutionResult {
             var p = payload; p["ok"] = true
             return ToolExecutionResult(
                 callID: call.id, name: call.name, ok: true, summary: summary,
                 contentForModel: AgentTools.jsonString(p),
                 createdProjectID: created, generationProjectID: genProject,
                 generationNodeID: genNode, planSteps: plan,
-                batchProjectID: batchProject, batchNodeIDs: batchNodes)
+                batchProjectID: batchProject, batchNodeIDs: batchNodes,
+                exportProjectID: exportProject)
         }
 
         switch call.name {
@@ -561,6 +597,12 @@ struct AgentWorkspace {
                         projects[i].nodes[ni].shots[si].videoNodeID = nil
                         projects[i].nodes[ni].shots[si].status = "idle"
                     }
+                }
+            }
+            for ti in projects[i].timeline.tracks.indices {
+                for ci in projects[i].timeline.tracks[ti].clips.indices
+                where projects[i].timeline.tracks[ti].clips[ci].nodeID == node.id {
+                    projects[i].timeline.tracks[ti].clips[ci].nodeID = nil
                 }
             }
             projects[i].updatedAt = Date()
@@ -773,6 +815,112 @@ struct AgentWorkspace {
                         ["queued": titles, "count": ids.count,
                          "note": "异步批量生成已触发，不要声称已经生成完成"],
                         batchProject: projects[i].id, batchNodes: ids)
+
+        case "inspect_timeline":
+            let i = try requireCurrent()
+            let doc = projects[i].timeline
+            return done("时间线 \(doc.clipCount) 个片段、总时长 \(String(format: "%.1f", doc.duration)) 秒、画幅 \(doc.aspectRatio)",
+                        ["aspect_ratio": doc.aspectRatio, "fps": doc.fps,
+                         "duration": doc.duration, "clip_count": doc.clipCount,
+                         "tracks": doc.tracks.map { track in
+                             ["name": track.name, "kind": track.kind.rawValue,
+                              "muted": track.muted,
+                              "clips": track.sortedClips.map { clip in
+                                  ["title": clip.title, "start": clip.start,
+                                   "duration": clip.duration,
+                                   "speed": clip.speed,
+                                   "transition": clip.transition,
+                                   "text": String(clip.text.prefix(60)),
+                                   "has_source": clip.sourceURL != nil
+                                       || clip.sourceFile != nil] as [String: Any]
+                              }] as [String: Any]
+                         }])
+
+        case "add_to_timeline":
+            let i = try requireCurrent()
+            if AgentTools.optBool(args, "all_shots") {
+                let before = projects[i].timeline.clipCount
+                let storyboards = projects[i].nodes.filter {
+                    $0.kind == .storyboard && !$0.shots.isEmpty
+                }
+                if !storyboards.isEmpty {
+                    for sb in storyboards {
+                        projects[i].timeline = TimelineFactory
+                            .appendingStoryboard(sb, project: projects[i],
+                                                 to: projects[i].timeline)
+                    }
+                } else {
+                    let videos = projects[i].nodes
+                        .filter { $0.kind == .video }
+                        .sorted { ($0.y, $0.x) < ($1.y, $1.x) }
+                    guard !videos.isEmpty else {
+                        throw AgentTools.ArgError(
+                            message: "没有分镜镜头也没有视频节点，先建分镜或生成视频")
+                    }
+                    for node in videos {
+                        projects[i].timeline = TimelineFactory.appending(
+                            node: node, project: projects[i],
+                            to: projects[i].timeline)
+                    }
+                }
+                projects[i].timeline = TimelineOps.sanitized(projects[i].timeline)
+                projects[i].updatedAt = Date()
+                let added = projects[i].timeline.clipCount - before
+                return done("已把全部镜头加入时间线（新增 \(added) 个片段，总时长 \(String(format: "%.1f", projects[i].timeline.duration)) 秒）",
+                            ["added_clips": added,
+                             "duration": projects[i].timeline.duration])
+            }
+            let node = try resolveNode(
+                try AgentTools.reqString(args, "node"), in: projects[i])
+            let before = projects[i].timeline.clipCount
+            projects[i].timeline = TimelineOps.sanitized(
+                TimelineFactory.appending(node: node, project: projects[i],
+                                          to: projects[i].timeline))
+            let added = projects[i].timeline.clipCount - before
+            guard added > 0 else {
+                throw AgentTools.ArgError(
+                    message: "「\(node.title)」是\(node.kind.label)节点，不能加入时间线（视频/图片/音频/分镜脚本可以）")
+            }
+            projects[i].updatedAt = Date()
+            return done("已把「\(node.title)」加入时间线（新增 \(added) 个片段）",
+                        ["node": node.title, "added_clips": added,
+                         "duration": projects[i].timeline.duration])
+
+        case "timeline_rough_cut":
+            let i = try requireCurrent()
+            let doc = TimelineFactory.roughCut(project: projects[i])
+            guard doc.clipCount > 0 else {
+                throw AgentTools.ArgError(
+                    message: "没有可粗剪的素材：先建分镜脚本或视频节点")
+            }
+            projects[i].timeline = doc
+            projects[i].updatedAt = Date()
+            let subs = TimelineOps.subtitleClips(doc).count
+            return done("一键粗剪完成：\(doc.clipCount) 个片段、\(subs) 条字幕、总时长 \(String(format: "%.1f", doc.duration)) 秒",
+                        ["clip_count": doc.clipCount, "subtitles": subs,
+                         "duration": doc.duration,
+                         "note": "在画布工具栏「时间线」里精剪和导出"])
+
+        case "export_timeline":
+            let i = try requireCurrent()
+            let doc = projects[i].timeline
+            let videoClips = doc.tracks
+                .filter { $0.kind == .video || $0.kind == .image }
+                .flatMap { $0.clips }
+            guard !videoClips.isEmpty else {
+                throw AgentTools.ArgError(
+                    message: "时间线还没有视频片段，先 timeline_rough_cut 一键粗剪")
+            }
+            guard videoClips.contains(where: {
+                $0.sourceURL != nil || $0.sourceFile != nil
+            }) else {
+                throw AgentTools.ArgError(
+                    message: "时间线片段都还没有生成好的素材，先生成视频再导出")
+            }
+            return done("已开始导出成片（\(String(format: "%.1f", doc.duration)) 秒，进度在时间线页面，导完可存相册/分享）",
+                        ["duration": doc.duration, "clip_count": doc.clipCount,
+                         "note": "异步导出已触发，不要声称已经导出完成"],
+                        exportProject: projects[i].id)
 
         default:
             throw AgentTools.ArgError(

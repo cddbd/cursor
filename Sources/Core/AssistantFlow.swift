@@ -85,6 +85,8 @@ enum AssistantFlow {
             "估价", "报价", "要多少token", "要多少 token", "成本估算",
             "分镜表", "主体卡", "主体库", "批量", "拆镜", "加镜头",
             "改镜头", "生成配音", "配音节点",
+            "时间线", "粗剪", "导出成片", "拼片", "拼成片", "剪成片",
+            "加字幕", "生成字幕", "导出视频", "合成视频",
         ]
         if patterns.contains(where: { t.contains($0) }) { return true }
         // "生成「镜头1 首帧」" style with an explicit quoted node title.
@@ -105,6 +107,7 @@ enum AssistantFlow {
     5. 工具报错时看错误信息修正后重试一次；还不行就如实告诉用户。
     6. 用户只是闲聊或聊创意时正常回答，不要乱动工具。
     7. 分镜表用 create_storyboard/add_shot/update_shot；角色/场景/道具设定用 create_subject 建主体卡，提示词里 @主体名 引用；一次生成多个节点用 batch_generate（会弹确认）。
+    8. 时间线/剪辑：inspect_timeline 看轨道片段，add_to_timeline 把节点或全部镜头（all_shots）加入时间线，timeline_rough_cut 一键粗剪（台词自动变字幕），export_timeline 导出 MP4 成片（会弹确认，异步导出，进度在时间线页面）。用户说粗剪/拼片/导出成片时用这些工具真的执行。
     """
 
     /// System prompt for executing a user-confirmed plan via tools.

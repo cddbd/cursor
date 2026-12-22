@@ -639,6 +639,254 @@ check("voice preset api mapping", VoicePreset.apiVoice(for: "女声") == "nova"
       && VoicePreset.apiVoice(for: "默认") == "alloy")
 
 
+// 22. Phase 3 timeline: default tracks, ops, snap, split/trim,
+//     ripple, speed, overlap, SRT/VTT/FCPXML, rough cut, migration.
+var tl = TimelineDoc.default
+check("timeline default tracks", tl.tracks.count == 4
+      && tl.tracks.map { $0.name } == ["主视频", "配音", "背景音乐", "字幕"]
+      && tl.tracks.map { $0.kind } == [.video, .audio, .audio, .subtitle]
+      && tl.duration == 0 && tl.isEmpty)
+check("timeline render sizes", TimelineDoc(aspectRatio: "9:16").renderSize.width == 720
+      && TimelineDoc(aspectRatio: "16:9").renderSize.height == 720
+      && TimelineDoc(aspectRatio: "1:1").renderSize.width == 1080)
+let vTrack = tl.tracks[0].id
+let subTrack = tl.tracks[3].id
+let clipA = TimelineClip(trackID: vTrack, title: "镜头1 视频", start: 0,
+                         duration: 6, sourceURL: "https://example.com/a.mp4")
+let clipB = TimelineClip(trackID: vTrack, title: "镜头2 视频", start: 6,
+                         duration: 4, sourceURL: "https://example.com/b.mp4")
+tl = TimelineOps.addClip(tl, clip: clipB)
+tl = TimelineOps.addClip(tl, clip: clipA)
+check("timeline add sorts + duration", tl.tracks[0].clips.map { $0.title }
+      == ["镜头1 视频", "镜头2 视频"] && tl.duration == 10
+      && TimelineOps.totalDuration(tl) == 10)
+check("timeline clipsAt", TimelineOps.clipsAt(tl, time: 6.5).map { $0.title }
+      == ["镜头2 视频"] && TimelineOps.clipsAt(tl, time: 10).isEmpty)
+// Move with snap: proposed 6.15 snaps onto clipA end (6); end-snap too.
+let movedSnap = TimelineOps.moveClip(tl, clipID: clipB.id, toStart: 6.15)
+check("timeline move snaps to edge",
+      movedSnap.clip(id: clipB.id)?.start == 6)
+let movedFree = TimelineOps.moveClip(tl, clipID: clipB.id, toStart: 20,
+                                     snap: false)
+check("timeline move free", movedFree.clip(id: clipB.id)?.start == 20
+      && movedFree.duration == 24)
+let movedPlayhead = TimelineOps.moveClip(tl, clipID: clipB.id, toStart: 3.1,
+                                         playhead: 3)
+check("timeline move snaps to playhead",
+      movedPlayhead.clip(id: clipB.id)?.start == 3)
+check("timeline move clamps negative",
+      TimelineOps.moveClip(tl, clipID: clipB.id, toStart: -5, snap: false)
+          .clip(id: clipB.id)?.start == 0)
+// Split: trimStart advances by left source span.
+var splitDoc = TimelineOps.updateClip(tl, clipID: clipA.id) {
+    $0.trimStart = 1; $0.speed = 2; $0.fadeIn = 0.5; $0.fadeOut = 0.5
+}
+let splitResult = TimelineOps.splitClip(splitDoc, clipID: clipA.id, at: 2)
+splitDoc = splitResult.doc
+let rightClip = splitResult.rightID.flatMap { splitDoc.clip(id: $0) }
+check("timeline split halves", rightClip?.start == 2
+      && rightClip?.duration == 4
+      && splitDoc.clip(id: clipA.id)?.duration == 2)
+check("timeline split trimStart advances by speed",
+      rightClip?.trimStart == 1 + 2 * 2)
+check("timeline split fades stay outer",
+      splitDoc.clip(id: clipA.id)?.fadeOut == 0 && rightClip?.fadeIn == 0)
+check("timeline split outside no-op",
+      TimelineOps.splitClip(tl, clipID: clipA.id, at: 99).rightID == nil
+      && TimelineOps.splitClip(tl, clipID: clipA.id, at: 0).rightID == nil)
+// Trim leading/trailing.
+let trimmedLead = TimelineOps.trimClip(tl, clipID: clipB.id,
+                                       edge: .leading, delta: 1)
+check("timeline trim leading", trimmedLead.clip(id: clipB.id)?.start == 7
+      && trimmedLead.clip(id: clipB.id)?.duration == 3
+      && trimmedLead.clip(id: clipB.id)?.trimStart == 1)
+let trimmedTrail = TimelineOps.trimClip(tl, clipID: clipB.id,
+                                        edge: .trailing, delta: -1.5)
+check("timeline trim trailing",
+      trimmedTrail.clip(id: clipB.id)?.duration == 2.5)
+check("timeline trim leading bounded by trimStart",
+      TimelineOps.trimClip(tl, clipID: clipB.id, edge: .leading, delta: -3)
+          .clip(id: clipB.id)?.start == 6)
+check("timeline trim min duration",
+      (TimelineOps.trimClip(tl, clipID: clipB.id, edge: .trailing, delta: -99)
+          .clip(id: clipB.id)?.duration ?? 0) >= TimelineOps.minClipDuration)
+// Ripple delete pulls later clips left; plain delete leaves the gap.
+let rippled = TimelineOps.rippleDelete(tl, clipID: clipA.id)
+check("timeline ripple delete", rippled.clipCount == 1
+      && rippled.clip(id: clipB.id)?.start == 0 && rippled.duration == 4)
+check("timeline plain delete keeps gap",
+      TimelineOps.removeClip(tl, clipID: clipA.id)
+          .clip(id: clipB.id)?.start == 6)
+// Speed scales duration, source span constant, clamped 0.25...4.
+let sped = TimelineOps.setSpeed(tl, clipID: clipA.id, speed: 2)
+check("timeline speed 2x halves duration",
+      sped.clip(id: clipA.id)?.duration == 3
+      && sped.clip(id: clipA.id)?.sourceSpan == 6)
+check("timeline speed clamped",
+      TimelineOps.setSpeed(tl, clipID: clipA.id, speed: 99)
+          .clip(id: clipA.id)?.speed == 4
+      && TimelineOps.setSpeed(tl, clipID: clipA.id, speed: 0.01)
+          .clip(id: clipA.id)?.speed == 0.25)
+// Duplicate lands right after the original.
+let dup = TimelineOps.duplicateClip(tl, clipID: clipA.id)
+check("timeline duplicate after original", dup.newID != nil
+      && dup.doc.clip(id: dup.newID!)?.start == 6
+      && dup.doc.clipCount == 3)
+// Overlap detection (touching edges are fine).
+check("timeline no overlap when touching",
+      !TimelineOps.hasOverlap(tl.tracks[0]))
+let overlapped = TimelineOps.moveClip(tl, clipID: clipB.id, toStart: 5,
+                                      snap: false)
+check("timeline overlap detected",
+      TimelineOps.hasOverlap(overlapped.tracks[0])
+      && TimelineOps.overlappingPairs(overlapped.tracks[0]).count == 1
+      && !TimelineOps.validate(overlapped).isEmpty)
+check("timeline validate clean doc", TimelineOps.validate(tl).isEmpty)
+var dirtyDoc = tl
+dirtyDoc.tracks[0].clips[0].start = -2
+dirtyDoc.tracks[0].clips[0].speed = 99
+let cleaned = TimelineOps.sanitized(dirtyDoc)
+check("timeline sanitized clamps",
+      cleaned.tracks[0].clips.allSatisfy { $0.start >= 0 && $0.speed <= 4 }
+      && TimelineOps.validate(cleaned).isEmpty)
+// Subtitles SRT/VTT round-trip.
+var subDoc = tl
+subDoc = TimelineOps.addClip(subDoc, clip: TimelineClip(
+    trackID: subTrack, title: "字幕1", start: 0.5, duration: 2.5,
+    text: "给你，水。"))
+subDoc = TimelineOps.addClip(subDoc, clip: TimelineClip(
+    trackID: subTrack, title: "字幕2", start: 6, duration: 3,
+    text: "谢谢你。"))
+let srt = TimelineOps.srtString(subDoc)
+check("srt format", srt.contains("1\n00:00:00,500 --> 00:00:03,000\n给你，水。")
+      && srt.contains("2\n00:00:06,000 --> 00:00:09,000\n谢谢你。"))
+let vtt = TimelineOps.vttString(subDoc)
+check("vtt format", vtt.hasPrefix("WEBVTT")
+      && vtt.contains("00:00:00.500 --> 00:00:03.000"))
+let parsedSubs = TimelineOps.parseSRT(srt, trackID: subTrack)
+check("srt round-trip", parsedSubs.count == 2
+      && parsedSubs[0].start == 0.5 && parsedSubs[0].duration == 2.5
+      && parsedSubs[1].text == "谢谢你。")
+check("srt parse garbage empty",
+      TimelineOps.parseSRT("不是字幕", trackID: subTrack).isEmpty)
+check("srt timestamp hours",
+      TimelineOps.srtTimestamp(3661.25) == "01:01:01,250")
+// FCPXML carries clip names, assets, rational times.
+let fcpxml = TimelineOps.fcpxmlString(subDoc, projectName: "最后一瓶水")
+check("fcpxml structure", fcpxml.contains("<fcpxml version=\"1.10\">")
+      && fcpxml.contains("镜头1 视频") && fcpxml.contains("镜头2 视频")
+      && fcpxml.contains("https://example.com/a.mp4")
+      && fcpxml.contains("给你，水。")
+      && fcpxml.contains("duration=\"300/30s\""))
+check("fcpxml escapes xml",
+      TimelineOps.fcpxmlString(subDoc, projectName: "a<b>&\"c\"")
+          .contains("a&lt;b&gt;&amp;&quot;c&quot;"))
+// Rough cut from storyboard: shots + dialogue subtitles + audio match.
+let shotVid = CanvasNode(kind: .video, title: "镜头1 视频", prompt: "推近",
+                         x: 300, y: 60, duration: 6,
+                         resultURL: "https://example.com/v1.mp4")
+let shotAudio = CanvasNode(kind: .audio, title: "镜头1 配音",
+                           prompt: "给你，水。", x: 820, y: 60,
+                           audioFile: "a1.caf")
+let sbForCut = CanvasNode(kind: .storyboard, title: "分镜脚本", x: 40, y: 60,
+                          shots: [
+                            Shot(no: 1, visual: "找水", dialogue: "给你，水。",
+                                 duration: 6, videoNodeID: shotVid.id),
+                            Shot(no: 2, visual: "递水", dialogue: "谢谢",
+                                 duration: 4),
+                          ])
+let cutProject = Project(name: "粗剪片",
+                         nodes: [sbForCut, shotVid, shotAudio])
+let rough = TimelineFactory.roughCut(project: cutProject)
+check("rough cut video clips sequential",
+      rough.tracks[0].clips.count == 2
+      && rough.tracks[0].clips[0].start == 0
+      && rough.tracks[0].clips[1].start == 6
+      && rough.duration == 10)
+check("rough cut dialogue subtitles",
+      TimelineOps.subtitleClips(rough).map { $0.text } == ["给你，水。", "谢谢"]
+      && TimelineOps.subtitleClips(rough)[1].start == 6)
+check("rough cut matched audio on voice track",
+      rough.tracks[1].clips.count == 1
+      && rough.tracks[1].clips[0].sourceFile == "a1.caf"
+      && rough.tracks[1].clips[0].start == 0)
+check("rough cut placeholder keeps timing",
+      rough.tracks[0].clips[1].sourceURL == nil
+      && rough.tracks[0].clips[1].duration == 4)
+// Rough cut without storyboard: video nodes in canvas order.
+let looseProject = Project(name: "散片", nodes: [
+    CanvasNode(kind: .video, title: "下", prompt: "p", x: 40, y: 600,
+               duration: 5, resultURL: "https://example.com/2.mp4"),
+    CanvasNode(kind: .video, title: "上", prompt: "p", x: 40, y: 60,
+               duration: 5, resultURL: "https://example.com/1.mp4"),
+])
+let looseCut = TimelineFactory.roughCut(project: looseProject)
+check("rough cut loose videos ordered",
+      looseCut.tracks[0].clips.map { $0.title } == ["上", "下"])
+// Append single nodes: image still 3s, audio estimate, subject rejected.
+var appendDoc = TimelineDoc.default
+let imgNode = CanvasNode(kind: .image, title: "首帧", prompt: "p",
+                         x: 40, y: 60, resultURL: "https://example.com/i.jpg")
+appendDoc = TimelineFactory.appending(node: imgNode, project: looseProject,
+                                      to: appendDoc)
+check("append image still 3s", appendDoc.tracks[0].clips.count == 1
+      && appendDoc.tracks[0].clips[0].duration == 3)
+let subjectNode2 = CanvasNode(kind: .subject, title: "少年", x: 0, y: 0)
+check("append subject rejected",
+      TimelineFactory.appending(node: subjectNode2, project: looseProject,
+                                to: appendDoc).clipCount == appendDoc.clipCount)
+check("speech duration estimate",
+      TimelineFactory.estimateSpeechDuration("") == 3
+      && TimelineFactory.estimateSpeechDuration("给你，水。") >= 1.5)
+// Dialogue subtitles retimed onto existing video clips.
+let retimed = TimelineFactory.subtitlesFromDialogue(
+    project: cutProject, doc: rough)
+check("subtitles from dialogue retimed",
+      TimelineOps.subtitleClips(retimed).count == 2
+      && TimelineOps.subtitleClips(retimed)[0].duration == 6)
+// Timeline persists inside Project; old JSON without timeline decodes.
+var projWithTimeline = cutProject
+projWithTimeline.timeline = rough
+if let data = try? enc.encode([projWithTimeline]),
+   let back = try? dec.decode([Project].self, from: data), let p = back.first {
+    check("timeline project round-trip", p.timeline == rough)
+} else {
+    check("timeline project round-trip", false)
+}
+if let data = legacyJSON.data(using: .utf8),
+   let back = try? dec.decode([Project].self, from: data), let p = back.first {
+    check("migration timeline defaults", p.timeline.tracks.count == 4
+          && p.timeline.clipCount == 0 && p.timeline.aspectRatio == "9:16")
+} else {
+    check("migration timeline decode", false)
+}
+// Agent timeline tools end-to-end.
+var ws3 = AgentWorkspace(projects: [cutProject],
+                         currentProjectID: cutProject.id)
+let inspectTl = ws3.execute(toolCall("inspect_timeline", "{}"))
+check("tool inspect_timeline", inspectTl.ok
+      && inspectTl.contentForModel.contains("主视频"))
+let roughTool = ws3.execute(toolCall("timeline_rough_cut", "{}"))
+check("tool timeline_rough_cut", roughTool.ok
+      && ws3.projects[0].timeline.clipCount == rough.clipCount)
+let addTool = ws3.execute(toolCall("add_to_timeline",
+    #"{"node":"镜头1 视频"}"#))
+check("tool add_to_timeline node", addTool.ok
+      && ws3.projects[0].timeline.tracks[0].clips.count == 3)
+check("tool add_to_timeline all_shots",
+      ws3.execute(toolCall("add_to_timeline", #"{"all_shots":true}"#)).ok)
+let exportTool = ws3.execute(toolCall("export_timeline", "{}"))
+check("tool export_timeline triggers", exportTool.ok
+      && exportTool.exportProjectID == cutProject.id)
+check("tool export_timeline gated", AgentTools.isGated("export_timeline"))
+var wsEmpty = AgentWorkspace(projects: [Project(name: "空")],
+                             currentProjectID: nil)
+wsEmpty.currentProjectID = wsEmpty.projects[0].id
+check("tool export empty timeline fails",
+      !wsEmpty.execute(toolCall("export_timeline", "{}")).ok)
+check("route timeline", AssistantFlow.isToolRequest("把镜头拼片粗剪一下"))
+check("route export film", AssistantFlow.isToolRequest("导出成片"))
+
 if failures > 0 {
     print("SELF-TESTS FAILED: \(failures)")
     exit(1)

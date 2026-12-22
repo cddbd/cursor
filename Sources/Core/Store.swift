@@ -50,6 +50,20 @@ enum CrashReporter {
     static func clear() { try? FileManager.default.removeItem(at: fileURL) }
 }
 
+/// Timeline export lifecycle, rendered by TimelineView + chat cards.
+/// The export itself runs in TimelineExport.swift.
+enum ExportState: Equatable {
+    case idle
+    case running(progress: Double)          // 0...1
+    case done(url: URL, warnings: [String])
+    case failed(message: String)
+
+    var isRunning: Bool {
+        if case .running = self { return true }
+        return false
+    }
+}
+
 // MARK: - App store
 @MainActor
 final class AppStore: ObservableObject {
@@ -75,6 +89,11 @@ final class AppStore: ObservableObject {
     /// 助手建完分镜后请求画布把镜头对准新节点（跨 Tab 共享状态）
     @Published var canvasFocusIDs: [UUID] = []
     @Published var canvasFocusToken = 0
+    /// 时间线导出状态（TimelineView 进度条 / 完成分享）。
+    @Published var exportState: ExportState = .idle
+    @Published var exportProjectID: UUID? = nil
+    var exportTask: Task<Void, Never>? = nil
+    var activeExporter: TimelineExporter? = nil
     func requestCanvasFocus(ids: [UUID]) {
         canvasFocusIDs = ids
         canvasFocusToken += 1
@@ -171,6 +190,21 @@ final class AppStore: ObservableObject {
                         }
                     }
                 }
+                // Phase 3 迁移修复：时间线数值清洗，悬空 nodeID 清掉
+                // （片段自带 sourceURL/sourceFile 快照，导出不受影响）。
+                for pi in projects.indices {
+                    var doc = TimelineOps.sanitized(projects[pi].timeline)
+                    let nodeIDs = Set(projects[pi].nodes.map { $0.id })
+                    for ti in doc.tracks.indices {
+                        for ci in doc.tracks[ti].clips.indices {
+                            if let nid = doc.tracks[ti].clips[ci].nodeID,
+                               !nodeIDs.contains(nid) {
+                                doc.tracks[ti].clips[ci].nodeID = nil
+                            }
+                        }
+                    }
+                    projects[pi].timeline = doc
+                }
                 currentProjectID = projects.first?.id
                 return
             }
@@ -261,6 +295,19 @@ final class AppStore: ObservableObject {
             guard let f = idMap[c.from], let t = idMap[c.to] else { return nil }
             return Connection(from: f, to: t)
         }
+        // Timeline: fresh track/clip ids, nodeIDs remapped to the copy.
+        copy.timeline.tracks = src.timeline.tracks.map { track in
+            var t = track
+            t.id = UUID()
+            t.clips = track.clips.map { clip in
+                var c = clip
+                c.id = UUID()
+                c.trackID = t.id
+                c.nodeID = clip.nodeID.flatMap { idMap[$0] }
+                return c
+            }
+            return t
+        }
         projects.insert(copy, at: 0); save()
     }
     func deleteProject(id: UUID) {
@@ -347,7 +394,59 @@ final class AppStore: ObservableObject {
                     }
                 }
             }
+            // Timeline clips keep their source snapshot; only the
+            // node link is cleared so nothing points at a ghost.
+            for ti in p.timeline.tracks.indices {
+                for ci in p.timeline.tracks[ti].clips.indices {
+                    if let nid = p.timeline.tracks[ti].clips[ci].nodeID,
+                       ids.contains(nid) {
+                        p.timeline.tracks[ti].clips[ci].nodeID = nil
+                    }
+                }
+            }
         }
+    }
+
+    // MARK: Timeline mutation
+
+    /// Apply a pure TimelineOps transform and persist.
+    func mutateTimeline(projectID: UUID,
+                        _ body: (TimelineDoc) -> TimelineDoc) {
+        mutateProject(id: projectID) { p in
+            p.timeline = TimelineOps.sanitized(body(p.timeline))
+        }
+    }
+
+    /// 加入时间线: video/image -> 主视频轨尾，audio -> 配音轨尾，
+    /// storyboard -> 逐镜展开 + 台词字幕 + 匹配配音。
+    /// Returns false for kinds that cannot be placed (subject/group).
+    @discardableResult
+    func addNodeToTimeline(projectID: UUID, nodeID: UUID) -> Bool {
+        guard let p = project(id: projectID),
+              let node = p.nodes.first(where: { $0.id == nodeID })
+        else { return false }
+        let before = p.timeline.clipCount
+        mutateProject(id: projectID) { proj in
+            proj.timeline = TimelineOps.sanitized(
+                TimelineFactory.appending(node: node, project: proj,
+                                          to: proj.timeline))
+        }
+        return (project(id: projectID)?.timeline.clipCount ?? before) > before
+    }
+
+    /// 一键粗剪: replace the timeline from storyboard / video nodes.
+    func roughCutTimeline(projectID: UUID) {
+        guard let p = project(id: projectID) else { return }
+        let doc = TimelineFactory.roughCut(project: p)
+        mutateProject(id: projectID) { $0.timeline = doc }
+    }
+
+    /// 从台词生成字幕 (dialogue timing; whisper transcription is Phase 7).
+    func subtitlesFromDialogue(projectID: UUID) {
+        guard let p = project(id: projectID) else { return }
+        let doc = TimelineFactory.subtitlesFromDialogue(
+            project: p, doc: p.timeline)
+        mutateProject(id: projectID) { $0.timeline = doc }
     }
 
     /// Reference image URL coming from a connected upstream image node, if any.

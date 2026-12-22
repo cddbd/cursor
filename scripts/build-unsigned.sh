@@ -16,7 +16,7 @@ if ! /usr/bin/python3 -c 'import sys; v=lambda s: tuple(int(x) for x in s.split(
     exit 1
 fi
 printf 'Running canvas self-tests...\n'
-if ! { xcrun swiftc -o /tmp/beeftv-selftests Sources/Core/NodeExtras.swift Sources/Core/Models.swift Sources/Core/CanvasMath.swift Sources/Core/AssistantFlow.swift Sources/Core/AgentTools.swift Tests/main.swift && /tmp/beeftv-selftests; } > build/selftests.log 2>&1; then
+if ! { xcrun swiftc -o /tmp/beeftv-selftests Sources/Core/NodeExtras.swift Sources/Core/Models.swift Sources/Core/Timeline.swift Sources/Core/CanvasMath.swift Sources/Core/AssistantFlow.swift Sources/Core/AgentTools.swift Tests/main.swift && /tmp/beeftv-selftests; } > build/selftests.log 2>&1; then
     cat build/selftests.log
     grep -E "error:|FAIL" build/selftests.log | head -30 | while IFS= read -r line; do
         printf '::error::%s\n' "$(printf '%s' "$line" | sed 's/%/%25/g')"
