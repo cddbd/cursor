@@ -63,6 +63,8 @@ struct PlayerScreen: View {
     @State private var initialFavorite: Bool?
     @State private var initialLiked: Bool?
     @State private var likeBurst = false
+    /// Double-tap hearts floating at the tap point.
+    @State private var tapHearts: [TapHeart] = []
     private var touchLocked: Bool { orientationBeforeTouchLock != nil }
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
@@ -310,6 +312,18 @@ struct PlayerScreen: View {
                     .allowsHitTesting(false).transition(.opacity).zIndex(2.5)
                     .accessibilityIdentifier("player.qualityNotice")
             }
+            ForEach(tapHearts) { heart in
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 84, weight: .bold))
+                    .foregroundStyle(Color(hex: 0xFF4D5E))
+                    .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+                    .scaleEffect(heart.grown ? 1 : 0.3)
+                    .opacity(heart.grown ? 0 : 1)
+                    .rotationEffect(.degrees(heart.tilt))
+                    .position(x: heart.point.x * geometry.size.width,
+                              y: heart.point.y * geometry.size.height - (heart.grown ? 90 : 0))
+                    .allowsHitTesting(false).zIndex(2.6)
+            }
             if fullScreenOffered {
                 GeometryReader { full in
                     let pictureHeight = min(full.size.height, full.size.width * session.videoSize.height / session.videoSize.width)
@@ -490,10 +504,26 @@ struct PlayerScreen: View {
         .accessibilityAction(named: "上一集") { session.previous() }
     }
 
-    /// A tap toggles controls and a double tap anywhere pauses or resumes.
+    /// A tap toggles controls; a double tap likes this episode with a heart burst.
     private func videoTapped(at fraction: CGFloat) { cleanScreen.toggle() }
 
-    private func videoDoubleTapped(at fraction: CGFloat) { if session.player != nil { session.toggle() } }
+    private func videoDoubleTapped(at point: CGPoint) {
+        let heart = TapHeart(point: point, tilt: Double.random(in: -14...14))
+        tapHearts.append(heart)
+        withAnimation(.spring(response: 0.55, dampingFraction: 0.72)) {
+            if let index = tapHearts.firstIndex(where: { $0.id == heart.id }) { tapHearts[index].grown = true }
+        }
+        Task {
+            try? await Task.sleep(for: .milliseconds(650))
+            tapHearts.removeAll { $0.id == heart.id }
+        }
+        // Already liked: animation only, never un-like (short-video convention).
+        if account.authenticated, !account.isLiked(episodeID: session.episode.id) {
+            Task { await account.toggleLike(session.detail.drama, episodeID: session.episode.id) }
+        } else if !account.authenticated {
+            session.showNotice("请先登录账号再点赞。")
+        }
+    }
 
     // Hold until 2×, then drag sideways to move the progress: the 2× ends, the time shows in the middle and the jump
     // happens on release. Direct landscape seeks share the same preview and commit on release.
@@ -626,8 +656,7 @@ struct PlayerScreen: View {
     }
 
     private var videoGestureHint: String {
-        let action = session.isPlaying ? "暂停" : "继续播放"
-        return "双击" + action + "，可通过辅助功能操作切换上一集或下一集"
+        "双击点赞本集，可通过辅助功能操作暂停、继续或切换上一集、下一集"
     }
 
     private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(verticalGestureActive)-\(dragging || sliding)-\(playerPanelOpen)-\(usingLevelControl)-\(touchLocked)-\(voiceOver || switchControl)" }
@@ -1541,6 +1570,13 @@ private struct SeekDragBadge: View {
     }
 }
 
+private struct TapHeart: Identifiable {
+    let id = UUID()
+    let point: CGPoint
+    let tilt: Double
+    var grown = false
+}
+
 private struct EpisodePlaceholder: View {
     let number: Int
     let title: String
@@ -1559,7 +1595,7 @@ private struct VideoGestureView: UIViewRepresentable {
     let gestureSettings: PlayerGestureSettings
     /// Where the tap landed across the picture, 0 at the left edge and 1 at the right.
     let tap: (CGFloat) -> Void
-    let doubleTap: (CGFloat) -> Void
+    let doubleTap: (CGPoint) -> Void
     let holdBegan: () -> Void
     let holdEnded: () -> Void
     /// Hold-speed lock state and the swipe-down/up actions while holding.
@@ -1627,7 +1663,11 @@ private struct VideoGestureView: UIViewRepresentable {
             parent.pinched(gesture.scale > 1)
         }
         @objc func tapped(_ gesture: UITapGestureRecognizer) { if let x = fraction(gesture) { parent.tap(x) } }
-        @objc func doubleTapped(_ gesture: UITapGestureRecognizer) { if let x = fraction(gesture) { parent.doubleTap(x) } }
+        @objc func doubleTapped(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view, view.bounds.width > 0, view.bounds.height > 0 else { return }
+            let location = gesture.location(in: view)
+            parent.doubleTap(CGPoint(x: location.x / view.bounds.width, y: location.y / view.bounds.height))
+        }
         private func fraction(_ gesture: UIGestureRecognizer) -> CGFloat? {
             guard let view = gesture.view, view.bounds.width > 0 else { return nil }
             return gesture.location(in: view).x / view.bounds.width
