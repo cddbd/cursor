@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// Pure canvas transform math, shared by the UI and the CI self-tests
 /// (Tests/main.swift). No SwiftUI here on purpose: these functions are
@@ -19,9 +20,9 @@ enum CanvasMath {
     /// Calling this repeatedly with growing translations is drift-free:
     /// the result depends only on start + total translation / scale.
     static func draggedPosition(start: CGPoint, translation: CGSize, scale: Double) -> CGPoint {
-        let s = clampScale(scale)
-        return CGPoint(x: start.x + translation.width / CGFloat(s),
-                       y: start.y + translation.height / CGFloat(s))
+        let s = CGFloat(clampScale(scale))
+        return CGPoint(x: start.x + translation.width / s,
+                       y: start.y + translation.height / s)
     }
 
     /// Screen rect of a node under camera (offset, scale).

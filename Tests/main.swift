@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 // BeefTV canvas self-tests. Compiled and run by scripts/build-unsigned.sh
 // on the macOS build runner BEFORE the IPA build; any failure fails the build.
