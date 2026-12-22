@@ -160,6 +160,15 @@ final class PlayerSession: ObservableObject {
     #endif
     private var prefetchStarted = false
     private var lastPrefetchFailure = Date.distantPast
+    // Stall watchdog: a dead range request (expired/rate-limited CDN URL) leaves
+    // AVPlayer waiting forever with a spinner instead of failing the item, so
+    // frozen playback is detected by position and rebuilt with a fresh address.
+    private var lastAdvancePosition: Double = 0
+    private var lastAdvanceAt = Date()
+    private var preparingSince: Date?
+    private var stallRecoveries = 0
+    private var recoveryResumePosition: Double = 0
+    private var stallWatchTask: Task<Void, Never>?
     private var stopped = false
     private var lastSave = Date.distantPast
     private var resumeAfterGesture = false
@@ -217,6 +226,7 @@ final class PlayerSession: ObservableObject {
 
     func start() {
         stopped = false
+        startStallWatchdog()
         watchToken = WatchTimeTracker.shared.bind()
         setupRemoteCommands()
         if let media = feedHandoff?.take(episodeID: episode.id, quality: app.playbackQuality) {
@@ -276,6 +286,8 @@ final class PlayerSession: ObservableObject {
         let ticket = playID
         let saved = startAt ?? historyStore?.progress(for: seriesID).flatMap { !$0.completed && $0.episodeID == nextEpisode.id ? $0.position : nil } ?? 0
         position = saved; previewPosition = saved
+        if !sameEpisode { stallRecoveries = 0 }
+        lastAdvancePosition = saved; lastAdvanceAt = Date(); preparingSince = Date()
         if !(keepVisibleFrame && sameEpisode) { duration = 0 }
         preparing = true; stage = "正在获取播放地址"; progress = 0; error = nil
         rendered = false; endMessage = nil; holding = false; scrubbing = false; prefetchStarted = false; finished = false
@@ -442,6 +454,78 @@ final class PlayerSession: ObservableObject {
         updateNowPlayingInfo()
     }
 
+    /// Independent of the periodic time observer, which stops firing exactly
+    /// when playback freezes. Ticks once a second for the session's lifetime.
+    private func startStallWatchdog() {
+        guard stallWatchTask == nil else { return }
+        stallWatchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !self.stopped else { return }
+                self.stallWatchdogTick()
+            }
+        }
+    }
+
+    private func stallWatchdogTick() {
+        let now = Date()
+        guard !stopped, desiredAutoPlay, !scrubbing, !resumeAfterGesture, !finished,
+              error == nil, latestSeekTicket == nil, !initialSeekPending,
+              sceneActive || pictureInPicture || app.backgroundPlayback else {
+            lastAdvanceAt = now
+            return
+        }
+        if preparing {
+            if let since = preparingSince, now.timeIntervalSince(since) > 25 {
+                recoverFromStall()
+            }
+            return
+        }
+        preparingSince = nil
+        guard let qp = queuePlayer, let item = activeItem, qp.currentItem === item else {
+            lastAdvanceAt = now
+            return
+        }
+        let seconds = item.currentTime().seconds
+        let pos = seconds.isFinite ? max(0, seconds) : position
+        if pos > lastAdvancePosition + 0.25 {
+            lastAdvancePosition = pos
+            lastAdvanceAt = now
+            // Played well past the recovery point: the address is healthy again.
+            if stallRecoveries > 0, pos > recoveryResumePosition + 10 { stallRecoveries = 0 }
+            return
+        }
+        if pos < lastAdvancePosition - 1 { lastAdvancePosition = pos }
+        guard qp.timeControlStatus != .paused else { lastAdvanceAt = now; return }
+        if now.timeIntervalSince(lastAdvanceAt) > 8 {
+            recoverFromStall()
+        }
+    }
+
+    /// Rebuilds the current episode from a fresh playback address at the frozen
+    /// position -- the same thing leaving and re-entering does, without the
+    /// viewer having to. Speed and speed-lock survive via playbackRate.
+    private func recoverFromStall() {
+        guard !stopped, error == nil else { return }
+        // While preparing, activeItem may still be the previous episode; the
+        // saved position already belongs to the target episode.
+        let seconds = preparing ? position : (activeItem?.currentTime().seconds ?? position)
+        let resume = seconds.isFinite ? max(0, seconds) : position
+        guard stallRecoveries < 3 else {
+            desiredAutoPlay = false
+            buffering = false; seamlessTransition = false; preparing = false
+            error = "播放多次中断，请重试或选择其他集。"
+            return
+        }
+        stallRecoveries += 1
+        recoveryResumePosition = resume
+        lastAdvancePosition = resume
+        lastAdvanceAt = Date()
+        preparingSince = nil
+        showNotice("播放卡住，正在自动恢复")
+        load(index: index, startAt: resume, autoPlay: true, seamless: true)
+    }
+
     func setSceneActive(_ active: Bool) {
         sceneActive = active
         if !active { cancelSpeedPreview() }
@@ -477,7 +561,9 @@ final class PlayerSession: ObservableObject {
         desiredAutoPlay = autoPlay
         qp.automaticallyWaitsToMinimizeStalling = true
         qp.actionAtItemEnd = .pause
-        preparing = false; buffering = autoPlay
+        preparing = false; buffering = autoPlay; preparingSince = nil
+        lastAdvancePosition = startAt; lastAdvanceAt = Date()
+        if autoPlay { newStream?.resume() }
         let currentTime = item.currentTime().seconds
         // Keep the decoded frame and buffered media when both screens resume the same position.
         initialSeekPending = reusedPlayer == nil ? startAt > 0.01 : !currentTime.isFinite || abs(startAt - currentTime) > 0.25
@@ -523,6 +609,10 @@ final class PlayerSession: ObservableObject {
                     guard let self, self.playID == ticket else { return }
                     defer { self.refreshWatchTime() }
                     if status == .failed {
+                        if self.desiredAutoPlay, self.downloadedDefinition == nil, self.stallRecoveries < 3 {
+                            self.recoverFromStall()
+                            return
+                        }
                         self.seamlessTransition = false
                         self.error = "视频播放失败，请重试或选择其他集。"
                         self.buffering = false; self.isPlaying = false
@@ -552,6 +642,10 @@ final class PlayerSession: ObservableObject {
             NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.playID == ticket else { return }
+                    if self.desiredAutoPlay, self.downloadedDefinition == nil, self.stallRecoveries < 3 {
+                        self.recoverFromStall()
+                        return
+                    }
                     self.seamlessTransition = false
                     self.error = "视频播放中断，请重试或选择其他集。"
                     self.pause()
@@ -744,7 +838,7 @@ final class PlayerSession: ObservableObject {
         endMessage = nil; player.playImmediately(atRate: playbackRate)
         refreshWatchTime()
     }
-    func retry() { load(index: index, startAt: finished ? 0 : position, autoPlay: true, seamless: false) }
+    func retry() { stallRecoveries = 0; load(index: index, startAt: finished ? 0 : position, autoPlay: true, seamless: false) }
     func suspend() {
         // AVQueuePlayer may advance before the observation arrives on the main actor.
         // Take ownership before discarding any pending preload.
@@ -825,6 +919,8 @@ final class PlayerSession: ObservableObject {
         previewPosition = 0
         preparing = false; buffering = !nextItem.isPlaybackLikelyToKeepUp; error = nil
         rendered = false; endMessage = nil; holding = false; scrubbing = false; prefetchStarted = false; finished = false
+        stallRecoveries = 0; lastAdvancePosition = 0; lastAdvanceAt = Date(); preparingSince = nil
+        stream?.resume()
         desiredAutoPlay = desiredAutoPlay && app.autoNext && !sleepTimer.blocksAutoAdvance
         let size = nextItem.presentationSize
         if size.width > 0, size.height > 0 { videoSize = size }
@@ -1167,6 +1263,7 @@ final class PlayerSession: ObservableObject {
         let closingProgress = LibraryEntry(drama: detail.drama, episodeID: episode.id, episodeIndex: episode.index,
                                            position: finished ? 0 : currentPlaybackPosition, updatedAt: Date(), completed: finished)
         stopped = true; onSlide = nil; resumeAfterGesture = false
+        stallWatchTask?.cancel(); stallWatchTask = nil
         sleepTimer.stop()
         teardownRemoteCommands()
         requestTask?.cancel(); requestTask = nil

@@ -146,6 +146,11 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         guard let http = response as? HTTPURLResponse, let address = http.url, Self.allowedAfterRedirect(address) else {
             failure = MediaError.unavailable; completionHandler(.cancel); return
         }
+        // Rate limiting clears on its own; retrying with backoff (and a mirror
+        // when available) beats declaring the rendition permanently dead.
+        if http.statusCode == 429 {
+            failure = MediaError.temporaryCDNFailure; completionHandler(.cancel); return
+        }
         if http.value(forHTTPHeaderField: "Retry-After") != nil || (400..<500).contains(http.statusCode) {
             failure = MediaError.unavailable; completionHandler(.cancel); return
         }
