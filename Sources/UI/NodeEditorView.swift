@@ -522,7 +522,6 @@ struct NodeEditorView: View {
         }
     }
 
-    @ViewBuilder
     private func groupMembers() -> [CanvasNode] {
         (project?.nodes ?? []).filter { $0.groupID == nodeID }
     }

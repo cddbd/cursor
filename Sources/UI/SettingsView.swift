@@ -344,7 +344,7 @@ struct ChannelEditorView: View {
                                     .keyboardType(.decimalPad)
                                     .frame(maxWidth: 110)
                                 TextField("币种", text: $price.currency)
-                                    .autocapitalization(.characters)
+                                    .autocapitalization(.allCharacters)
                                     .autocorrectionDisabled()
                                     .frame(maxWidth: 70)
                                 Picker("计价", selection: $price.per) {
