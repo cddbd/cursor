@@ -159,6 +159,18 @@ final class AppStore: ObservableObject {
     /// adopt; RootView switches to the assistant tab, AssistantView
     /// consumes and clears it.
     @Published var pendingAssistantInput: String? = nil
+    /// 2.0.2 assistant composer 画幅 (persisted; flows into plan,
+    /// nodes, batch and timeline default). Sanitized on set.
+    @Published var composerAspect: String = "9:16" {
+        didSet {
+            let v = ParamCompat.sanitizeAspect(composerAspect)
+            if v != composerAspect { composerAspect = v; return }
+            UserDefaults.standard.set(v, forKey: "composerAspect")
+        }
+    }
+    /// Reference image files attached in the assistant composer for
+    /// the current conversation; agent workspace挂到新建节点上.
+    var agentReferenceFiles: [String] = []
     /// 导入同款画布 / 应用工作流 from a tab without a navigation
     /// path: RootView opens this project's canvas and clears it.
     @Published var pendingOpenProjectID: UUID? = nil
@@ -307,6 +319,8 @@ final class AppStore: ObservableObject {
         activeSkillID = savedSkill.flatMap {
             knownIDs.contains($0) ? $0 : nil
         }
+        composerAspect = ParamCompat.sanitizeAspect(
+            d.string(forKey: "composerAspect") ?? "9:16")
         load()
     }
 
@@ -449,9 +463,13 @@ final class AppStore: ObservableObject {
 
     // MARK: Project CRUD
     @discardableResult
-    func addProject(name: String) -> Project {
+    func addProject(name: String, aspect: String? = nil) -> Project {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let p = Project(name: trimmed.isEmpty ? "未命名项目" : trimmed)
+        let ratio = ParamCompat.sanitizeAspect(aspect ?? composerAspect)
+        var timeline = TimelineDoc.default
+        timeline.aspectRatio = ratio
+        let p = Project(name: trimmed.isEmpty ? "未命名项目" : trimmed,
+                        timeline: timeline, aspectRatio: ratio)
         projects.insert(p, at: 0)
         currentProjectID = p.id
         save()
@@ -774,5 +792,83 @@ final class AppStore: ObservableObject {
     var api: APIClient {
         APIClient(baseURL: baseURL, apiKey: apiKey,
                   protocolKind: activeChannel?.protocolKind ?? "openai")
+    }
+}
+
+extension AppStore {
+    /// Persist one composer attachment image into Documents/refs.
+    /// Returns the filename, or nil when the write failed.
+    func saveAttachment(_ data: Data) -> String? {
+        let name = "attach-\(UUID().uuidString.prefix(8)).jpg"
+        do {
+            try data.write(to: refsDir.appendingPathComponent(name),
+                           options: [.atomic])
+            return name
+        } catch { return nil }
+    }
+
+    func attachmentData(_ file: String) -> Data? {
+        try? Data(contentsOf: refsDir.appendingPathComponent(file))
+    }
+
+    /// Apply composer 画幅 + reference images to a built project
+    /// (2.0.2): project/timeline/node aspect set to the chosen ratio;
+    /// reference images become a 「参考主体」 subject card (+ canvas
+    /// subject node) and every image/video node gets the first image
+    /// as referenceFile plus an @参考主体 prompt ref, so generation
+    /// requests carry them. Idempotent — safe after tool builds that
+    /// already attached them.
+    func applyComposerContext(projectID: UUID, ratio: String,
+                              referenceFiles: [String]) {
+        let ratio = ParamCompat.sanitizeAspect(ratio)
+        mutateProject(id: projectID) { proj in
+            proj.aspectRatio = ratio
+            proj.timeline.aspectRatio = ratio
+            var subjectID: UUID? = nil
+            if !referenceFiles.isEmpty {
+                if let i = proj.subjects.firstIndex(
+                    where: { $0.name == "参考主体" }) {
+                    for f in referenceFiles
+                    where !proj.subjects[i].refFiles.contains(f)
+                        && proj.subjects[i].refFiles.count
+                            < SubjectCard.maxRefFiles {
+                        proj.subjects[i].refFiles.append(f)
+                    }
+                    subjectID = proj.subjects[i].id
+                } else {
+                    let card = SubjectCard(
+                        name: "参考主体", kind: "道具",
+                        desc: "用户在助手对话中添加的参考图（产品/人物/场景），生成时外观、颜色与构图保持一致",
+                        refFiles: Array(referenceFiles
+                            .prefix(SubjectCard.maxRefFiles)))
+                    proj.subjects.append(card)
+                    subjectID = card.id
+                }
+                if let subjectID,
+                   !proj.nodes.contains(where: {
+                       $0.kind == .subject && $0.subjectID == subjectID
+                   }) {
+                    proj.nodes.append(CanvasNode(
+                        kind: .subject, title: "参考主体",
+                        prompt: "助手对话添加的参考图",
+                        x: 40, y: -260, aspectRatio: ratio,
+                        subjectID: subjectID))
+                }
+            }
+            for i in proj.nodes.indices
+            where proj.nodes[i].kind == .image
+                || proj.nodes[i].kind == .video {
+                proj.nodes[i].aspectRatio = ratio
+                if let first = referenceFiles.first {
+                    if proj.nodes[i].referenceFile == nil {
+                        proj.nodes[i].referenceFile = first
+                    }
+                    if !proj.nodes[i].prompt.contains("@参考主体") {
+                        proj.nodes[i].prompt += " @参考主体"
+                    }
+                }
+            }
+        }
+        save()
     }
 }

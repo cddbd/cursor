@@ -106,6 +106,8 @@ extension AppStore {
                 summary: "执行中…", status: "running")))
             var workspace = AgentWorkspace(projects: projects,
                                            currentProjectID: currentProjectID,
+                                           defaultAspect: composerAspect,
+                                           referenceFiles: agentReferenceFiles,
                                            channel: activeChannel,
                                            skills: allSkills,
                                            workflows: allWorkflows,

@@ -1958,6 +1958,106 @@ check("tool definitions phase7",
       && AgentTools.definitions().count == AgentTools.allNames.count)
 
 
+
+// 2.0.2 composer ratio picker + image attachments.
+check("composer ratios set",
+      ParamCompat.composerRatios.map { $0.value }
+          == ["9:16", "16:9", "1:1", "3:4", "4:3", "21:9"]
+      && ParamCompat.composerRatios.allSatisfy {
+          ParamCompat.aspectOptions.contains($0.value)
+              && !$0.label.isEmpty })
+check("aspect display labels",
+      ParamCompat.aspectDisplay("9:16") == "9:16 竖屏"
+      && ParamCompat.aspectDisplay("16:9") == "16:9 横屏"
+      && ParamCompat.aspectDisplay("21:9") == "21:9 电影"
+      && ParamCompat.aspectDisplay("bogus") == "9:16 竖屏")
+for (value, _) in ParamCompat.composerRatios {
+    let size = ParamCompat.sizeString(imageSize: "2K", aspect: value)
+    let dims = size.split(separator: "x").compactMap { Double($0) }
+    let parts = value.split(separator: ":").compactMap { Double($0) }
+    check("ratio size mapping \(value)",
+          dims.count == 2 && parts.count == 2
+              && abs(dims[0] / dims[1] - parts[0] / parts[1]) < 0.02)
+}
+check("timeline render 21:9",
+      TimelineDoc(aspectRatio: "21:9").renderSize.width == 1280
+      && TimelineDoc(aspectRatio: "16:9").renderSize.height == 720)
+
+var attach = AttachmentState()
+check("attachment add+dedupe",
+      attach.add(["a.jpg", "b.jpg", "a.jpg", ""]) == 2
+      && attach.count == 2)
+check("attachment cap 8",
+      attach.add((1...10).map { "f\($0).jpg" }) == 6
+      && attach.isFull && attach.count == AttachmentState.maxCount)
+attach.remove("a.jpg")
+check("attachment remove", attach.count == 7
+      && !attach.files.contains("a.jpg"))
+attach.clear()
+check("attachment clear", attach.count == 0 && !attach.isFull)
+
+let outgoing202 = AssistantFlow.outgoingText(
+    "拍耳机广告", styles: ["电影感"], ratio: "16:9", attachmentCount: 2)
+check("outgoing includes ratio+attachments",
+      outgoing202.contains("画幅要求：16:9 横屏")
+      && outgoing202.contains("参考图：已附 2 张")
+      && outgoing202.contains("风格要求：电影感"))
+let exec202 = AssistantFlow.executionPrompt(
+    plan: "【方案】广告", conversation: [], styles: [],
+    ratio: "1:1", attachmentCount: 1)
+check("execution prompt ratio+attachments",
+      exec202.contains("画幅要求：1:1 方形")
+      && exec202.contains("aspect_ratio 都填 1:1")
+      && exec202.contains("1 张参考图"))
+let conv202 = AssistantFlow.conversionPrompt(
+    plan: "【方案】广告", conversation: [], styles: [],
+    ratio: "21:9", attachmentCount: 3)
+check("conversion prompt ratio+attachments",
+      conv202.contains("画幅要求：21:9 电影")
+      && conv202.contains("3 张参考图"))
+let vision = AssistantFlow.visionContent(
+    text: "看图", imageDataURLs: ["data:image/jpeg;base64,AAA", ""])
+check("vision content parts",
+      vision.count == 2
+      && (vision[0]["type"] as? String) == "text"
+      && (vision[1]["type"] as? String) == "image_url"
+      && ((vision[1]["image_url"] as? [String: Any])?["url"] as? String)
+          == "data:image/jpeg;base64,AAA")
+
+var ws202 = AgentWorkspace(projects: [], currentProjectID: nil,
+                           defaultAspect: "16:9",
+                           referenceFiles: ["attach-1.jpg", "attach-2.jpg"])
+check("workspace create_project ratio+refs",
+      ws202.execute(toolCall("create_project",
+                            #"{"name":"广告片"}"#)).ok
+      && ws202.projects[0].aspectRatio == "16:9"
+      && ws202.projects[0].timeline.aspectRatio == "16:9"
+      && ws202.projects[0].subjects.first?.name == "参考主体"
+      && ws202.projects[0].subjects.first?.refFiles.count == 2)
+check("workspace create_node inherits ratio+ref",
+      ws202.execute(toolCall("create_node",
+          #"{"kind":"image","title":"镜头1 首帧","prompt":"耳机特写"}"#)).ok
+      && ws202.projects[0].nodes[0].aspectRatio == "16:9"
+      && ws202.projects[0].nodes[0].referenceFile == "attach-1.jpg"
+      && ws202.projects[0].nodes[0].prompt.contains("@参考主体"))
+check("workspace explicit aspect overrides",
+      ws202.execute(toolCall("create_node",
+          #"{"kind":"video","title":"镜头1 视频","prompt":"推近","aspect_ratio":"1:1"}"#)).ok
+      && ws202.projects[0].nodes[1].aspectRatio == "1:1")
+check("validAspect fallback",
+      (try? AgentTools.validAspect(nil, fallback: "3:4")) == "3:4")
+
+let proj202 = Project(name: "比例片", aspectRatio: "21:9")
+let proj202Data = try! JSONEncoder().encode([proj202])
+let proj202Back = try! JSONDecoder().decode(
+    [Project].self, from: proj202Data)
+check("project aspect persistence",
+      proj202Back.first?.aspectRatio == "21:9")
+let oldProjJSON = #"{"id":"\#(UUID().uuidString)","name":"旧片"}"#
+let oldProj = try! JSONDecoder().decode(
+    Project.self, from: Data(oldProjJSON.utf8))
+check("old project aspect defaults", oldProj.aspectRatio == "9:16")
+
 if failures > 0 {
     print("SELF-TESTS FAILED: \(failures)")
     exit(1)

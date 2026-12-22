@@ -1148,7 +1148,8 @@ struct CanvasView: View {
         case .subject: title = "新主体"
         default: title = "新\(kind.label)节点"
         }
-        var node = CanvasNode(kind: kind, title: title, x: cx, y: cy)
+        var node = CanvasNode(kind: kind, title: title, x: cx, y: cy,
+                              aspectRatio: project?.aspectRatio ?? store.composerAspect)
         if kind == .director {
             let scene = DirectorScene.make(template: "客厅",
                                            characterNames: [])

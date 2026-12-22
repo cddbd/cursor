@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 
 struct PresetPrompt: Identifiable {
     var id: String { title }
@@ -9,26 +10,27 @@ struct PresetPrompt: Identifiable {
 }
 
 enum AssistantPresets {
-    static let styles = ["竖屏9:16", "电影感", "动漫风", "写实摄影", "霓虹赛博"]
+    // 画幅 is its own picker (2.0.2), no longer a style chip.
+    static let styles = ["电影感", "动漫风", "写实摄影", "霓虹赛博"]
     static let all: [PresetPrompt] = [
         PresetPrompt(title: "末日生存短剧", subtitle: "《最后一瓶水》· 钩子开场",
             icon: "drop.fill",
-            prompt: "做一部末日生存题材竖屏短剧《最后一瓶水》：开场3秒强钩子——少年在废墟里找到最后一瓶水，身后传来陌生人的脚步声。共6个镜头，讲清他从独占、犹豫到把水分给陌生人小女孩的转变，结尾留一个反转：小女孩从包里拿出另一瓶水。画面写实电影感，带环境声和少量对白。"),
+            prompt: "做一部末日生存题材短剧《最后一瓶水》：开场3秒强钩子——少年在废墟里找到最后一瓶水，身后传来陌生人的脚步声。共6个镜头，讲清他从独占、犹豫到把水分给陌生人小女孩的转变，结尾留一个反转：小女孩从包里拿出另一瓶水。画面写实电影感，带环境声和少量对白。"),
         PresetPrompt(title: "都市逆袭短剧", subtitle: "被看不起的人当场翻盘",
             icon: "building.2.fill",
-            prompt: "做一部都市逆袭竖屏短剧：开场女主在公司年会被当众羞辱、被迫离职，3秒内亮出冲突；随后她亮出隐藏身份——新任大股东，逐个打脸。共6个镜头，节奏快、对白犀利、每镜头一个爽点，结尾她走进董事长办公室，留悬念。"),
+            prompt: "做一部都市逆袭短剧：开场女主在公司年会被当众羞辱、被迫离职，3秒内亮出冲突；随后她亮出隐藏身份——新任大股东，逐个打脸。共6个镜头，节奏快、对白犀利、每镜头一个爽点，结尾她走进董事长办公室，留悬念。"),
         PresetPrompt(title: "古风仙侠短剧", subtitle: "师徒重逢 · 前世今生",
             icon: "moon.stars.fill",
-            prompt: "做一部古风仙侠竖屏短剧：白衣剑仙在桃花林中遇见与亡故师父容貌相同的少女，开场即认错人引发冲突；6个镜头推进试探、救人、发现她颈间与师父相同的玉佩，结尾她开口说出只有师父知道的称呼。画面唯美，云雾、落花、剑光，带古琴氛围声。"),
+            prompt: "做一部古风仙侠短剧：白衣剑仙在桃花林中遇见与亡故师父容貌相同的少女，开场即认错人引发冲突；6个镜头推进试探、救人、发现她颈间与师父相同的玉佩，结尾她开口说出只有师父知道的称呼。画面唯美，云雾、落花、剑光，带古琴氛围声。"),
         PresetPrompt(title: "悬疑反转短剧", subtitle: "每镜一个线索",
             icon: "magnifyingglass",
-            prompt: "做一部悬疑反转竖屏短剧：深夜便利店，店员发现监控里多出一个不存在的客人。共6个镜头，每镜头埋一个线索（时间对不上、影子方向不对、收银小票多打一份），最后一镜反转揭示真相。冷色调，紧张感拉满，带心跳和环境声。"),
+            prompt: "做一部悬疑反转短剧：深夜便利店，店员发现监控里多出一个不存在的客人。共6个镜头，每镜头埋一个线索（时间对不上、影子方向不对、收银小票多打一份），最后一镜反转揭示真相。冷色调，紧张感拉满，带心跳和环境声。"),
         PresetPrompt(title: "萌宠治愈短片", subtitle: "小猫的一天",
             icon: "pawprint.fill",
-            prompt: "做一部萌宠治愈竖屏短片：一只橘猫清晨叫醒主人、陪主人吃早餐、在窗边晒太阳、傍晚在门口等主人回家。共5个镜头，温暖柔光，慢节奏，带轻音乐和猫叫声，结尾一人一猫依偎看夕阳。"),
+            prompt: "做一部萌宠治愈短片：一只橘猫清晨叫醒主人、陪主人吃早餐、在窗边晒太阳、傍晚在门口等主人回家。共5个镜头，温暖柔光，慢节奏，带轻音乐和猫叫声，结尾一人一猫依偎看夕阳。"),
         PresetPrompt(title: "产品广告片", subtitle: "15秒卖点轰炸",
             icon: "megaphone.fill",
-            prompt: "做一条15秒竖屏产品广告片，产品是一款降噪耳机：开场嘈杂地铁里主角戴上耳机，世界瞬间安静；中间3个镜头快速展示降噪、续航、佩戴舒适三个卖点；结尾产品特写加一句广告语。画面高级、节奏明快，带电子音乐。"),
+            prompt: "做一条15秒产品广告片，产品是一款降噪耳机：开场嘈杂地铁里主角戴上耳机，世界瞬间安静；中间3个镜头快速展示降噪、续航、佩戴舒适三个卖点；结尾产品特写加一句广告语。画面高级、节奏明快，带电子音乐。"),
         PresetPrompt(title: "旅行 Vlog 分镜", subtitle: "海岛三天两夜",
             icon: "airplane",
             prompt: "做一支海岛旅行Vlog分镜：机场出发、落地海景、浮潜看珊瑚、夜市吃海鲜、清晨看日出。共6个镜头，第一人称和航拍交替，阳光通透，带海浪声和轻快音乐，每镜头标注一句字幕文案。"),
@@ -49,7 +51,12 @@ struct AssistantView: View {
     @State private var busy = false          // discussing / streaming a reply
     @State private var building = false      // confirmed: building project
     @State private var confirmedPlanIDs: Set<UUID> = []
-    @State private var selectedStyles: Set<String> = ["竖屏9:16"]
+    @State private var selectedStyles: Set<String> = []
+    @State private var attachments = AttachmentState()
+    /// All reference images sent in this conversation (for build).
+    @State private var conversationAttachments: [String] = []
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var showPhotoPicker = false
     @State private var showNewProject = false
     @State private var newProjectName = ""
     @State private var statusText = "正在想方案…"
@@ -156,6 +163,8 @@ struct AssistantView: View {
                     }
                     .foregroundColor(Theme.accent)
                 }
+                ratioRow
+                if attachments.count > 0 { attachmentStrip }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(AssistantPresets.styles, id: \.self) { style in
@@ -164,6 +173,16 @@ struct AssistantView: View {
                     }
                 }
                 HStack(alignment: .bottom, spacing: 10) {
+                    Button {
+                        showPhotoPicker = true
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundColor(attachments.isFull
+                                             ? Theme.muted : Theme.accent)
+                    }
+                    .disabled(attachments.isFull || busy || building)
+                    .accessibilityLabel("添加参考图片")
                     TextField("说说你的想法，比如：末日少年分水给陌生人",
                               text: $input, axis: .vertical)
                         .lineLimit(1...4)
@@ -206,8 +225,21 @@ struct AssistantView: View {
                     confirmedPlanIDs = []
                     planMessageID = nil
                     input = ""
+                    attachments.clear()
+                    conversationAttachments = []
+                    store.agentReferenceFiles = []
                 } label: { Image(systemName: "square.and.pencil") }
             }
+        }
+        .photosPicker(isPresented: $showPhotoPicker,
+                      selection: $pickerItems,
+                      maxSelectionCount: AttachmentState.maxCount
+                          - attachments.count,
+                      matching: .images)
+        .onChange(of: pickerItems) { items in
+            guard !items.isEmpty else { return }
+            pickerItems = []
+            Task { await addAttachments(items) }
         }
         .sheet(isPresented: $showSkills) {
             NavigationStack {
@@ -314,6 +346,102 @@ struct AssistantView: View {
         .padding(.top, 4)
     }
 
+    /// 画幅选择 (2.0.2): single-select, persisted in store, flows
+    /// into plan prompt, nodes, batch and timeline default.
+    private var ratioRow: some View {
+        HStack(spacing: 8) {
+            Label("画幅", systemImage: "aspectratio")
+                .font(.caption).fontWeight(.semibold)
+                .foregroundColor(Theme.muted)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ParamCompat.composerRatios, id: \.value) { item in
+                        let active = store.composerAspect == item.value
+                        Button {
+                            store.composerAspect = item.value
+                        } label: {
+                            VStack(spacing: 1) {
+                                Text(item.value)
+                                    .font(.caption).fontWeight(.bold)
+                                Text(item.label).font(.caption2)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(active ? Theme.accent : Theme.card)
+                            .foregroundColor(active ? .white : Theme.muted)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10)
+                                .stroke(active ? Theme.accent
+                                        : Theme.cardBorder, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private var attachmentStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(attachments.files, id: \.self) { file in
+                    ZStack(alignment: .topTrailing) {
+                        attachmentThumb(file, size: 56)
+                        Button {
+                            attachments.remove(file)
+                            store.agentReferenceFiles = attachments.files
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption).foregroundColor(.white)
+                                .background(Circle()
+                                    .fill(Color.black.opacity(0.55)))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(2)
+                    }
+                }
+                Text("\(attachments.count)/\(AttachmentState.maxCount) 张参考图")
+                    .font(.caption).foregroundColor(Theme.muted)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func attachmentThumb(_ file: String, size: CGFloat) -> some View {
+        if let data = store.attachmentData(file),
+           let image = UIImage(data: data) {
+            Image(uiImage: image).resizable().scaledToFill()
+                .frame(width: size, height: size).clipped()
+                .cornerRadius(10)
+        } else {
+            Rectangle().fill(Theme.card)
+                .frame(width: size, height: size).cornerRadius(10)
+                .overlay(Image(systemName: "photo")
+                    .foregroundColor(Theme.muted))
+        }
+    }
+
+    /// Load picked photos, downscale to <=1280 long edge JPEG, save
+    /// into refs, append to composer attachments (cap 8).
+    private func addAttachments(_ items: [PhotosPickerItem]) async {
+        for item in items {
+            if attachments.isFull { break }
+            guard let data = try? await item.loadTransferable(type: Data.self),
+                  let image = UIImage(data: data) else { continue }
+            let maxEdge: CGFloat = 1280
+            let scale = min(1, maxEdge / max(image.size.width,
+                                             image.size.height))
+            let target = CGSize(width: image.size.width * scale,
+                                height: image.size.height * scale)
+            let resized = UIGraphicsImageRenderer(size: target).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: target))
+            }
+            guard let jpeg = resized.jpegData(compressionQuality: 0.85),
+                  let file = store.saveAttachment(jpeg) else { continue }
+            attachments.add([file])
+        }
+        store.agentReferenceFiles = attachments.files
+    }
+
     private func styleChip(_ style: String) -> some View {
         let active = selectedStyles.contains(style)
         return Button {
@@ -330,7 +458,8 @@ struct AssistantView: View {
 
     private var canSend: Bool {
         !busy && !building &&
-            !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            (!input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+             || attachments.count > 0)
     }
 
     @ViewBuilder
@@ -434,6 +563,15 @@ struct AssistantView: View {
         HStack {
             if msg.role == "user" { Spacer(minLength: 44) }
             VStack(alignment: .leading, spacing: 8) {
+                if !msg.attachmentFiles.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(msg.attachmentFiles, id: \.self) { file in
+                                attachmentThumb(file, size: 72)
+                            }
+                        }
+                    }
+                }
                 Text(msg.text)
                     .font(.body)
                     .foregroundColor(msg.role == "user" ? .white : .white.opacity(0.92))
@@ -442,7 +580,8 @@ struct AssistantView: View {
                     && !confirmedPlanIDs.contains(msg.id) {
                     Divider().background(Theme.cardBorder)
                     Button { confirmPlan(msg) } label: {
-                        Label("确认方案，建项目拆分镜", systemImage: "folder.badge.plus")
+                        Label("确认方案，建项目拆分镜（\(ParamCompat.aspectDisplay(store.composerAspect))\(conversationAttachments.count > 0 ? " · \(conversationAttachments.count) 张参考图" : "")）",
+                              systemImage: "folder.badge.plus")
                             .font(.subheadline).fontWeight(.semibold)
                     }
                     .foregroundColor(Theme.accent)
@@ -475,29 +614,57 @@ struct AssistantView: View {
     /// Discussion phase: send the idea, get a plan back. Never builds.
     /// Explicit canvas operations route to the tool loop instead.
     private func send() {
-        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, !busy, !building else { return }
+        var raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (!raw.isEmpty || attachments.count > 0),
+              !busy, !building else { return }
+        if raw.isEmpty { raw = "按我附的参考图做一条短片" }
         if AssistantFlow.isToolRequest(raw) {
             runToolChat(raw)
             return
         }
-        let text = AssistantFlow.outgoingText(raw, styles: styles)
+        let sentFiles = attachments.files
+        let text = AssistantFlow.outgoingText(
+            raw, styles: styles, ratio: store.composerAspect,
+            attachmentCount: sentFiles.count)
         input = ""; busy = true
         statusText = "正在想方案…"
         inputFocused = false
-        messages.append(ChatMessage(role: "user", text: text))
-        var history: [[String: String]] = [
-            ["role": "system", "content": AssistantFlow.planSystemPrompt + skillSuffix]
+        attachments.clear()
+        for f in sentFiles where !conversationAttachments.contains(f) {
+            conversationAttachments.append(f)
+        }
+        store.agentReferenceFiles = conversationAttachments
+        messages.append(ChatMessage(role: "user", text: text,
+                                    attachmentFiles: sentFiles))
+        var history: [[String: Any]] = [
+            ["role": "system",
+             "content": AssistantFlow.planSystemPrompt + skillSuffix]
         ]
         history += messages
             .filter { $0.role == "user" || $0.role == "assistant" }
             .suffix(12)
-            .map { ["role": $0.role, "content": $0.text] }
+            .map { msg -> [String: Any] in
+                // Latest user turn carries the actual images (vision);
+                // older turns stay text to bound payload size.
+                if msg.id == messages.last?.id,
+                   !msg.attachmentFiles.isEmpty {
+                    let urls = msg.attachmentFiles.compactMap { file in
+                        store.attachmentData(file).map {
+                            "data:image/jpeg;base64,"
+                                + $0.base64EncodedString()
+                        }
+                    }
+                    return ["role": msg.role,
+                            "content": AssistantFlow.visionContent(
+                                text: msg.text, imageDataURLs: urls)]
+                }
+                return ["role": msg.role, "content": msg.text]
+            }
         let replyID = UUID()
         Task {
             var started = false
             do {
-                let full = try await store.api.chatStream(
+                let full = try await store.api.chatStreamAny(
                     model: store.textModel, messages: history) { piece in
                     Task { @MainActor in
                         if !started {
@@ -586,11 +753,22 @@ struct AssistantView: View {
 
     /// Ad-hoc canvas operation via the tool loop (gated tools confirm).
     private func runToolChat(_ raw: String) {
+        let sentFiles = attachments.files
         input = ""; busy = true
         statusText = "正在操作画布…"
         inputFocused = false
         planMessageID = nil
-        messages.append(ChatMessage(role: "user", text: raw))
+        attachments.clear()
+        for f in sentFiles where !conversationAttachments.contains(f) {
+            conversationAttachments.append(f)
+        }
+        store.agentReferenceFiles = conversationAttachments
+        messages.append(ChatMessage(
+            role: "user",
+            text: AssistantFlow.outgoingText(
+                raw, styles: [], ratio: store.composerAspect,
+                attachmentCount: sentFiles.count),
+            attachmentFiles: sentFiles))
         var history: [[String: Any]] = [
             ["role": "system", "content": AssistantFlow.agentChatSystemPrompt + skillSuffix]
         ]
@@ -627,6 +805,9 @@ struct AssistantView: View {
     /// is never duplicated.
     private func executePlanWithTools(plan: String, conversation: [String],
                                       planStyles: [String]) async -> Bool {
+        let ratio = store.composerAspect
+        let referenceFiles = conversationAttachments
+        store.agentReferenceFiles = referenceFiles
         planMessageID = nil
         statusText = "正在按方案建项目、拆分镜…"
         let history: [[String: Any]] = [
@@ -634,13 +815,19 @@ struct AssistantView: View {
              "content": AssistantFlow.agentExecuteSystemPrompt + skillSuffix],
             ["role": "user",
              "content": AssistantFlow.executionPrompt(
-                plan: plan, conversation: conversation, styles: planStyles)],
+                plan: plan, conversation: conversation, styles: planStyles,
+                ratio: ratio, attachmentCount: referenceFiles.count)],
         ]
         do {
             let outcome = try await store.runAgent(
                 messages: history, authorized: true,
                 onEvent: { event in handleAgentEvent(event) },
                 confirmHandler: { _ in true })
+            if let pid = outcome.createdProjectID {
+                store.applyComposerContext(
+                    projectID: pid, ratio: ratio,
+                    referenceFiles: referenceFiles)
+            }
             if let pid = outcome.createdProjectID,
                let project = store.project(id: pid), !project.nodes.isEmpty {
                 let summary = outcome.text.isEmpty
@@ -662,7 +849,8 @@ struct AssistantView: View {
             // No project at all: model didn't use tools — JSON fallback.
             statusText = "工具没建起来，换分镜拆解补建…"
             let result = try await store.buildStoryboard(
-                plan: plan, conversation: conversation, styles: planStyles)
+                plan: plan, conversation: conversation, styles: planStyles,
+                ratio: ratio, referenceFiles: referenceFiles)
             messages.append(ChatMessage(
                 role: "assistant",
                 text: "建好了：项目「\(result.title)」，\(result.sceneCount) 个镜头，每个镜头一张首帧图连一个视频节点，竖排在画布里。打开画布点节点就能逐个生成。",
@@ -698,12 +886,23 @@ struct AssistantView: View {
     /// Explicit opt-in shortcut: skip discussion, build from composer
     /// text through the same tool execution path.
     private func directGenerate() {
-        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, !busy, !building else { return }
-        let text = AssistantFlow.outgoingText(raw, styles: styles)
+        var raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (!raw.isEmpty || attachments.count > 0),
+              !busy, !building else { return }
+        if raw.isEmpty { raw = "按我附的参考图做一条短片" }
+        let sentFiles = attachments.files
+        let text = AssistantFlow.outgoingText(
+            raw, styles: styles, ratio: store.composerAspect,
+            attachmentCount: sentFiles.count)
         input = ""; building = true
         inputFocused = false
-        messages.append(ChatMessage(role: "user", text: text))
+        attachments.clear()
+        for f in sentFiles where !conversationAttachments.contains(f) {
+            conversationAttachments.append(f)
+        }
+        store.agentReferenceFiles = conversationAttachments
+        messages.append(ChatMessage(role: "user", text: text,
+                                    attachmentFiles: sentFiles))
         Task {
             _ = await executePlanWithTools(plan: text, conversation: [],
                                            planStyles: styles)

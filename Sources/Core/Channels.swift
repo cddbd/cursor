@@ -407,6 +407,22 @@ enum Pricing {
 enum ParamCompat {
     static let aspectOptions = ["9:16", "16:9", "1:1", "4:3", "3:4",
                                 "21:9", "2:3", "3:2", "4:5", "5:4"]
+    /// Assistant composer ratio picker (2.0.2): desktop primary set
+    /// (16:9 / 9:16 / 4:3 / 3:4 / 1:1) + 21:9, phone-first order.
+    /// Node editor / timeline keep the full aspectOptions set above.
+    static let composerRatios: [(value: String, label: String)] = [
+        ("9:16", "竖屏"), ("16:9", "横屏"), ("1:1", "方形"),
+        ("3:4", "竖版"), ("4:3", "横版"), ("21:9", "电影"),
+    ]
+    static func aspectLabel(_ raw: String) -> String {
+        composerRatios.first(where: { $0.value == raw })?.label ?? ""
+    }
+    /// "9:16 竖屏" display form used in prompts and confirm UI.
+    static func aspectDisplay(_ raw: String) -> String {
+        let v = sanitizeAspect(raw)
+        let label = aspectLabel(v)
+        return label.isEmpty ? v : "\(v) \(label)"
+    }
     static let imageSizeOptions = ["0.5K", "1K", "2K", "4K", "8K"]
     static let referenceModes = ["none", "reference", "first_frame",
                                  "last_frame", "first_last", "full"]

@@ -189,9 +189,39 @@ struct APIClient {
     // MARK: Chat (streaming SSE, falls back to plain JSON shape)
     func chatStream(model: String, messages: [[String: String]],
                     onDelta: @escaping (String) -> Void) async throws -> String {
+        try await chatStreamAny(
+            model: model,
+            messages: messages.map { $0 as [String: Any] },
+            onDelta: onDelta)
+    }
+
+    /// Streaming chat with structured content parts (2.0.2 vision:
+    /// text + image_url parts). OpenAI-compatible channels send the
+    /// parts as-is (muse-spark vision verified 2026-12-22); other
+    /// protocols flatten to text with an attachment note, since their
+    /// image block shapes differ per provider.
+    func chatStreamAny(model: String, messages: [[String: Any]],
+                       onDelta: @escaping (String) -> Void) async throws -> String {
         if protocolKind != "openai" {
-            // Anthropic/Gemini: non-streaming, delivered as one delta.
-            let text = try await chatText(model: model, messages: messages)
+            let flat: [[String: String]] = messages.map { m in
+                let role = m["role"] as? String ?? "user"
+                if let text = m["content"] as? String {
+                    return ["role": role, "content": text]
+                }
+                let parts = m["content"] as? [[String: Any]] ?? []
+                var text = parts.compactMap { part -> String? in
+                    (part["type"] as? String) == "text"
+                        ? part["text"] as? String : nil
+                }.joined(separator: "\n")
+                let images = parts.filter {
+                    ($0["type"] as? String) == "image_url"
+                }.count
+                if images > 0 {
+                    text += "\n（用户附了 \(images) 张参考图，当前渠道协议不支持看图，请按文字描述出方案）"
+                }
+                return ["role": role, "content": text]
+            }
+            let text = try await chatText(model: model, messages: flat)
             onDelta(text)
             return text
         }

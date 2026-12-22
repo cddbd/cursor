@@ -232,20 +232,23 @@ struct Project: Identifiable, Codable, Equatable {
     var updatedAt: Date = Date()
     var subjects: [SubjectCard] = []   // Phase 2 subject library
     var timeline: TimelineDoc = .default   // Phase 3 timeline
+    var aspectRatio: String = "9:16"   // 2.0.2 project default 画幅
 
     init(id: UUID = UUID(), name: String, nodes: [CanvasNode] = [],
          connections: [Connection] = [], createdAt: Date = Date(),
          updatedAt: Date = Date(), subjects: [SubjectCard] = [],
-         timeline: TimelineDoc = .default) {
+         timeline: TimelineDoc = .default,
+         aspectRatio: String = "9:16") {
         self.id = id; self.name = name; self.nodes = nodes
         self.connections = connections; self.createdAt = createdAt
         self.updatedAt = updatedAt; self.subjects = subjects
         self.timeline = timeline
+        self.aspectRatio = ParamCompat.sanitizeAspect(aspectRatio)
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, nodes, connections, createdAt, updatedAt, subjects
-        case timeline
+        case timeline, aspectRatio
     }
 
     init(from decoder: Decoder) throws {
@@ -259,6 +262,9 @@ struct Project: Identifiable, Codable, Equatable {
         subjects = (try? c.decodeIfPresent([SubjectCard].self, forKey: .subjects)) ?? nil ?? []
         timeline = (try? c.decodeIfPresent(TimelineDoc.self, forKey: .timeline))
             ?? nil ?? .default
+        aspectRatio = ParamCompat.sanitizeAspect(
+            (try? c.decodeIfPresent(String.self, forKey: .aspectRatio))
+                ?? nil ?? timeline.aspectRatio)
     }
 
     var coverURL: String? {
@@ -291,6 +297,8 @@ struct ChatMessage: Identifiable, Equatable {
     var projectID: UUID? = nil
     var toolCard: ToolCard? = nil
     var planSteps: [PlanStep]? = nil
+    /// 2.0.2 composer image attachments (filenames in Documents/refs).
+    var attachmentFiles: [String] = []
 }
 
 enum AspectOption {

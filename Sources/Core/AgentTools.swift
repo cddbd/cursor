@@ -346,8 +346,9 @@ enum AgentTools {
         if let s = args[key] as? String, let n = Int(s) { return n }
         return nil
     }
-    static func validAspect(_ raw: String?) throws -> String {
-        guard let raw else { return "9:16" }
+    static func validAspect(_ raw: String?,
+                            fallback: String = "9:16") throws -> String {
+        guard let raw else { return ParamCompat.sanitizeAspect(fallback) }
         let v = raw.replacingOccurrences(of: "：", with: ":")
             .trimmingCharacters(in: .whitespaces)
         guard AspectOption.all.contains(v) else {
@@ -437,6 +438,10 @@ struct QuoteEstimate: Equatable {
 struct AgentWorkspace {
     var projects: [Project]
     var currentProjectID: UUID?
+    /// 2.0.2 composer context: user-selected 画幅 + reference image
+    /// files attached in chat. New projects/nodes inherit both.
+    var defaultAspect: String = "9:16"
+    var referenceFiles: [String] = []
     /// Active channel for pricing / channel questions (Phase 4).
     /// Optional so pure-logic tests can run without one.
     var channel: ModelChannel? = nil
@@ -657,7 +662,21 @@ struct AgentWorkspace {
 
         case "create_project":
             let name = try AgentTools.reqString(args, "name")
-            let project = Project(name: name)
+            let ratio = try AgentTools.validAspect(
+                AgentTools.optString(args, "aspect_ratio")
+                    ?? AgentTools.optString(args, "aspect"),
+                fallback: defaultAspect)
+            var timeline = TimelineDoc.default
+            timeline.aspectRatio = ratio
+            var project = Project(name: name, timeline: timeline,
+                                  aspectRatio: ratio)
+            if !referenceFiles.isEmpty {
+                project.subjects.append(SubjectCard(
+                    name: "参考主体", kind: "道具",
+                    desc: "用户在助手对话中添加的参考图（产品/人物/场景），生成时外观、颜色与构图保持一致",
+                    refFiles: Array(referenceFiles
+                        .prefix(SubjectCard.maxRefFiles))))
+            }
             projects.insert(project, at: 0)
             currentProjectID = project.id
             return done("已建项目「\(name)」",
@@ -679,10 +698,11 @@ struct AgentWorkspace {
             }
             let aspect = try AgentTools.validAspect(
                 AgentTools.optString(args, "aspect_ratio")
-                    ?? AgentTools.optString(args, "aspect"))
+                    ?? AgentTools.optString(args, "aspect"),
+                fallback: projects[i].aspectRatio)
             let duration = AgentTools.clampedDuration(AgentTools.optInt(args, "duration"))
             let pos = Self.nextPosition(kind: kind, in: projects[i])
-            let node = CanvasNode(
+            var node = CanvasNode(
                 kind: kind, title: title, prompt: prompt,
                 x: Double(pos.x), y: Double(pos.y),
                 aspectRatio: aspect, duration: duration,
@@ -697,6 +717,13 @@ struct AgentWorkspace {
                     ? DirectorScene.make(template: "客厅",
                                          characterNames: []).jsonString()
                     : "")
+            if (kind == .image || kind == .video),
+               let first = referenceFiles.first {
+                node.referenceFile = first
+                if !node.prompt.contains("@参考主体") {
+                    node.prompt += " @参考主体"
+                }
+            }
             projects[i].nodes.append(node)
             projects[i].updatedAt = Date()
             return done("已建\(kind.label)节点「\(title)」",
@@ -916,6 +943,7 @@ struct AgentWorkspace {
             let pos = Self.nextPosition(kind: .storyboard, in: projects[i])
             let node = CanvasNode(kind: .storyboard, title: title,
                                   x: Double(pos.x), y: Double(pos.y),
+                                  aspectRatio: projects[i].aspectRatio,
                                   shots: shots, scriptText: script)
             projects[i].nodes.append(node)
             projects[i].updatedAt = Date()

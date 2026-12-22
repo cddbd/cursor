@@ -19,6 +19,7 @@ enum AssistantFlow {
     4. 用户只是闲聊或提问时正常回答，不要硬凑方案。
     5. 语气像创作伙伴，具体、不空泛，不用套话。
     6. 若本提示末尾附有【当前技能】，按它的方法与风格出方案（结构、镜头语言、提示词写法都遵循它），但不要复述技能原文。
+    7. 用户消息里若有「画幅要求」，方案的时长/画幅必须用那个画幅，不要自作主张换比例。用户附了参考图时，先具体描述你从图里看到的产品/人物/场景，再把方案锚定在图上（外观、颜色、构图保持一致），不要假装没看到图。
     """
 
     /// System prompt for converting a confirmed plan into storyboard JSON.
@@ -31,7 +32,9 @@ enum AssistantFlow {
     /// User prompt for the conversion call: confirmed plan + conversation
     /// context so refinements discussed earlier are not lost.
     static func conversionPrompt(plan: String, conversation: [String],
-                                 styles: [String]) -> String {
+                                 styles: [String],
+                                 ratio: String? = nil,
+                                 attachmentCount: Int = 0) -> String {
         var parts: [String] = []
         if !conversation.isEmpty {
             parts.append("之前的讨论：\n" + conversation.joined(separator: "\n"))
@@ -40,18 +43,36 @@ enum AssistantFlow {
         if !styles.isEmpty {
             parts.append("风格要求：" + styles.joined(separator: "、"))
         }
+        if let ratio {
+            parts.append("画幅要求：\(ParamCompat.aspectDisplay(ratio))，所有镜头按这个画幅构图。")
+        }
+        if attachmentCount > 0 {
+            parts.append("用户附了 \(attachmentCount) 张参考图（已作为主体参考注入生成），提示词要与参考图的产品/人物/场景外观保持一致。")
+        }
         parts.append("请按这个方案拆分镜。")
         return parts.joined(separator: "\n\n")
     }
 
     /// Append selected style chips to the outgoing message, visibly,
     /// instead of silently changing what the user typed.
-    static func outgoingText(_ text: String, styles: [String]) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !styles.isEmpty else { return trimmed }
-        let line = "风格要求：" + styles.joined(separator: "、")
-        if trimmed.contains(line) { return trimmed }
-        return trimmed + "\n" + line
+    static func outgoingText(_ text: String, styles: [String],
+                             ratio: String? = nil,
+                             attachmentCount: Int = 0) -> String {
+        var out = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var lines: [String] = []
+        if !styles.isEmpty {
+            lines.append("风格要求：" + styles.joined(separator: "、"))
+        }
+        if let ratio {
+            lines.append("画幅要求：\(ParamCompat.aspectDisplay(ratio))")
+        }
+        if attachmentCount > 0 {
+            lines.append("参考图：已附 \(attachmentCount) 张，请看图出方案，产品/人物/场景外观与参考图保持一致")
+        }
+        for line in lines where !out.contains(line) {
+            out = out.isEmpty ? line : out + "\n" + line
+        }
+        return out
     }
 
     /// A reply counts as a confirmable plan when it carries the plan
@@ -134,7 +155,7 @@ enum AssistantFlow {
     严格按这个顺序，尽量把多个工具调用放在同一次回复的数组里批量发出：
     1. plan_update：发布制作计划（建项目、逐镜建首帧和视频节点、连接、汇总）。
     2. create_project：用方案片名建新项目。
-    3. 每个镜头两个节点：create_node image「镜头N 首帧」（prompt 写首帧画面：人物、场景、光线、构图）和 create_node video「镜头N 视频」（prompt 写镜头运动与动作、声音，duration 4-15）。共 4-8 个镜头，忠实于已确认方案的人物、场景和顺序。画幅按方案/风格要求，默认 9:16。
+    3. 每个镜头两个节点：create_node image「镜头N 首帧」（prompt 写首帧画面：人物、场景、光线、构图）和 create_node video「镜头N 视频」（prompt 写镜头运动与动作、声音，duration 4-15）。共 4-8 个镜头，忠实于已确认方案的人物、场景和顺序。画幅用执行要求里用户所选的画幅，create_node 的 aspect_ratio 必须填那个值，不要用默认 9:16 覆盖。用户附了参考图时，节点已自动带参考图和 @参考主体，提示词要与参考图外观一致。
     4. connect_nodes：每个镜头的首帧→视频；上一镜视频→下一镜首帧，串成一条链。
     5. quote_estimate：按当前渠道单价估算全部生成的费用与耗时（未设单价会单列）。
     6. plan_update 更新 completed 到全部完成，然后用自然语言总结：项目名、几个镜头、怎么生成。不要再调用工具。
@@ -144,7 +165,9 @@ enum AssistantFlow {
     /// User prompt for the tool-execution turn after plan confirmation
     /// (or the explicit direct-generate shortcut).
     static func executionPrompt(plan: String, conversation: [String],
-                                styles: [String]) -> String {
+                                styles: [String],
+                                ratio: String? = nil,
+                                attachmentCount: Int = 0) -> String {
         var parts: [String] = []
         if !conversation.isEmpty {
             parts.append("之前的讨论：\n" + conversation.joined(separator: "\n"))
@@ -153,7 +176,51 @@ enum AssistantFlow {
         if !styles.isEmpty {
             parts.append("风格要求：" + styles.joined(separator: "、"))
         }
+        if let ratio {
+            parts.append("画幅要求：\(ParamCompat.aspectDisplay(ratio))。create_project 和每个 create_node 的 aspect_ratio 都填 \(ParamCompat.sanitizeAspect(ratio))。")
+        }
+        if attachmentCount > 0 {
+            parts.append("用户附了 \(attachmentCount) 张参考图，已自动作为主体参考挂到生成节点上，提示词与参考图外观保持一致。")
+        }
         parts.append("现在按方案用工具建项目拆分镜。")
         return parts.joined(separator: "\n\n")
+    }
+}
+
+/// 2.0.2 composer image attachments: pure state (filenames in
+/// Documents/refs), capped, deduped. UI owns picking/loading bytes.
+struct AttachmentState: Equatable {
+    static let maxCount = 8
+    private(set) var files: [String] = []
+    var count: Int { files.count }
+    var isFull: Bool { files.count >= Self.maxCount }
+    /// Returns how many were actually added (cap + dedupe applied).
+    @discardableResult
+    mutating func add(_ newFiles: [String]) -> Int {
+        var added = 0
+        for f in newFiles where !f.isEmpty && !files.contains(f)
+            && files.count < Self.maxCount {
+            files.append(f); added += 1
+        }
+        return added
+    }
+    mutating func remove(_ file: String) {
+        files.removeAll(where: { $0 == file })
+    }
+    mutating func clear() { files = [] }
+}
+
+extension AssistantFlow {
+    /// OpenAI-compatible vision content parts: text first, then one
+    /// image_url part per attached image (data URLs built by caller).
+    /// Verified against muse-spark via the muse proxy 2026-12-22.
+    static func visionContent(text: String,
+                              imageDataURLs: [String]) -> [[String: Any]] {
+        var parts: [[String: Any]] = [["type": "text", "text": text]]
+        for url in imageDataURLs where !url.isEmpty {
+            parts.append(["type": "image_url",
+                          "image_url": ["url": url]])
+        }
+        return parts
     }
 }

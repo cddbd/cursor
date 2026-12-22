@@ -419,6 +419,12 @@ extension AppStore {
             updateNode(projectID: projectID, nodeID: existingID) {
                 $0.title = title
                 $0.prompt = prompt
+                $0.aspectRatio = p.aspectRatio
+                if $0.referenceFile == nil {
+                    $0.referenceFile = p.subjects
+                        .first(where: { $0.name == "参考主体" })?
+                        .refFiles.first
+                }
                 if kind == .video { $0.duration = max(4, min(15, shot.duration)) }
             }
         } else {
@@ -426,7 +432,11 @@ extension AppStore {
                 kind: kind, title: title, prompt: prompt,
                 x: sb.x + (kind == .image ? 300 : 580),
                 y: sb.y + Double(shotIndex) * 300,
-                duration: max(4, min(15, shot.duration)))
+                aspectRatio: p.aspectRatio,
+                duration: max(4, min(15, shot.duration)),
+                referenceFile: p.subjects
+                    .first(where: { $0.name == "参考主体" })?
+                    .refFiles.first)
             targetID = node.id
             mutateProject(id: projectID) { proj in
                 proj.nodes.append(node)
@@ -486,16 +496,23 @@ extension AppStore {
     /// Convert a user-confirmed plan into a storyboard project. Only called
     /// after the user taps 确认方案 (or the explicit direct-generate path).
     func buildStoryboard(plan: String, conversation: [String],
-                         styles: [String]) async throws -> StoryboardResult {
-        let idea = AssistantFlow.conversionPrompt(plan: plan,
-                                                  conversation: conversation,
-                                                  styles: styles)
-        return try await buildStoryboard(idea: idea)
+                         styles: [String], ratio: String? = nil,
+                         referenceFiles: [String] = [])
+        async throws -> StoryboardResult {
+        let idea = AssistantFlow.conversionPrompt(
+            plan: plan, conversation: conversation, styles: styles,
+            ratio: ratio, attachmentCount: referenceFiles.count)
+        return try await buildStoryboard(
+            idea: idea, ratio: ratio ?? composerAspect,
+            referenceFiles: referenceFiles)
     }
 
     /// Ask the text model for a structured storyboard, create a NEW project
     /// for it (never dump into the sample/current project), build nodes there.
-    func buildStoryboard(idea: String) async throws -> StoryboardResult {
+    func buildStoryboard(idea: String, ratio: String = "9:16",
+                         referenceFiles: [String] = [])
+        async throws -> StoryboardResult {
+        let ratio = ParamCompat.sanitizeAspect(ratio)
         let text = try await api.chatStream(model: textModel, messages: [
             ["role": "system", "content": AssistantFlow.storyboardSystemPrompt],
             ["role": "user", "content": idea]
@@ -512,18 +529,29 @@ extension AppStore {
         for (i, scene) in parsed.scenes.enumerated() {
             let img = CanvasNode(kind: .image, title: "\(scene.title) 首帧",
                 prompt: scene.imagePrompt,
-                x: Double(positions[i].image.x), y: Double(positions[i].image.y))
+                x: Double(positions[i].image.x), y: Double(positions[i].image.y),
+                aspectRatio: ratio, referenceFile: referenceFiles.first)
             let vid = CanvasNode(kind: .video, title: "\(scene.title) 视频",
                 prompt: scene.videoPrompt,
                 x: Double(positions[i].video.x), y: Double(positions[i].video.y),
-                duration: scene.duration)
+                aspectRatio: ratio,
+                duration: scene.duration,
+                referenceFile: referenceFiles.first)
             newNodes.append(img); newNodes.append(vid)
             newConns.append(Connection(from: img.id, to: vid.id))
             if let prev = prevVideo { newConns.append(Connection(from: prev.id, to: img.id)) }
             prevVideo = vid
         }
-        let project = Project(name: title, nodes: newNodes, connections: newConns)
+        var timeline = TimelineDoc.default
+        timeline.aspectRatio = ratio
+        let project = Project(name: title, nodes: newNodes,
+                              connections: newConns, timeline: timeline,
+                              aspectRatio: ratio)
         projects.insert(project, at: 0)
+        if !referenceFiles.isEmpty {
+            applyComposerContext(projectID: project.id, ratio: ratio,
+                                 referenceFiles: referenceFiles)
+        }
         currentProjectID = project.id
         save()
         // 打开画布时镜头直接对准这批新节点
