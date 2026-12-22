@@ -543,7 +543,7 @@ struct NewDramaCalendarView: View {
                         Text("去观看").font(.caption.weight(.semibold)).foregroundStyle(.white)
                             .frame(maxWidth: .infinity, minHeight: 38)
                             .background(Color(hex: 0xC94426), in: Capsule())
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(PressSpringButtonStyle())
                     Menu {
                         Button("从预约列表移除", role: .destructive) {
                             if let record = row.local { LocalReservations.shared.remove(record.drama) }

@@ -62,6 +62,7 @@ struct PlayerScreen: View {
     @State private var touchingLevel: PlayerLevelControl?
     @State private var initialFavorite: Bool?
     @State private var initialLiked: Bool?
+    @State private var likeBurst = false
     private var touchLocked: Bool { orientationBeforeTouchLock != nil }
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
@@ -118,6 +119,8 @@ struct PlayerScreen: View {
                         pages(height: videoHeight)
                             .offset(y: landscape && !chromeHidden ? -16 : 0)
                             .animation(.easeOut(duration: 0.18), value: chromeHidden)
+        .animation(.spring(response: 0.38, dampingFraction: 0.62), value: session.holding)
+        .animation(.spring(response: 0.38, dampingFraction: 0.62), value: session.lockedSpeed)
                             .frame(width: beside ? layout.stage.width : full.size.width)
                             .padding(.leading, beside ? geometry.safeAreaInsets.leading : 0)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -296,7 +299,8 @@ struct PlayerScreen: View {
                     // Below the title bar, never over the drama title.
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .padding(.top, chromeHidden ? 8 : 58)
-                    .allowsHitTesting(false).transition(.opacity).zIndex(2.5)
+                    .allowsHitTesting(false)
+                    .transition(.scale(scale: 0.7).combined(with: .opacity)).zIndex(2.5)
             } else if let notice = session.qualityNotice {
                 Text(notice).font(.caption.weight(.semibold)).foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 8)
@@ -972,15 +976,30 @@ struct PlayerScreen: View {
                     if likeBusy {
                         ProgressView().tint(.white).frame(height: 28)
                     } else {
-                        Image(systemName: liked ? "heart.fill" : "heart")
-                            .font(.system(size: 24, weight: .semibold))
-                            .foregroundStyle(liked ? Color(hex: 0xFF4D5E) : .white)
-                            .frame(height: 28)
+                        ZStack {
+                            if likeBurst {
+                                ForEach(0..<6, id: \.self) { i in
+                                    Circle().fill(Color(hex: 0xFF4D5E))
+                                        .frame(width: 5, height: 5)
+                                        .offset(x: likeBurst ? cos(Double(i) * .pi / 3) * 22 : 0,
+                                                y: likeBurst ? sin(Double(i) * .pi / 3) * 22 : 0)
+                                        .opacity(likeBurst ? 0 : 1)
+                                }
+                            }
+                            Image(systemName: liked ? "heart.fill" : "heart")
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundStyle(liked ? Color(hex: 0xFF4D5E) : .white)
+                                .scaleEffect(likeBurst ? 1.35 : 1)
+                        }
+                        .frame(height: 28)
+                        .animation(.spring(response: 0.4, dampingFraction: 0.5), value: likeBurst)
                     }
                     Text(likeText)
                         .font(.caption2.weight(.medium))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
+                        .contentTransition(.numericText())
+                        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: likeText)
                 }.frame(minHeight: 48).frame(width: 52).contentShape(Rectangle())
             }
             .disabled(likeBusy)
@@ -995,6 +1014,9 @@ struct PlayerScreen: View {
                         Image(systemName: favorited ? "star.fill" : "star")
                             .font(.system(size: 24, weight: .semibold))
                             .foregroundStyle(favorited ? .yellow : .white)
+                            .rotation3DEffect(.degrees(favorited ? 360 : 0), axis: (x: 0, y: 1, z: 0))
+                            .scaleEffect(favorited ? 1.12 : 1)
+                            .animation(.spring(response: 0.45, dampingFraction: 0.55), value: favorited)
                             .frame(height: 28)
                     }
                     Text(favoriteText)
@@ -1035,6 +1057,11 @@ struct PlayerScreen: View {
         .buttonStyle(.plain)
         .onAppear { initialFavorite = model.isFavorite(session.detail.drama); initialLiked = account.isLiked(episodeID: session.episode.id) }
         .onChange(of: session.episode.id) { _ in initialFavorite = model.isFavorite(session.detail.drama); initialLiked = account.isLiked(episodeID: session.episode.id) }
+        .onChange(of: account.isLiked(episodeID: session.episode.id)) { nowLiked in
+            guard nowLiked else { return }
+            likeBurst = true
+            Task { try? await Task.sleep(for: .milliseconds(420)); likeBurst = false }
+        }
     }
 
     private var preparationPanel: some View {

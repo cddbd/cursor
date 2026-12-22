@@ -82,7 +82,7 @@ struct EditorialSlidingPillBar<Item: Hashable>: View {
             ForEach(items, id: \.self) { item in
                 let active = item == selection
                 Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.62)) {
                         selection = item
                     }
                 } label: {
@@ -96,11 +96,14 @@ struct EditorialSlidingPillBar<Item: Hashable>: View {
                         .background {
                             if active {
                                 Capsule()
-                                    .fill(pillFill)
+                                    .fill(LinearGradient(colors: [pillFill.opacity(0.92), pillFill],
+                                                         startPoint: .top, endPoint: .bottom))
                                     .overlay {
-                                        if style == .hero && theme.dark {
-                                            Capsule().strokeBorder(EditorialPalette.accentBorder(theme))
-                                        }
+                                        // Liquid-glass rim: bright top edge, soft lower edge.
+                                        Capsule().strokeBorder(
+                                            LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0.08)],
+                                                           startPoint: .top, endPoint: .bottom),
+                                            lineWidth: 1)
                                     }
                                     .shadow(color: .black.opacity(style == .surface ? (model.appearance.dark ? 0.22 : 0.08) : 0.14), radius: 4, y: 1)
                                     .matchedGeometryEffect(id: "editorialSlidingPill", in: namespace)
@@ -113,7 +116,10 @@ struct EditorialSlidingPillBar<Item: Hashable>: View {
             }
         }
         .padding(3)
-        .background(trackFill, in: Capsule())
+        .background {
+            Capsule().fill(.ultraThinMaterial)
+                .overlay(Capsule().fill(trackFill.opacity(0.55)))
+        }
         .overlay(
             Capsule().stroke(
                 style == .surface ? EditorialPalette.cardBorder(dark: model.appearance.dark) : Color.white.opacity(0.14),
@@ -226,6 +232,7 @@ struct EditorialPosterTile: View {
     var badgeColor: Color? = nil
     var caption: String? = nil
     @EnvironmentObject private var model: AppModel
+    @State private var appeared = false
 
     var body: some View {
         let hasCover = !drama.coverURL.trimmingCharacters(in: .whitespaces).isEmpty
@@ -273,6 +280,11 @@ struct EditorialPosterTile: View {
                 .lineLimit(2, reservesSpace: true)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .opacity(appeared ? 1 : 0)
+        .offset(y: appeared ? 0 : 14)
+        .onAppear {
+            withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) { appeared = true }
         }
     }
 }

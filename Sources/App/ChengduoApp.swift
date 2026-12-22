@@ -99,13 +99,13 @@ struct RootView: View {
             .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
             .padding(.horizontal, 14)
             .padding(.top, 8)
-            .transition(.move(edge: .top).combined(with: .opacity))
+            .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.92, anchor: .top)))
             .id(item.token)
             .task(id: item.token) {
                 try? await Task.sleep(for: .seconds(6))
                 if !Task.isCancelled { reservations.dismissBanner(item) }
             }
-            .animation(.spring(duration: 0.35), value: reservations.bannerQueue.first?.token)
+            .animation(.spring(response: 0.45, dampingFraction: 0.68), value: reservations.bannerQueue.first?.token)
         }
     }
 
@@ -149,7 +149,7 @@ private struct RootTabView: View {
         }
         .onChange(of: selection.index) { if $0 != 0 { model.recommendationPreloads.clear() } }
         .tint(model.appearance.accent)
-        .toolbarBackground(model.appearance.background, for: .tabBar)
+        .toolbarBackground(.ultraThinMaterial, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
         .environment(\.colorScheme, model.isDark ? .dark : .light)
     }
