@@ -1080,6 +1080,7 @@ final class AccountService: ObservableObject {
     }
 
     private func fetchReservations(_ candidate: AccountCredentials, online: Bool, requireComplete: Bool = false) async throws -> [CloudReservation] {
+        let ticket = generation
         var collected: [CloudReservation] = []
         var seen = Set<String>()
         let pageSize = Self.reservationPageSize
@@ -1157,7 +1158,7 @@ final class AccountService: ObservableObject {
         // The subscribe list often carries no cover at all; fill missing
         // posters from the detail batch, same as favorites/history/likes.
         let missing = collected.filter { AccountRules.needsMetadata($0.drama) && ProtocolJSON.identifier($0.drama.id) != nil }
-        if !missing.isEmpty, let enriched = try? await enrich(missing.map(\.drama), candidate: candidate) {
+        if !missing.isEmpty, let enriched = try? await enrich(missing.map(\.drama), candidate: candidate, ticket: ticket) {
             let byID = Dictionary(uniqueKeysWithValues: enriched.map { ($0.id, $0) })
             collected = collected.map { row in
                 guard let update = byID[row.drama.id] else { return row }
