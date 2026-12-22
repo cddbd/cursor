@@ -348,7 +348,6 @@ final class PlayerSession: ObservableObject {
                         item.preferredForwardBufferDuration = 10
                     }
                 }
-                await PlaybackAudioMix.install(on: item)
                 guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else {
                     newStream?.close()
                     if let newURL, downloaded == nil { await MediaPreparer.shared.unpin(newURL) }
@@ -835,7 +834,6 @@ final class PlayerSession: ObservableObject {
                 return
             }
             let replacement = AVPlayerItem(url: url)
-            await PlaybackAudioMix.install(on: replacement)
             guard self.stalledMovieURL(for: ticket) == url else { return }
             self.cancelWarm()
             self.currentURL = nil // transfer the pin to the replacement
@@ -942,7 +940,6 @@ final class PlayerSession: ObservableObject {
             warmTask = Task { [weak self] in
                 let item = AVPlayerItem(url: url)
                 item.preferredForwardBufferDuration = 10
-                await PlaybackAudioMix.install(on: item)
                 guard let self, !Task.isCancelled, self.playID == ticket, !self.stopped,
                       self.warmDownload == url, self.app.playbackQuality == quality else { return }
                 self.warmItem = item
@@ -969,7 +966,6 @@ final class PlayerSession: ObservableObject {
                     await MediaPreparer.shared.pin(url)
                     let item = AVPlayerItem(url: url)
                     item.preferredForwardBufferDuration = 10
-                    await PlaybackAudioMix.install(on: item)
                     guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
                           self.app.playbackQuality == quality else {
                         await MediaPreparer.shared.unpin(url); return
@@ -988,7 +984,6 @@ final class PlayerSession: ObservableObject {
                 }
                 let item = AVPlayerItem(asset: stream.asset)
                 item.preferredForwardBufferDuration = 10
-                await PlaybackAudioMix.install(on: item)
                 guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
                       self.app.playbackQuality == quality else { stream.close(); return }
                 self.warmStream = stream

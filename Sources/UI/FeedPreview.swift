@@ -218,7 +218,6 @@ final class FeedPreview: ObservableObject {
 
     private func startPreview(_ item: AVPlayerItem, episodeID: String, saved: Double) async {
         let ticket = self.ticket
-        await PlaybackAudioMix.install(on: item)
         guard let dramaID, ticket == self.ticket, !Task.isCancelled else { return }
         let offset = recent.position(dramaID, episodeID: episodeID, owner: activeOwner,
                                      quality: currentQuality, resume: historyAtStart)

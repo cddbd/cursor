@@ -127,11 +127,10 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         return movie
     }
 
-    @discardableResult private static func audioTap(_ item: AVPlayerItem?) -> MTAudioProcessingTap {
-        guard let tap = item?.audioMix?.inputParameters.first?.audioTapProcessor else {
-            fatalError("Missing playback audio tap")
-        }
-        return tap
+    // Identity probe: episodes/handoff must keep the same item (no audio tap anymore).
+    @discardableResult private static func audioTap(_ item: AVPlayerItem?) -> AVPlayerItem {
+        guard let item else { fatalError("Missing player item") }
+        return item
     }
 
     static func until(_ reason: String, check: () -> Bool) async throws {
