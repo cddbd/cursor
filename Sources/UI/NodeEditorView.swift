@@ -34,7 +34,7 @@ struct NodeEditorView: View {
                                 StatusBadge(status: node.status, progress: node.progress)
                             }
                         }
-                        TextField("标题", text: $title)
+                        TextField("标题", text: $title).submitLabel(.done)
                     }
                     Section(node.kind == .text ? "内容" : "提示词") {
                         TextEditor(text: $prompt).frame(minHeight: 110)
@@ -133,6 +133,8 @@ struct NodeEditorView: View {
                     Text("节点已不存在").foregroundColor(Theme.muted)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .keyboardDoneToolbar()
             .navigationTitle("编辑节点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

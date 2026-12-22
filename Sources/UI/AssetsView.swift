@@ -49,7 +49,7 @@ struct AssetsView: View {
                                 thumb(asset).onTapGesture { selected = asset }
                             }
                         }
-                        .padding(.horizontal, 14).padding(.bottom, 16)
+                        .padding(.horizontal, 14).padding(.bottom, 96)
                     }
                 }
             }

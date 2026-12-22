@@ -20,12 +20,13 @@ struct SettingsView: View {
                         Text("Base URL").font(.caption).foregroundColor(Theme.muted)
                         TextField("https://muse.7myz.cn/v1", text: $store.baseURL)
                             .autocapitalization(.none).autocorrectionDisabled()
-                            .keyboardType(.URL)
+                            .keyboardType(.URL).submitLabel(.done)
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("API Key（只存本机钥匙串）").font(.caption).foregroundColor(Theme.muted)
                         SecureField("填一次即可", text: $store.apiKey)
                             .autocapitalization(.none).autocorrectionDisabled()
+                            .submitLabel(.done)
                     }
                     Button {
                         testConnection()
@@ -64,7 +65,15 @@ struct SettingsView: View {
                               systemImage: "ladybug")
                     }
                 }
+                // 底部留白：最后一行能滚到悬浮 Tab 栏上方，不被挡住
+                Section {
+                    Color.clear.frame(height: 72)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .keyboardDoneToolbar()
             .navigationTitle("我的")
             .sheet(isPresented: $showCrash) {
                 NavigationStack {
@@ -96,6 +105,7 @@ struct SettingsView: View {
             TextField("", text: binding)
                 .multilineTextAlignment(.trailing)
                 .autocapitalization(.none).autocorrectionDisabled()
+                .submitLabel(.done)
                 .foregroundColor(Theme.muted)
         }
     }

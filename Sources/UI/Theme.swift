@@ -1,4 +1,21 @@
 import SwiftUI
+import UIKit
+
+/// 键盘上方「完成」按钮：所有输入页共用，点它收键盘。
+extension View {
+    func keyboardDoneToolbar() -> some View {
+        toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                    to: nil, from: nil, for: nil)
+                }
+                .fontWeight(.semibold)
+            }
+        }
+    }
+}
 
 enum Theme {
     static let accent = Color(red: 0.91, green: 0.42, blue: 0.21)      // BeefTV orange #E86C36

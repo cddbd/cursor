@@ -26,8 +26,10 @@ struct ProjectsView: View {
                         }
                     }
                     .padding(16)
+                    .padding(.bottom, 88)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(Theme.bg)
             .navigationTitle("项目")
             .toolbar {

@@ -29,7 +29,9 @@ struct AssistantView: View {
                             }
                         }
                         .padding(16)
+                        .padding(.bottom, 24)
                     }
+                    .scrollDismissesKeyboard(.interactively)
                     .onChange(of: messages.count) { _ in
                         withAnimation { proxy.scrollTo(messages.last?.id, anchor: .bottom) }
                     }
@@ -64,6 +66,7 @@ struct AssistantView: View {
                 .background(Theme.bg)
             }
             .background(Theme.bg)
+            .keyboardDoneToolbar()
             .navigationTitle("创作助手")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
