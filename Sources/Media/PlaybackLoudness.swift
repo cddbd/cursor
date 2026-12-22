@@ -26,13 +26,13 @@ struct PlaybackLoudness {
         recovery = 1 - exp(-1 / (sampleRate * 0.005))
     }
 
+    /// Segment boundaries (including the stream restart a rate change can
+    /// cause) must not drop the envelope back to unity gain: that dip is
+    /// heard as the sound cutting out for a moment. Keep gain/target/history,
+    /// only restart the measurement block.
     mutating func reset() {
         framesInBlock = 0
         energy = 0
-        meanSquare = 0
-        target = 1
-        gain = 1
-        peakGain = 1
     }
 
     /// For planar stereo, pass the second channel in `right`. Otherwise PCM is interleaved.

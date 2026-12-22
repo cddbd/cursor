@@ -10,29 +10,17 @@ extension Notification.Name {
     static let hongguoPlaybackSeekCompleted = Notification.Name("HongguoPlaybackSeekCompleted")
 }
 
-/// Eases rate changes over ~180ms. A hard 1x->2x jump makes the audio time-pitch
-/// unit reset and the sound audibly cuts out for a moment; stepping the rate
-/// lets it track continuously instead.
+/// Applies a rate change in one step via playImmediately(atRate:).
+/// With automaticallyWaitsToMinimizeStalling on, assigning player.rate makes
+/// AVPlayer pause into waitingToPlayAtSpecifiedRate until it judges the buffer
+/// deep enough for the new rate -- that wait is the audible cut on long-press
+/// 2x and on release. Stepping the rate (the old ramp) re-triggered that
+/// evaluation six times. playImmediately skips the wait entirely.
 @MainActor
-final class PlaybackRateRamp {
-    private var task: Task<Void, Never>?
-    func cancel() { task?.cancel(); task = nil }
-    func ramp(_ player: AVPlayer, to target: Float) {
-        cancel()
-        let start = player.rate
-        guard start > 0, target > 0 else { return }
-        let delta = target - start
-        guard abs(delta) > 0.05 else { player.rate = target; return }
-        let steps = 6
-        task = Task { @MainActor in
-            for step in 1...steps {
-                if Task.isCancelled || player.rate <= 0 { return }
-                let fraction = Float(step) / Float(steps)
-                let eased = fraction * fraction * (3 - 2 * fraction)
-                player.rate = start + delta * eased
-                if step < steps { try? await Task.sleep(for: .milliseconds(30)) }
-            }
-        }
+enum PlaybackRateChange {
+    static func apply(_ player: AVPlayer, to target: Float) {
+        guard target > 0, player.rate > 0 else { return }
+        player.playImmediately(atRate: target)
     }
 }
 
@@ -154,7 +142,6 @@ final class PlayerSession: ObservableObject {
     private var sceneActive = true
     private var watchToken: UUID?
     private var queueRecovery: Task<Void, Never>?
-    private let rateRamp = PlaybackRateRamp()
     private var initialSeekPending = false
     private var latestSeekTicket: UUID?
     private var currentURL: URL?
@@ -445,7 +432,7 @@ final class PlayerSession: ObservableObject {
         let waiting = qp.timeControlStatus == .waitingToPlayAtSpecifiedRate
         if playing != isPlaying { isPlaying = playing }
         if waiting != buffering { buffering = waiting }
-        if !playing && !waiting { endHold() }
+        if !playing && !waiting && !desiredAutoPlay { endHold() }
         if (surfaceDisplayed || pictureInPicture || app.backgroundPlayback), item.status == .readyToPlay, playing || !desiredAutoPlay {
             firstFrame(ticket: playID)
         }
@@ -645,8 +632,9 @@ final class PlayerSession: ObservableObject {
         if holding { holding = false }
         // A stale timeControlStatus after pausing must never resume playback.
         guard desiredAutoPlay, let player, player.rate > 0, player.rate != playbackRate else { return }
-        if ramped { rateRamp.ramp(player, to: playbackRate) }
-        else { rateRamp.cancel(); player.rate = playbackRate }
+        _ = ramped
+        PlaybackRateChange.apply(player, to: playbackRate)
+        updateForwardBuffer()
     }
     func setQuality(_ quality: String) {
         if offlineOnly { showNotice("离线播放使用已下载的清晰度"); return }
@@ -667,8 +655,21 @@ final class PlayerSession: ObservableObject {
         prefetchStarted = false
         load(index: index, startAt: currentPos, autoPlay: shouldAutoPlay, seamless: true, checkQualityFallback: normalized)
     }
-    func beginHold() { guard isPlaying, rendered, !scrubbing, !holding, let player else { return }; holding = true; rateRamp.ramp(player, to: holdSpeed); Haptics.holdSpeedBegan() }
-    func endHold() { guard holding else { return }; holding = false; if let player, player.rate > 0 { rateRamp.ramp(player, to: playbackRate) } }
+    func beginHold() { guard isPlaying, rendered, !scrubbing, !holding, let player else { return }; holding = true; updateForwardBuffer(); PlaybackRateChange.apply(player, to: holdSpeed); Haptics.holdSpeedBegan() }
+    func endHold() { guard holding else { return }; holding = false; if let player, player.rate > 0 { PlaybackRateChange.apply(player, to: playbackRate) }; updateForwardBuffer() }
+
+    /// Forward buffer is measured in media seconds, so at 2x a 10s cushion is
+    /// only 5 real seconds. Scale the target with the effective rate so a
+    /// speed-up does not instantly look buffer-starved.
+    private func updateForwardBuffer() {
+        let rate = holding ? holdSpeed : playbackRate
+        let target = 10 * Double(max(1, rate))
+        for item in [activeItem, queuedItem, warmItem] {
+            if let item, item.preferredForwardBufferDuration != target {
+                item.preferredForwardBufferDuration = target
+            }
+        }
+    }
     func setSeeking(_ editing: Bool) {
         defer { refreshWatchTime() }
         endHold()

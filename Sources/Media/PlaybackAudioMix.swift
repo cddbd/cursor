@@ -36,7 +36,11 @@ enum PlaybackAudioMix {
             },
             prepare: { tap, _, format in
                 let state = MTAudioProcessingTapGetStorage(tap).assumingMemoryBound(to: TapState.self)
+                // Re-prepare happens on rate changes; keep the loudness envelope
+                // so gain does not dip back to unity mid-episode.
+                let loudness = state.pointee.loudness
                 state.pointee = TapState(format: format.pointee)
+                state.pointee.loudness = loudness
             },
             unprepare: nil,
             process: { tap, frames, flags, buffers, framesOut, flagsOut in

@@ -42,7 +42,6 @@ final class FeedPreview: ObservableObject {
     private var historyAtStart: LibraryEntry?
     private var retryReusedSource = false
     private var task: Task<Void, Never>?
-    private let rateRamp = PlaybackRateRamp()
     private var detailTask: Task<Void, Never>?
     private var ticket = UUID()
     private var stream: ProgressivePlayback?
@@ -444,14 +443,14 @@ final class FeedPreview: ObservableObject {
     /// Long-press anywhere on the picture: 2× while held, back to normal on release. Paused or ended previews ignore it.
     func beginHold() {
         guard let player, rendered, !paused, !ended, !holding else { return }
-        holding = true; rateRamp.ramp(player, to: 2)
+        holding = true; PlaybackRateChange.apply(player, to: 2)
         Haptics.holdSpeedBegan()
     }
 
     func endHold() {
         guard holding else { return }
         holding = false
-        if !paused, let player, player.rate > 0 { rateRamp.ramp(player, to: 1) }
+        if !paused, let player, player.rate > 0 { PlaybackRateChange.apply(player, to: 1) }
     }
 
     func toggle() {
