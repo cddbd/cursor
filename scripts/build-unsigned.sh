@@ -33,7 +33,7 @@ TASK_PACKAGE="$(mktemp -d "$TASK_ROOT/build/package.XXXXXX")"
 trap 'rm -rf "$TASK_PACKAGE"' EXIT
 mkdir -p "$TASK_PACKAGE/Payload"
 /usr/bin/ditto "$TASK_APP" "$TASK_PACKAGE/Payload/BeefTV.app"
-TASK_IPA="$TASK_ROOT/dist/ChengduoBeefTV-$TASK_VERSION-unsigned.ipa"
+TASK_IPA="$TASK_ROOT/dist/BeefTV-$TASK_VERSION-unsigned.ipa"
 TASK_ZIP_TMP="$TASK_PACKAGE/package.zip"
 (cd "$TASK_PACKAGE" && COPYFILE_DISABLE=1 /usr/bin/zip -qry "$TASK_ZIP_TMP" Payload)
 mv "$TASK_ZIP_TMP" "$TASK_IPA"
