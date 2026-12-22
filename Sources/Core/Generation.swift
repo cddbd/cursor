@@ -80,32 +80,23 @@ extension AppStore {
             ["role": "system", "content": system],
             ["role": "user", "content": idea]
         ]) { _ in }
-        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"),
-              let data = String(text[start...end]).data(using: .utf8),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let scenes = obj["scenes"] as? [[String: Any]], !scenes.isEmpty else {
+        guard let parsed = StoryboardParser.parse(text) else {
             throw APIError(message: "模型没返回可解析的分镜 JSON，换个说法再试")
         }
-        var title = ((obj["title"] as? String) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if title.isEmpty {
-            title = String(idea.prefix(14))
-        }
-        // 每镜头一行（首帧左、视频右），从画布左上起排，手机宽度内可读
+        var title = parsed.title
+        if title.isEmpty { title = String(idea.prefix(14)) }
+        let positions = CanvasMath.storyboardPositions(sceneCount: parsed.scenes.count)
         var newNodes: [CanvasNode] = []
         var newConns: [Connection] = []
         var prevVideo: CanvasNode? = nil
-        for (i, scene) in scenes.enumerated() {
-            let name = (scene["title"] as? String) ?? "镜头\(i + 1)"
-            let rowY = 60 + Double(i) * 300
-            let img = CanvasNode(kind: .image, title: "\(name) 首帧",
-                prompt: (scene["image_prompt"] as? String) ?? "",
-                x: 40, y: rowY)
-            let dur = (scene["duration"] as? NSNumber)?.intValue ?? 6
-            let vid = CanvasNode(kind: .video, title: "\(name) 视频",
-                prompt: (scene["video_prompt"] as? String) ?? "",
-                x: 300, y: rowY,
-                duration: max(4, min(15, dur)))
+        for (i, scene) in parsed.scenes.enumerated() {
+            let img = CanvasNode(kind: .image, title: "\(scene.title) 首帧",
+                prompt: scene.imagePrompt,
+                x: Double(positions[i].image.x), y: Double(positions[i].image.y))
+            let vid = CanvasNode(kind: .video, title: "\(scene.title) 视频",
+                prompt: scene.videoPrompt,
+                x: Double(positions[i].video.x), y: Double(positions[i].video.y),
+                duration: scene.duration)
             newNodes.append(img); newNodes.append(vid)
             newConns.append(Connection(from: img.id, to: vid.id))
             if let prev = prevVideo { newConns.append(Connection(from: prev.id, to: img.id)) }
@@ -117,6 +108,6 @@ extension AppStore {
         save()
         // 打开画布时镜头直接对准这批新节点
         requestCanvasFocus(ids: newNodes.map { $0.id })
-        return StoryboardResult(sceneCount: scenes.count, projectID: project.id, title: title)
+        return StoryboardResult(sceneCount: parsed.scenes.count, projectID: project.id, title: title)
     }
 }

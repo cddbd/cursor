@@ -15,6 +15,9 @@ if ! /usr/bin/python3 -c 'import sys; v=lambda s: tuple(int(x) for x in s.split(
     printf 'iOS SDK %s is older than %s; select an Xcode with iOS SDK %s or later (DEVELOPER_DIR) so iPhone Duo runs the app natively.\n' "$TASK_SDK" "$TASK_MIN_SDK" "$TASK_MIN_SDK" >&2
     exit 1
 fi
+printf 'Running canvas self-tests...\n'
+xcrun swiftc -o /tmp/beeftv-selftests Sources/Core/Models.swift Sources/Core/CanvasMath.swift Tests/main.swift
+/tmp/beeftv-selftests
 /usr/bin/python3 scripts/generate_project.py
 if ! /usr/bin/xcodebuild -project BeefTV.xcodeproj -scheme BeefTV \
     -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \

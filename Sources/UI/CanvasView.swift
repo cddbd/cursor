@@ -18,6 +18,8 @@ struct CanvasView: View {
     @State private var fittedProjectID: UUID? = nil
     @State private var viewportSize = CGSize(width: 390, height: 700)
     @State private var handledFocusToken = 0
+    @State private var panStart: CGSize? = nil
+    @State private var zoomStart: (scale: CGFloat, offset: CGSize)? = nil
 
     private let nodeW: CGFloat = 210
     private let nodeH: CGFloat = 250
@@ -275,16 +277,20 @@ struct CanvasView: View {
                 editingNodeID = node.id
             }
         }
-        .gesture(
-            DragGesture(minimumDistance: 6)
+        // 必须用 global 坐标系：local 坐标系随节点移动，translation 会反馈放大导致乱跳。
+        // highPriority 保证拖节点时画布平移不跟着动。
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 6, coordinateSpace: .global)
                 .onChanged { value in
                     if dragStart[node.id] == nil {
                         dragStart[node.id] = CGPoint(x: node.x, y: node.y)
                     }
                     guard let start = dragStart[node.id] else { return }
-                    let nx = Double(start.x + value.translation.width / scale)
-                    let ny = Double(start.y + value.translation.height / scale)
-                    store.updateNode(projectID: projectID, nodeID: node.id) { $0.x = nx; $0.y = ny }
+                    let pos = CanvasMath.draggedPosition(
+                        start: start, translation: value.translation, scale: Double(scale))
+                    store.updateNode(projectID: projectID, nodeID: node.id) {
+                        $0.x = Double(pos.x); $0.y = Double(pos.y)
+                    }
                 }
                 .onEnded { _ in dragStart[node.id] = nil }
         )
@@ -292,19 +298,28 @@ struct CanvasView: View {
 
     // MARK: Gestures / layout
     private var panGesture: some Gesture {
-        DragGesture(minimumDistance: 8)
+        DragGesture(minimumDistance: 8, coordinateSpace: .global)
             .onChanged { value in
-                offset = CGSize(width: lastOffset.width + value.translation.width,
-                                height: lastOffset.height + value.translation.height)
+                if panStart == nil { panStart = offset }
+                guard let start = panStart else { return }
+                offset = CGSize(width: start.width + value.translation.width,
+                                height: start.height + value.translation.height)
             }
-            .onEnded { _ in lastOffset = offset }
+            .onEnded { _ in panStart = nil; lastOffset = offset }
     }
     private var zoomGesture: some Gesture {
         MagnificationGesture()
             .onChanged { value in
-                scale = min(1.5, max(0.15, lastScale * value))
+                if zoomStart == nil { zoomStart = (scale, offset) }
+                guard let start = zoomStart else { return }
+                let cam = CanvasMath.zoomedCamera(
+                    startScale: Double(start.scale), startOffset: start.offset,
+                    magnification: Double(value), viewport: viewportSize)
+                scale = CGFloat(cam.scale); offset = cam.offset
             }
-            .onEnded { _ in lastScale = scale; lastOffset = offset }
+            .onEnded { _ in
+                zoomStart = nil; lastScale = scale; lastOffset = offset
+            }
     }
 
     private func addNode(_ kind: NodeKind) {
@@ -332,28 +347,16 @@ struct CanvasView: View {
     /// 若当前镜头里一个节点都看不到，强制重新对准全部节点。
     private func ensureNodesVisible(size: CGSize) {
         guard let project, !project.nodes.isEmpty, size.width > 10, size.height > 10 else { return }
-        let viewport = CGRect(origin: .zero, size: size)
-        let anyVisible = project.nodes.contains { node in
-            let rect = CGRect(x: offset.width + CGFloat(node.x) * scale,
-                              y: offset.height + CGFloat(node.y) * scale,
-                              width: nodeW * scale, height: nodeH * scale)
-            return rect.intersects(viewport)
-        }
-        if !anyVisible { fit(size: size) }
+        let visible = CanvasMath.anyNodeVisible(
+            nodes: project.nodes.map { (x: $0.x, y: $0.y) },
+            offset: offset, scale: Double(scale), viewport: size)
+        if !visible { fit(size: size) }
     }
     private func fitTo(nodes: [CanvasNode], size: CGSize) {
-        let minX = nodes.map { $0.x }.min() ?? 0
-        let minY = nodes.map { $0.y }.min() ?? 0
-        let maxX = (nodes.map { $0.x }.max() ?? 0) + Double(nodeW)
-        let maxY = (nodes.map { $0.y }.max() ?? 0) + Double(nodeH)
-        let w = max(1, maxX - minX), h = max(1, maxY - minY)
-        // 竖排分镜很高：按宽度定缩放，保证每行可读，上下平移看全
-        let s = min(1.0, max(0.3, Double(size.width - 32) / w))
-        scale = CGFloat(s); lastScale = scale
-        offset = CGSize(width: 16 - CGFloat(minX) * scale,
-                        height: 24 - CGFloat(minY) * scale)
-        lastOffset = offset
-        _ = h
+        let cam = CanvasMath.focusTransform(
+            nodes: nodes.map { (x: $0.x, y: $0.y) }, viewport: size)
+        scale = CGFloat(cam.scale); lastScale = scale
+        offset = cam.offset; lastOffset = offset
     }
     private func fit(size: CGSize) {
         guard size.width > 10, size.height > 10 else { return }
@@ -363,15 +366,9 @@ struct CanvasView: View {
             offset = CGSize(width: 20, height: 20); lastOffset = offset
             return
         }
-        let minX = project.nodes.map { $0.x }.min() ?? 0
-        let minY = project.nodes.map { $0.y }.min() ?? 0
-        let maxX = (project.nodes.map { $0.x }.max() ?? 0) + Double(nodeW)
-        let maxY = (project.nodes.map { $0.y }.max() ?? 0) + Double(nodeH)
-        let w = max(1, maxX - minX), h = max(1, maxY - minY)
-        let s = min(1.5, max(0.15, min(Double(size.width - 32) / w, Double(size.height - 140) / h)))
-        scale = CGFloat(s); lastScale = scale
-        offset = CGSize(width: (size.width - CGFloat(w) * scale) / 2 - CGFloat(minX) * scale,
-                        height: max(16, (size.height - CGFloat(h) * scale) / 2) - CGFloat(minY) * scale)
-        lastOffset = offset
+        let cam = CanvasMath.fitTransform(
+            nodes: project.nodes.map { (x: $0.x, y: $0.y) }, viewport: size)
+        scale = CGFloat(cam.scale); lastScale = scale
+        offset = cam.offset; lastOffset = offset
     }
 }
