@@ -338,7 +338,6 @@ final class TimelineExporter {
         let comp = AVMutableVideoComposition()
         comp.renderSize = renderSize
         comp.frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, doc.fps)))
-        comp.backgroundColor = UIColor.black.cgColor
 
         // Segment boundaries: every clip edge + transition fade ends.
         var bounds: Set<Double> = [0, total]
