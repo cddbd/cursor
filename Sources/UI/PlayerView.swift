@@ -1279,7 +1279,7 @@ struct PlayerScreen: View {
                     session.showNotice("发送结果尚未确认，请稍后刷新核对，避免重复发送。")
                     danmakuComposerVisible = false
                 case .rejected(let code):
-                    session.showNotice("红果未接受弹幕（错误码 \(code)）。")
+                    session.showNotice("弹幕发送失败（错误码 \(code)）。")
                 default:
                     session.showNotice(error.localizedDescription)
                 }

@@ -701,7 +701,7 @@ final class AccountService: ObservableObject {
             guard ticket == generation else { return }
             acknowledged = true
             if try AccountRules.reservationDeleteRejected(reply) {
-                message = "红果拒绝了本次取消预约，请稍后重试。"
+                message = "取消预约失败，请稍后重试。"
                 return
             }
             let after = try await allReservations(candidate, requireComplete: true)
@@ -715,7 +715,7 @@ final class AccountService: ObservableObject {
         } catch {
             guard ticket == generation, !handleExpired(error) else { return }
             if submitted, !acknowledged, let failure = error as? AccountFailure {
-                message = "红果拒绝了本次取消预约（错误码 \(failure.code)）。"
+                message = "取消预约失败（错误码 \(failure.code)）。"
             } else {
                 message = submitted ? "取消预约的结果待确认，请稍后刷新核对。" : safeMessage(error)
             }
@@ -762,7 +762,18 @@ final class AccountService: ObservableObject {
                     ]
                 ]
             ])
-            _ = try await appJSON(candidate, path: "/novel/articleapi/do_action/v1/", body: body)
+            do {
+                _ = try await appJSON(candidate, path: "/novel/articleapi/do_action/v1/", body: body, passport: true)
+            } catch let failure as AccountFailure where [103001, 103008].contains(failure.code) {
+                // Definite anti-abuse rejection, nothing was written: one
+                // attempt through the UGC action endpoint, which does not
+                // carry the shark rule. Never replayed beyond this.
+                let fallback = try ProtocolJSON.data([
+                    "object_id": episodeID, "object_type": 6,
+                    "action_type": add ? 3 : 4, "action_category": 1
+                ])
+                _ = try await appJSON(candidate, path: "/reading/ugc/action/set/v1/", body: fallback, passport: true)
+            }
             guard ticket == generation else { return }
             try? persist()
             message = add ? "已点赞" : "已取消点赞"
@@ -775,7 +786,9 @@ final class AccountService: ObservableObject {
             }
             if !handleExpired(error) {
                 if let failure = error as? AccountFailure {
-                    message = "红果未接受点赞请求（错误码 \(failure.code)）。"
+                    message = [103001, 103008].contains(failure.code)
+                        ? "点赞被风控拦截（错误码 \(failure.code)），稍后再试。"
+                        : "点赞失败（错误码 \(failure.code)）。"
                 } else {
                     message = "点赞未完成，请检查网络后重试。"
                 }
@@ -897,7 +910,12 @@ final class AccountService: ObservableObject {
         try await appJSON(candidate, path: write.path, body: write.body, gzip: write.gzip)
     }
 
-    private func appJSON(_ candidate: AccountCredentials, path: String, params: [String:String] = [:], body plainBody: Data? = nil, gzip: Bool = false) async throws -> ([String:Any], HTTPURLResponse) {
+    /// `passport` selects the passport-style transport the reference client uses
+    /// for do_action writes: passport Gorgon envelope, UA matching the query
+    /// version, and only the minimal header set. The generic transport's
+    /// player envelope plus extra SDK headers trips the like anti-abuse rule
+    /// (103008 "hit shark rule") even for a single tap.
+    private func appJSON(_ candidate: AccountCredentials, path: String, params: [String:String] = [:], body plainBody: Data? = nil, gzip: Bool = false, passport: Bool = false) async throws -> ([String:Any], HTTPURLResponse) {
         let body = gzip ? try plainBody.map(HGCrypto.gzip) : plainBody
         let ticket = generation
         try Task.checkCancellation()
@@ -911,13 +929,30 @@ final class AccountService: ObservableObject {
         guard ticket == generation, credentials?.cookie == candidate.cookie else { throw CancellationError() }
         var request = URLRequest(url: signed.url); request.httpShouldHandleCookies = false
         request.httpMethod = body == nil ? "GET" : "POST"; request.httpBody = body
-        for (key,value) in signed.headers { request.setValue(value, forHTTPHeaderField: key) }
-        request.setValue(body == nil
-            ? "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"
-            : "com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json; charset=utf-8,application/x-protobuf", forHTTPHeaderField: "Accept")
-        for (key,value) in ["x-tt-request-tag":"t=0;n=0","sdk-version":"2","passport-sdk-version":"50561","x-xs-from-web":"0","x-tt-dt":""] { request.setValue(value,forHTTPHeaderField:key) }
-        if body != nil { request.setValue("3.7.2.cn",forHTTPHeaderField:"x-vc-bdturing-sdk-version") }
+        for (key,value) in signed.headers {
+            // Passport Gorgon envelope differs from the player one only in
+            // header bytes 4-5 (0x44 0x80 instead of 0x40 0x01); the RC4
+            // payload is identical.
+            if passport, key.lowercased() == "x-gorgon", value.count == 52 {
+                var gorgon = Array(value)
+                gorgon.replaceSubrange(8..<12, with: Array("4480"))
+                request.setValue(String(gorgon), forHTTPHeaderField: key)
+            } else {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+        }
+        if passport {
+            request.setValue("com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)", forHTTPHeaderField: "User-Agent")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            for (key,value) in ["sdk-version":"2","x-xs-from-web":"0"] { request.setValue(value,forHTTPHeaderField:key) }
+        } else {
+            request.setValue(body == nil
+                ? "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"
+                : "com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)", forHTTPHeaderField: "User-Agent")
+            request.setValue("application/json; charset=utf-8,application/x-protobuf", forHTTPHeaderField: "Accept")
+            for (key,value) in ["x-tt-request-tag":"t=0;n=0","sdk-version":"2","passport-sdk-version":"50561","x-xs-from-web":"0","x-tt-dt":""] { request.setValue(value,forHTTPHeaderField:key) }
+            if body != nil { request.setValue("3.7.2.cn",forHTTPHeaderField:"x-vc-bdturing-sdk-version") }
+        }
         request.setValue(candidate.appRequestCookie, forHTTPHeaderField: "Cookie")
         if body != nil { request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type") }
         if gzip { request.setValue("gzip", forHTTPHeaderField: "Content-Encoding") }

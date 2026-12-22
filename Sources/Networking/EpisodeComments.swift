@@ -34,7 +34,7 @@ enum EpisodeCommentError: LocalizedError {
         case .invalidResponse: return "评论服务未返回有效数据，请稍后重试。"
         case .invalidCursor: return "评论分页未能继续，请刷新评论。"
         case .mismatchedEpisode: return "评论结果与当前分集不一致，请刷新评论。"
-        case .rejected(let code): return "红果未接受评论请求（错误码 \(code)）。"
+        case .rejected(let code): return "评论发送失败（错误码 \(code)）。"
         case .http(let status): return "评论服务暂时不可用（HTTP \(status)）。"
         case .sendUnconfirmed: return "发送结果尚未确认，请刷新评论核对，避免重复发送。"
         }

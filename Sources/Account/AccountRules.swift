@@ -223,8 +223,8 @@ enum AccountRules {
 
     /// A non-zero business code is a definite refusal of the write, not an unknown outcome (Android issue #7).
     static func reserveRefusal(code: Int) -> String {
-        code == 101144 ? "红果风控拒绝了本次预约（错误码 101144），未写入账号；可稍后重试或在官方 App 预约"
-            : "红果拒绝了本次预约（错误码 \(code)），未写入账号"
+        code == 101144 ? "预约被风控拦截（错误码 101144），未写入账号；可稍后重试"
+            : "预约失败（错误码 \(code)），未写入账号"
     }
 
     static func reservationItemID(_ raw: Any?) -> String? {
@@ -275,8 +275,8 @@ enum AccountRules {
     }
 
     static func favoriteRefusal(code: Int) -> String {
-        code == 101144 ? "红果风控拒绝了本次收藏操作（错误码 101144），未写入账号；可稍后重试或在官方 App 操作"
-            : "红果拒绝了本次收藏操作（错误码 \(code)），未写入账号"
+        code == 101144 ? "收藏被风控拦截（错误码 101144），未写入账号；可稍后重试"
+            : "收藏失败（错误码 \(code)），未写入账号"
     }
 
     static func likes(_ raw: [String: Any]) -> [Drama] {
