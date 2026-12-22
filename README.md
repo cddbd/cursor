@@ -47,3 +47,5 @@ Phase 2-7 全部集成：分镜脚本/音频/主体卡/Markdown/分组/导演台
 <!-- retrigger 2 -->
 <!-- retrigger 3 -->
 <!-- retrigger 4 -->
+
+<!-- retrigger 2.0.1 -->
