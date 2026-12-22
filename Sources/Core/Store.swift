@@ -170,7 +170,7 @@ final class AppStore: ObservableObject {
     /// UserDefaults, token in Keychain account "backend-token";
     /// capabilities cached from the last /health. Glue in
     /// BackendRuntime.swift.
-    @Published var backendURL: String = "" {
+    @Published var backendURL: String = "https://beeftv.7myz.cn" {
         didSet { UserDefaults.standard.set(backendURL,
                                            forKey: "backendURL") }
     }
@@ -284,7 +284,9 @@ final class AppStore: ObservableObject {
             enabledSkillIDs = Set(SkillCatalog.builtin.map { $0.id })
         }
         // Phase 7: backend service + sync bookkeeping + MCP servers.
-        backendURL = d.string(forKey: "backendURL") ?? ""
+        let savedBackendURL = d.string(forKey: "backendURL") ?? ""
+        backendURL = savedBackendURL.isEmpty
+            ? "https://beeftv.7myz.cn" : savedBackendURL
         backendToken = Keychain.load(account: "backend-token")
         if let saved = d.dictionary(forKey: "syncRevisions")
             as? [String: Int] {
