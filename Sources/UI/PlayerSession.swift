@@ -103,6 +103,9 @@ final class PlayerSession: ObservableObject {
     /// Speed locked by swiping down during a hold; survives release, pause and episode changes until swiped up or changed manually.
     @Published private(set) var lockedSpeed: Float?
     @Published private(set) var endMessage: String?
+    /// Next season the official side has opened for reservation, set when the
+    /// last episode finishes; the player offers 预约下一季 right there.
+    @Published private(set) var nextSeasonWork: RelatedWork?
     /// Transient notice shown once when a manually selected quality fell back to the closest available track.
     @Published private(set) var qualityNotice: String?
     /// Kept separate from the online preference. An empty definition is still a downloaded item.
@@ -290,7 +293,7 @@ final class PlayerSession: ObservableObject {
         lastAdvancePosition = saved; lastAdvanceAt = Date(); preparingSince = Date()
         if !(keepVisibleFrame && sameEpisode) { duration = 0 }
         preparing = true; stage = "正在获取播放地址"; progress = 0; error = nil
-        rendered = false; endMessage = nil; holding = false; scrubbing = false; prefetchStarted = false; finished = false
+        rendered = false; endMessage = nil; nextSeasonWork = nil; holding = false; scrubbing = false; prefetchStarted = false; finished = false
         if !keepVisibleFrame { videoSize = .zero }
 
         var downloaded: String?
@@ -918,7 +921,7 @@ final class PlayerSession: ObservableObject {
         duration = (length.isFinite && length > 0) ? length : 0
         previewPosition = 0
         preparing = false; buffering = !nextItem.isPlaybackLikelyToKeepUp; error = nil
-        rendered = false; endMessage = nil; holding = false; scrubbing = false; prefetchStarted = false; finished = false
+        rendered = false; endMessage = nil; nextSeasonWork = nil; holding = false; scrubbing = false; prefetchStarted = false; finished = false
         stallRecoveries = 0; lastAdvancePosition = 0; lastAdvanceAt = Date(); preparingSince = nil
         stream?.resume()
         desiredAutoPlay = desiredAutoPlay && app.autoNext && !sleepTimer.blocksAutoAdvance
@@ -1027,7 +1030,9 @@ final class PlayerSession: ObservableObject {
         if next.upcoming {
             let release = (try? await DramaAPI.shared.upcomingRelease(id: next.id, title: next.drama.title)) ?? ""
             guard !stopped, finished else { return }
-            endMessage = "已播完最后一集，\(next.season)\(release.isEmpty ? "待上线" : release)，可在详情页预约"
+            var work = next; work.releaseText = release
+            nextSeasonWork = work
+            endMessage = "已播完最后一集，\(next.season)\(release.isEmpty ? "待上线" : release)"
         }
         else if app.autoNext && (!isAppBackgrounded || !app.backgroundPlayback) { app.play(next.drama) }
         else { endMessage = "已播完最后一集，\(next.season)可在详情页观看" }

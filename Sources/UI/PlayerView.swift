@@ -16,6 +16,8 @@ struct PlayerScreen: View {
     @StateObject private var surface = PlayerSurface()
     @StateObject private var volumeController = SystemVolumeController()
     @State private var episodesVisible = false
+    @State private var reservationChange: ReservationChange?
+    @ObservedObject private var localReservations = LocalReservations.shared
     @State private var pendingSeason: SeasonPlayback?
     @State private var speedsVisible = false
     @State private var danmakuVisible = false
@@ -227,6 +229,7 @@ struct PlayerScreen: View {
             .onChange(of: session.app.preloadNext) { _ in session.preferencesChanged() }
             .onChange(of: session.app.autoNext) { _ in session.preferencesChanged() }
             .onChange(of: session.app.backgroundPlayback) { _ in session.preferencesChanged() }
+            .reservationConfirmation($reservationChange, account: account)
             .onChange(of: account.message) { text in
                 if let text, !text.isEmpty {
                     session.showNotice(text)
@@ -338,7 +341,32 @@ struct PlayerScreen: View {
                     }.buttonStyle(.plain).accessibilityLabel("继续播放").accessibilityIdentifier("player.resume")
                 }
                 Spacer(minLength: 10)
-                if let end = session.endMessage { chrome { Text(end).font(.caption).foregroundStyle(.white.opacity(0.82)).padding(.bottom, 10) } }
+                if let end = session.endMessage {
+                    chrome {
+                        VStack(spacing: 8) {
+                            Text(end).font(.caption).foregroundStyle(.white.opacity(0.82))
+                            if let work = session.nextSeasonWork {
+                                let reserved = account.authenticated ? account.isReserved(work.id) : localReservations.contains(work.id)
+                                Button {
+                                    if account.authenticated {
+                                        let owner = account.playbackToken
+                                        reservationChange = reserved ? .cancel(work.drama, owner: owner) : .reserve(work, owner: owner)
+                                    } else {
+                                        reservationChange = reserved ? .removeLocal(work.drama) : .local(work)
+                                    }
+                                } label: {
+                                    Label(reserved ? "已预约下一季" : "预约下一季，上线提醒我", systemImage: reserved ? "bell.fill" : "bell")
+                                        .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                        .padding(.horizontal, 18).frame(minHeight: 44)
+                                        .background(Color(hex: 0xC94426), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(account.busy)
+                                .accessibilityIdentifier("player.reserveNextSeason")
+                            }
+                        }.padding(.bottom, 10)
+                    }
+                }
                 chrome {
                     if landscape {
                         landscapeBottomBar(compact: geometry.size.height < 420)

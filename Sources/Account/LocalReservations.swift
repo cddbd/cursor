@@ -54,7 +54,36 @@ final class LocalReservations: NSObject, ObservableObject {
         message = nil
         let item = DeviceReservation(drama: work.drama, text: work.releaseText)
         guard commit([item] + entries) else { return }
-        Task { await refresh() }
+        Task { await ensureReminders(); await refresh() }
+    }
+
+    /// First reservation asks for notification permission and turns上线提醒 on;
+    /// a denied or already-decided status is left as the user set it.
+    func ensureReminders() async {
+        guard !remindersEnabled else { return }
+        let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        if status == .notDetermined || status == .authorized || status == .provisional {
+            await setReminders(true)
+        }
+    }
+
+    /// Shadow entry for an account reservation, so上线检查与本地通知覆盖账号预约
+    /// (including ones made in the official app and synced in). The calendar
+    /// merge dedups it against the cloud row.
+    func addShadow(drama: Drama, text: String) {
+        let plainID = CloudReservation.unprefixed(drama.id)
+        guard ProtocolJSON.identifier(plainID) != nil, !contains(plainID), !contains(drama.id) else { return }
+        let plain = Drama(id: plainID, title: drama.title, coverURL: drama.coverURL,
+                          summary: drama.summary, episodeCount: drama.episodeCount)
+        guard commit([DeviceReservation(drama: plain, text: text)] + entries) else { return }
+        Task { await ensureReminders(); await refresh() }
+    }
+
+    func remove(id: String) {
+        let removed = entries.filter { $0.identifiers.contains(id) || $0.identifiers.contains(CloudReservation.unprefixed(id)) }
+        guard !removed.isEmpty,
+              commit(entries.filter { !$0.identifiers.contains(id) && !$0.identifiers.contains(CloudReservation.unprefixed(id)) }) else { return }
+        cancelReminders(for: removed)
     }
 
     func remove(_ drama: Drama) {
@@ -72,7 +101,7 @@ final class LocalReservations: NSObject, ObservableObject {
             defer { requestingPermission = false }
             do {
                 guard try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) else {
-                    message = "请在系统设置中允许红果发送通知。"
+                    message = "请在系统设置中允许程多短剧发送通知。"
                     return
                 }
             } catch { message = "未能开启通知，请稍后重试。"; return }

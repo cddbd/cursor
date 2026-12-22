@@ -1,4 +1,5 @@
 import AVKit
+import BackgroundTasks
 import Combine
 import SwiftUI
 import UIKit
@@ -278,6 +279,35 @@ enum InterfaceOrientationLock {
 }
 
 final class ChengduoAppDelegate: NSObject, UIApplicationDelegate {
+    static let reservationTaskID = "cn.7myz.hongguo.reservation-refresh"
+
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // Local-notification上线提醒: iOS may wake the app in the background to
+        // re-check reservations; timing is system-scheduled, not a server push.
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.reservationTaskID, using: nil) { task in
+            guard let refresh = task as? BGAppRefreshTask else { task.setTaskCompleted(success: false); return }
+            Self.scheduleReservationRefresh()
+            let work = Task { @MainActor in
+                await LocalReservations.shared.refresh()
+                refresh.setTaskCompleted(success: true)
+            }
+            refresh.expirationHandler = { work.cancel() }
+        }
+        Self.scheduleReservationRefresh()
+        return true
+    }
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        Self.scheduleReservationRefresh()
+    }
+
+    private static func scheduleReservationRefresh() {
+        let request = BGAppRefreshTaskRequest(identifier: reservationTaskID)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 2 * 60 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         MainActor.assumeIsolated { InterfaceOrientationLock.mask }
     }

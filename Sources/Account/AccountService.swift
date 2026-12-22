@@ -394,6 +394,9 @@ final class AccountService: ObservableObject {
             let fetched = try await allReservations(candidate)
             guard ticket == generation else { return }
             reservations = fetched
+            for row in fetched where !row.online {
+                LocalReservations.shared.addShadow(drama: row.drama, text: row.publishText)
+            }
         } catch {
             guard ticket == generation else { return }
             if handleExpired(error) { return }
@@ -668,7 +671,10 @@ final class AccountService: ObservableObject {
             let after = try await allReservations(candidate)
             guard ticket == generation else { return }
             reservations = after; try? persist()
-            message = isReserved(work.id) ? "已确认云端预约成功" : "云端未确认本次预约，请稍后刷新核对；不会自动重试"
+            if isReserved(work.id) {
+                LocalReservations.shared.addShadow(drama: work.drama, text: work.releaseText)
+            }
+            message = isReserved(work.id) ? "已确认云端预约成功，上线会提醒你" : "云端未确认本次预约，请稍后刷新核对；不会自动重试"
         } catch {
             guard ticket == generation else { return }
             if !handleExpired(error) {
@@ -711,6 +717,7 @@ final class AccountService: ObservableObject {
                            Array(after.filter { !$0.online }.prefix(displayLimit))
             try? persist()
             let remains = after.contains { $0.matches(target.itemID) || $0.matches(target.displayID) || $0.matches(id) }
+            if !remains { LocalReservations.shared.remove(id: id) }
             message = remains ? "云端尚未确认取消预约，请稍后刷新核对。" : "已取消预约"
         } catch {
             guard ticket == generation, !handleExpired(error) else { return }
