@@ -293,7 +293,8 @@ actor DramaAPI {
             let rawTitle = ProtocolJSON.text(row["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
             let title = rawTitle.isEmpty || (!intro.isEmpty && intro.contains(rawTitle)) ? "第\(index)集" : String(rawTitle.prefix(30))
             let comments = max(0, ProtocolJSON.int64(row["comment_count"]))
-            episodes.append(Episode(id: id, index: index, title: title, commentCount: comments))
+            episodes.append(Episode(id: id, index: index, title: title, commentCount: comments,
+                                    likeCount: Self.likeCount(in: row)))
         }
         guard !episodes.isEmpty else { return nil }
         episodes.sort { $0.index < $1.index }
@@ -316,9 +317,27 @@ actor DramaAPI {
             hotScore: max(0, ProtocolJSON.int64(video["hot_score"])),
             heatText: Self.heatText(from: video),
             favorites: max(0, ProtocolJSON.int64(video["followed_cnt"])),
+            likes: Self.likeCount(in: video),
             serializing: serializing,
             updateFrequency: serializing == true ? String(frequency.prefix(64)) : ""
         )
+    }
+
+    /// Like count field name varies by payload version; digg_stat is requested
+    /// explicitly (disable_digg_stat=false), so check it and flat aliases.
+    static func likeCount(in dict: [String: Any]) -> Int64 {
+        for key in ["digg_count", "digg_cnt", "like_count", "like_cnt", "digg_num"] {
+            let value = ProtocolJSON.int64(dict[key])
+            if value > 0 { return value }
+        }
+        for key in ["digg_stat", "stat"] {
+            let nested = ProtocolJSON.dictionary(dict[key])
+            for field in ["digg_count", "digg_cnt", "count", "value"] {
+                let value = ProtocolJSON.int64(nested[field])
+                if value > 0 { return value }
+            }
+        }
+        return 0
     }
 
     /// A running series can also have status=1. Only series_status describes publication.

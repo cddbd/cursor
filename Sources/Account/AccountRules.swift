@@ -288,7 +288,13 @@ enum AccountRules {
             let id = first(video["series_id"], row["series_id"], row["book_id"]), title = first(row["series_title"], video["title"], row["book_name"])
             guard !video.isEmpty, ProtocolJSON.identifier(id) != nil, !title.isEmpty, seen.insert(id).inserted else { continue }
             let count = [video["episode_cnt"], video["episode_count"], row["episode_cnt"]].map { ProtocolJSON.integer($0) }.first { $0 > 0 } ?? 0
-            let liked = Int64(ProtocolJSON.integer(video["user_digg_timestamp_ms"]))
+            // mixed_data_list can carry rows the user never liked; only a real
+            // digg timestamp/flag proves the like, otherwise show not-liked.
+            let liked = Int64(ProtocolJSON.integer(video["user_digg_timestamp_ms"] ?? row["user_digg_timestamp_ms"]))
+            let diggFlag = ["is_digg", "user_digg", "has_digg", "digged", "is_liked"].contains {
+                ProtocolJSON.bool(video[$0]) || ProtocolJSON.bool(row[$0])
+            }
+            guard liked > 0 || diggFlag else { continue }
             let drama = Drama(id: id, title: title, coverURL: first(row["series_cover_url"], video["cover"], video["cover_url"], video["thumb_url"]).replacingOccurrences(of: "\\/", with: "/"),
                               summary: first(row["series_intro"], video["video_desc"]), episodeCount: count)
             rows.append((drama, liked > 0 ? liked : Int64(ProtocolJSON.integer(video["create_time"])) * 1000))

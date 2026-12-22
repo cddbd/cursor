@@ -52,16 +52,18 @@ struct Episode: Identifiable, Codable, Hashable, Sendable {
     let index: Int
     let title: String
     var commentCount: Int64 = 0
+    var likeCount: Int64 = 0
 
-    init(id: String, index: Int, title: String, commentCount: Int64 = 0) {
+    init(id: String, index: Int, title: String, commentCount: Int64 = 0, likeCount: Int64 = 0) {
         self.id = id
         self.index = index
         self.title = title
         self.commentCount = max(0, commentCount)
+        self.likeCount = max(0, likeCount)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, index, title, commentCount
+        case id, index, title, commentCount, likeCount
     }
 
     init(from decoder: Decoder) throws {
@@ -70,6 +72,7 @@ struct Episode: Identifiable, Codable, Hashable, Sendable {
         index = try fields.decode(Int.self, forKey: .index)
         title = try fields.decode(String.self, forKey: .title)
         commentCount = max(0, try fields.decodeIfPresent(Int64.self, forKey: .commentCount) ?? 0)
+        likeCount = max(0, try fields.decodeIfPresent(Int64.self, forKey: .likeCount) ?? 0)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -78,6 +81,7 @@ struct Episode: Identifiable, Codable, Hashable, Sendable {
         try fields.encode(index, forKey: .index)
         try fields.encode(title, forKey: .title)
         if commentCount > 0 { try fields.encode(commentCount, forKey: .commentCount) }
+        if likeCount > 0 { try fields.encode(likeCount, forKey: .likeCount) }
     }
 }
 
@@ -99,6 +103,7 @@ struct DramaDetail: Sendable {
     var hotScore: Int64 = 0
     var heatText: String = ""
     var favorites: Int64 = 0
+    var likes: Int64 = 0
     /// Only known when the catalogue explicitly reports a running or completed series.
     var serializing: Bool? = nil
     var updateFrequency: String = ""

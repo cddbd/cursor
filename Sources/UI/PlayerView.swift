@@ -58,6 +58,7 @@ struct PlayerScreen: View {
     @State private var openLevel: PlayerLevelControl?
     @State private var touchingLevel: PlayerLevelControl?
     @State private var initialFavorite: Bool?
+    @State private var initialLiked: Bool?
     private var touchLocked: Bool { orientationBeforeTouchLock != nil }
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
@@ -903,6 +904,13 @@ struct PlayerScreen: View {
         let commentText = SeriesMetricFormat.railCount(currentEpisodeCommentCount, fallback: "评论")
         let liked = account.isLiked(session.detail.drama)
         let likeBusy = account.likeBusyIDs.contains(session.detail.drama.id)
+        let initialLike = initialLiked ?? liked
+        let likeDelta: Int64 = (liked && !initialLike) ? 1 : ((!liked && initialLike) ? -1 : 0)
+        let episodeLikes = session.detail.episodes.indices.contains(session.index)
+            ? session.detail.episodes[session.index].likeCount : 0
+        let baseLikes = episodeLikes > 0 ? episodeLikes : session.detail.likes
+        let displayLikes = baseLikes > 0 ? max(0, baseLikes + likeDelta) : 0
+        let likeText = SeriesMetricFormat.railCount(displayLikes, fallback: liked ? "已点赞" : "点赞")
         return VStack(spacing: 7) {
             Button { Task { await account.toggleLike(session.detail.drama, episodeID: session.episode.id) } } label: {
                 VStack(spacing: 3) {
@@ -914,7 +922,7 @@ struct PlayerScreen: View {
                             .foregroundStyle(liked ? Color(hex: 0xFF4D5E) : .white)
                             .frame(height: 28)
                     }
-                    Text(liked ? "已点赞" : "点赞")
+                    Text(likeText)
                         .font(.caption2.weight(.medium))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
@@ -970,8 +978,8 @@ struct PlayerScreen: View {
         }
         .shadow(color: .black.opacity(0.65), radius: 4, y: 1)
         .buttonStyle(.plain)
-        .onAppear { initialFavorite = model.isFavorite(session.detail.drama) }
-        .onChange(of: session.detail.drama.id) { _ in initialFavorite = model.isFavorite(session.detail.drama) }
+        .onAppear { initialFavorite = model.isFavorite(session.detail.drama); initialLiked = account.isLiked(session.detail.drama) }
+        .onChange(of: session.detail.drama.id) { _ in initialFavorite = model.isFavorite(session.detail.drama); initialLiked = account.isLiked(session.detail.drama) }
     }
 
     private var preparationPanel: some View {
