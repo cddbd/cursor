@@ -82,19 +82,21 @@ extension AppStore {
             throw APIError(message: "模型没返回可解析的分镜 JSON，换个说法再试")
         }
         let title = (obj["title"] as? String) ?? ""
-        let baseY = (project.nodes.map { $0.y }.max() ?? 0) + 280
+        // 已有节点下方起排；每镜头一行（首帧左、视频右），手机宽度内可读
+        let baseY = project.nodes.isEmpty ? 60 : (project.nodes.map { $0.y }.max() ?? 0) + 300
         var newNodes: [CanvasNode] = []
         var newConns: [Connection] = []
         var prevVideo: CanvasNode? = nil
         for (i, scene) in scenes.enumerated() {
             let name = (scene["title"] as? String) ?? "镜头\(i + 1)"
+            let rowY = baseY + Double(i) * 300
             let img = CanvasNode(kind: .image, title: "\(name) 首帧",
                 prompt: (scene["image_prompt"] as? String) ?? "",
-                x: 40 + Double(i) * 560, y: baseY)
+                x: 40, y: rowY)
             let dur = (scene["duration"] as? NSNumber)?.intValue ?? 6
             let vid = CanvasNode(kind: .video, title: "\(name) 视频",
                 prompt: (scene["video_prompt"] as? String) ?? "",
-                x: 300 + Double(i) * 560, y: baseY,
+                x: 300, y: rowY,
                 duration: max(4, min(15, dur)))
             newNodes.append(img); newNodes.append(vid)
             newConns.append(Connection(from: img.id, to: vid.id))
@@ -104,10 +106,13 @@ extension AppStore {
         mutateCurrent { p in
             p.nodes.append(contentsOf: newNodes)
             p.connections.append(contentsOf: newConns)
-            if !title.isEmpty && (p.name == "未命名项目" || p.nodes.count == newNodes.count) {
+            if !title.isEmpty && (p.name == "未命名项目" || p.name.hasPrefix("示例")
+                                  || p.nodes.count == newNodes.count) {
                 p.name = title
             }
         }
+        // 切到画布时镜头直接对准这批新节点，不让用户在旧节点里找
+        requestCanvasFocus(ids: newNodes.map { $0.id })
         return scenes.count
     }
 }

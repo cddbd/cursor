@@ -11,10 +11,13 @@ struct AssetItem: Identifiable {
 struct AssetsView: View {
     @EnvironmentObject var store: AppStore
     @State private var filter: NodeKind? = nil
+    @State private var currentOnly = true
     @State private var selected: AssetItem? = nil
 
     private var assets: [AssetItem] {
-        store.projects.flatMap { p in
+        let scope = currentOnly ? store.projects.filter { $0.id == store.currentProject?.id }
+                                : store.projects
+        return scope.flatMap { p in
             p.nodes.filter { $0.resultURL != nil && $0.kind != .text }
                 .map { AssetItem(projectName: p.name, node: $0) }
         }
@@ -27,6 +30,14 @@ struct AssetsView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    scopeChip("当前项目", active: currentOnly) { currentOnly = true }
+                    scopeChip("全部项目", active: !currentOnly) { currentOnly = false }
+                    Spacer()
+                    Text(store.currentProject?.name ?? "").font(.caption)
+                        .foregroundColor(Theme.muted).lineLimit(1)
+                }
+                .padding(.horizontal, 14).padding(.top, 12)
                 Picker("类型", selection: $filter) {
                     Text("全部").tag(NodeKind?.none)
                     Text("图片").tag(NodeKind?.some(.image))
@@ -37,7 +48,8 @@ struct AssetsView: View {
                 if assets.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "photo.stack").font(.largeTitle)
-                        Text("还没有生成好的素材\n去画布点「生成」，成品会出现在这里")
+                        Text(currentOnly ? "当前项目还没有生成好的素材\n去画布点「生成」，成品会出现在这里"
+                                     : "还没有生成好的素材\n去画布点「生成」，成品会出现在这里")
                             .multilineTextAlignment(.center).font(.subheadline)
                     }
                     .foregroundColor(Theme.muted)
@@ -58,6 +70,15 @@ struct AssetsView: View {
             .sheet(item: $selected) { asset in
                 AssetDetailView(asset: asset)
             }
+        }
+    }
+
+    private func scopeChip(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label).font(.subheadline).fontWeight(active ? .semibold : .regular)
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(active ? Theme.accent : Theme.card)
+                .foregroundColor(.white).cornerRadius(999)
         }
     }
 

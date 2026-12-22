@@ -63,6 +63,13 @@ final class AppStore: ObservableObject {
     @Published var videoModel: String { didSet { UserDefaults.standard.set(videoModel, forKey: "videoModel") } }
     @Published var apiKey: String { didSet { Keychain.save(apiKey) } }
     @Published var generatingNodeIDs: Set<UUID> = []
+    /// 助手建完分镜后请求画布把镜头对准新节点（跨 Tab 共享状态）
+    @Published var canvasFocusIDs: [UUID] = []
+    @Published var canvasFocusToken = 0
+    func requestCanvasFocus(ids: [UUID]) {
+        canvasFocusIDs = ids
+        canvasFocusToken += 1
+    }
 
     private var saveTask: Task<Void, Never>?
 

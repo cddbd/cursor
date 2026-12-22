@@ -41,6 +41,14 @@ struct AssistantView: View {
                 }
                 Divider()
                 VStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder").font(.caption)
+                        Text("当前项目：\(store.currentProject?.name ?? "无")")
+                            .font(.caption).lineLimit(1)
+                        Spacer()
+                        Text("分镜会建到这个项目").font(.caption2)
+                    }
+                    .foregroundColor(Theme.muted)
                     Toggle(isOn: $storyboardMode) {
                         Label("生成分镜到画布", systemImage: "rectangle.stack.badge.plus")
                             .font(.subheadline).fontWeight(.medium)

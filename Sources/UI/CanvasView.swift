@@ -12,6 +12,8 @@ struct CanvasView: View {
     @State private var connectFromID: UUID? = nil
     @State private var dragStart: [UUID: CGPoint] = [:]
     @State private var fittedProjectID: UUID? = nil
+    @State private var viewportSize = CGSize(width: 390, height: 700)
+    @State private var handledFocusToken = 0
 
     private let nodeW: CGFloat = 210
     private let nodeH: CGFloat = 250
@@ -55,16 +57,24 @@ struct CanvasView: View {
                         .cornerRadius(14).padding(14)
                     }
                 }
-                .onAppear { fitIfNeeded(size: geo.size) }
+                .onAppear {
+                    viewportSize = geo.size
+                    fitIfNeeded(size: geo.size)
+                    applyPendingFocus(size: geo.size)
+                }
+                .onChange(of: geo.size) { viewportSize = $0 }
                 .onChange(of: store.currentProjectID) { _ in
                     fittedProjectID = nil; fitIfNeeded(size: geo.size)
+                }
+                .onChange(of: store.canvasFocusToken) { _ in
+                    applyPendingFocus(size: geo.size)
                 }
             }
             .navigationTitle(store.currentProject?.name ?? "画布")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button { fit(size: UIScreen.main.bounds.size) } label: {
+                    Button { fit(size: viewportSize) } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
                     Menu {
@@ -153,8 +163,13 @@ struct CanvasView: View {
                         if let image = phase.image { image.resizable().scaledToFill() }
                         else { ProgressView() }
                     }
-                } else if node.kind == .video, let urlStr = node.resultURL, let url = URL(string: urlStr) {
-                    VideoPlayer(player: AVPlayer(url: url))
+                } else if node.kind == .video, node.resultURL != nil {
+                    // 卡片内不放播放器（会抢走点按/拖动）；点开节点在编辑页播放
+                    VStack(spacing: 6) {
+                        Image(systemName: "play.circle.fill").font(.largeTitle)
+                            .foregroundColor(Theme.accent)
+                        Text("视频已生成，点开播放").font(.caption).foregroundColor(Theme.muted)
+                    }
                 } else {
                     VStack(spacing: 6) {
                         Image(systemName: node.kind.icon).font(.title2).foregroundColor(Theme.muted)
@@ -247,14 +262,40 @@ struct CanvasView: View {
     }
 
     private func addNode(_ kind: NodeKind) {
+        // 新节点落在当前镜头中心，建完就能看见，不按计数排到屏幕外
         let count = store.currentProject?.nodes.count ?? 0
-        let node = CanvasNode(kind: kind, title: "新\(kind.label)节点",
-                              x: Double(40 + (count % 3) * 260),
-                              y: Double(60 + (count / 3) * 300))
+        let cascade = Double(count % 5) * 28
+        let cx = Double((viewportSize.width / 2 - offset.width) / scale) - Double(nodeW) / 2 + cascade
+        let cy = Double((viewportSize.height / 2 - offset.height) / scale) - Double(nodeH) / 2 + cascade
+        let node = CanvasNode(kind: kind, title: "新\(kind.label)节点", x: cx, y: cy)
         store.mutateCurrent { $0.nodes.append(node) }
         editingNodeID = node.id
     }
 
+    /// 助手建完分镜后把镜头对准新节点（切 Tab 回来 onAppear 也补一次）
+    private func applyPendingFocus(size: CGSize) {
+        guard store.canvasFocusToken != handledFocusToken,
+              let project = store.currentProject else { return }
+        handledFocusToken = store.canvasFocusToken
+        let targets = project.nodes.filter { store.canvasFocusIDs.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        fittedProjectID = project.id
+        fitTo(nodes: targets, size: size)
+    }
+    private func fitTo(nodes: [CanvasNode], size: CGSize) {
+        let minX = nodes.map { $0.x }.min() ?? 0
+        let minY = nodes.map { $0.y }.min() ?? 0
+        let maxX = (nodes.map { $0.x }.max() ?? 0) + Double(nodeW)
+        let maxY = (nodes.map { $0.y }.max() ?? 0) + Double(nodeH)
+        let w = max(1, maxX - minX), h = max(1, maxY - minY)
+        // 竖排分镜很高：按宽度定缩放，保证每行可读，上下平移看全
+        let s = min(1.0, max(0.3, Double(size.width - 32) / w))
+        scale = CGFloat(s); lastScale = scale
+        offset = CGSize(width: 16 - CGFloat(minX) * scale,
+                        height: 24 - CGFloat(minY) * scale)
+        lastOffset = offset
+        _ = h
+    }
     private func fitIfNeeded(size: CGSize) {
         guard let project = store.currentProject, fittedProjectID != project.id else { return }
         fittedProjectID = project.id
