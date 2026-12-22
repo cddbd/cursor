@@ -526,6 +526,7 @@ struct NodeEditorView: View {
         (project?.nodes ?? []).filter { $0.groupID == nodeID }
     }
 
+    @ViewBuilder
     private func groupSections(_ node: CanvasNode) -> some View {
         Section("分组") {
             Toggle("折叠（隐藏成员）", isOn: Binding(
