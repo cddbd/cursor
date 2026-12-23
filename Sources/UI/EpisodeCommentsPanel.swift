@@ -40,16 +40,21 @@ struct EpisodeCommentsPanel: View {
     let episodeNumber: Int
     let side: Bool
     let onClose: () -> Void
+    /// Reports the list's official total (and +1 after a successful post) so the
+    /// player's comment button matches what the panel shows.
+    var onTotal: ((Int64) -> Void)? = nil
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var account = AccountService.shared
     @StateObject private var comments: EpisodeCommentsModel
     @State private var emojiPackReady = false
     @State private var showsLogin = false
 
-    init(seriesID: String, episodeID: String, episodeNumber: Int, side: Bool, onClose: @escaping () -> Void) {
+    init(seriesID: String, episodeID: String, episodeNumber: Int, side: Bool, onClose: @escaping () -> Void,
+         onTotal: ((Int64) -> Void)? = nil) {
         self.episodeNumber = episodeNumber
         self.side = side
         self.onClose = onClose
+        self.onTotal = onTotal
         _comments = StateObject(wrappedValue: EpisodeCommentsModel(seriesID: seriesID, episodeID: episodeID))
     }
 
@@ -70,6 +75,9 @@ struct EpisodeCommentsPanel: View {
             emojiPackReady = DanmakuEmojiPack.shared.isReady
         }
         .onDisappear(perform: comments.stopReading)
+        .onChange(of: comments.total) { total in
+            if let total { onTotal?(total) }
+        }
         .onChange(of: account.guessOwner) { owner in
             comments.accountChanged(to: owner)
             if owner != nil { showsLogin = false }
@@ -434,6 +442,7 @@ private final class EpisodeCommentsModel: ObservableObject {
     }
 
     @Published private(set) var rows: [EpisodeComment] = []
+    @Published private(set) var total: Int64?
     @Published private(set) var loadedFirstPage = false
     @Published private(set) var loading = false
     @Published private(set) var readError: String?
@@ -535,6 +544,7 @@ private final class EpisodeCommentsModel: ObservableObject {
                     }
                 }
                 if draft == submittedDraft { draft = "" }
+                if let total { self.total = total + 1 }
                 sendStatus = SendStatus(message: "已发送", failed: false)
             } catch {
                 let message: String
@@ -587,6 +597,7 @@ private final class EpisodeCommentsModel: ObservableObject {
                     $0.isEmpty || self.cursors.contains($0) || self.consecutivePagesWithoutNewComments >= 2 ? nil : $0
                 }
                 rows = updatedRows
+                if replacing, let pageTotal = page.total { total = pageTotal }
                 loadedFirstPage = true
             } catch {
                 guard let self, !Task.isCancelled, readTicket == ticket, AccountService.shared.guessOwner == readingOwner else { return }

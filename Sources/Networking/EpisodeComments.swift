@@ -15,6 +15,10 @@ struct EpisodeComment: Identifiable, Equatable, Sendable {
 struct EpisodeCommentPage: Sendable {
     let comments: [EpisodeComment]
     let nextCursor: String?
+    /// Official per-episode comment total from common_list_info.total. This is the
+    /// number the comment list itself reports; the detail payload's comment_count
+    /// uses a wider scope (replies included) and disagrees with the list.
+    let total: Int64?
 }
 
 enum EpisodeCommentError: LocalizedError {
@@ -139,14 +143,15 @@ enum EpisodeCommentProtocol {
             return candidate.comment
         }
 
-        guard hasMore else { return EpisodeCommentPage(comments: comments, nextCursor: nil) }
+        let total = ProtocolJSON.int64(info["total"])
+        guard hasMore else { return EpisodeCommentPage(comments: comments, nextCursor: nil, total: max(0, total)) }
         let next = ProtocolJSON.text(info["cursor"])
         try validateCursor(next)
         guard next != cursor else { throw EpisodeCommentError.invalidCursor }
         if let offset = cursorOffset(next), offset <= (cursor.flatMap(cursorOffset) ?? 0) {
             throw EpisodeCommentError.invalidCursor
         }
-        return EpisodeCommentPage(comments: comments, nextCursor: next)
+        return EpisodeCommentPage(comments: comments, nextCursor: next, total: max(0, total))
     }
 
     static func postedComment(_ root: [String: Any], seriesID: String, episodeID: String) throws -> EpisodeComment? {

@@ -48,6 +48,7 @@ func checkEpisodeComments() throws {
     precondition(page.comments.first?.text == "离线评论" && page.comments.first?.likes == 3)
     precondition(page.comments.first?.avatarURL == nil, "A comment without an avatar keeps the placeholder")
     precondition(page.nextCursor == nextCursor, "Preserve the exact server cursor")
+    precondition(page.total == 42, "Comment button count comes from common_list_info.total")
 
     for unsetBook: Any in ["0", 0, "", NSNull()] {
         let matchingEpisode = comment(book: unsetBook, episode: UInt64(episodeID)!)

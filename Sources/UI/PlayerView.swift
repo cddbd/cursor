@@ -27,6 +27,13 @@ struct PlayerScreen: View {
     @State private var danmakuOffsetMs: Int64 = 0
     @State private var ownDanmaku: [OwnDanmaku] = []
     @State private var commentsVisible = false
+    /// Official comment-list totals by episode ID; the detail payload's
+    /// comment_count counts replies too and disagrees with the panel.
+    @State private var commentTotals: [String: Int64] = [:]
+    @State private var lastTapAt = Date.distantPast
+    @State private var tapPausedPlayback = false
+    @State private var tapFlashPause: Bool?
+    @State private var tapFlashToken = 0
     @State private var moreVisible = false
     @State private var moreSubview: PlayerMoreSubview = .main
     /// 短剧详情 over the player; the episode waits paused underneath and goes on when the sheet closes.
@@ -213,6 +220,13 @@ struct PlayerScreen: View {
             }
             // An episode that changes mid-drag (autoplay at the end of a 2× hold, for example) ends that drag. The
             // gesture view's own cancellation can arrive during a view update, where its state change is dropped.
+            .task(id: session.episode.id) {
+                let episodeID = session.episode.id
+                guard commentTotals[episodeID] == nil,
+                      let page = try? await account.episodeComments(seriesID: session.detail.drama.id, episodeID: episodeID, cursor: nil),
+                      let total = page.total else { return }
+                commentTotals[episodeID] = total
+            }
             .onChange(of: session.index) { _ in
                 dragCancelled()
                 if seekDragStart != nil { seekDragCancelled(); seekDragAbandoned = true }
@@ -302,7 +316,8 @@ struct PlayerScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .padding(.top, chromeHidden ? 8 : 58)
                     .allowsHitTesting(false)
-                    .transition(.scale(scale: 0.7).combined(with: .opacity)).zIndex(2.5)
+                    .id("holdSpeedBadge")
+                    .transition(.opacity).zIndex(2.5)
             } else if let notice = session.qualityNotice {
                 Text(notice).font(.caption.weight(.semibold)).foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 8)
@@ -323,6 +338,14 @@ struct PlayerScreen: View {
                     .position(x: heart.point.x * geometry.size.width,
                               y: heart.point.y * geometry.size.height - (heart.grown ? 90 : 0))
                     .allowsHitTesting(false).zIndex(2.6)
+            }
+            if let flashPause = tapFlashPause {
+                Image(systemName: flashPause ? "pause.fill" : "play.fill")
+                    .font(.system(size: 54, weight: .bold)).foregroundStyle(.white)
+                    .frame(width: 92, height: 92)
+                    .background(.black.opacity(0.45), in: Circle())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false).transition(.opacity).zIndex(2.4)
             }
             if fullScreenOffered {
                 GeometryReader { full in
@@ -356,7 +379,7 @@ struct PlayerScreen: View {
                 else if session.buffering || (!session.rendered && session.player != nil) {
                     if showsLoading { ProgressView().tint(.white).scaleEffect(1.4).allowsHitTesting(false) }
                 }
-                else if !session.isPlaying && session.player != nil {
+                else if !session.isPlaying && session.player != nil && tapFlashPause == nil {
                     Button(action: session.toggle) {
                         RoundedPlayIcon(size: 64)
                             .frame(width: 84, height: 84)
@@ -504,10 +527,35 @@ struct PlayerScreen: View {
         .accessibilityAction(named: "上一集") { session.previous() }
     }
 
-    /// A tap toggles controls; a double tap likes this episode with a heart burst.
-    private func videoTapped(at fraction: CGFloat) { cleanScreen.toggle() }
+    /// A tap pauses/resumes immediately; a double tap likes this episode. The tap
+    /// recognizer does not wait for the double tap to fail, so pausing is instant:
+    /// the first tap toggles playback, the second tap (within the double-tap
+    /// window) is ignored here and videoDoubleTapped undoes a tap-caused pause.
+    private func videoTapped(at fraction: CGFloat) {
+        let now = Date()
+        guard now.timeIntervalSince(lastTapAt) > 0.4 else { return }
+        lastTapAt = now
+        cleanScreen = false
+        let wasPlaying = session.isPlaying || session.preparing
+        if wasPlaying { session.pause() } else { session.toggle() }
+        tapPausedPlayback = wasPlaying
+        tapFlashToken += 1
+        let token = tapFlashToken
+        withAnimation(.easeOut(duration: 0.15)) { tapFlashPause = wasPlaying }
+        Task {
+            try? await Task.sleep(for: .milliseconds(650))
+            if tapFlashToken == token { withAnimation(.easeOut(duration: 0.2)) { tapFlashPause = nil } }
+        }
+    }
 
     private func videoDoubleTapped(at point: CGPoint) {
+        // Undo the pause the first tap of this double tap just caused.
+        if tapPausedPlayback, Date().timeIntervalSince(lastTapAt) < 0.7 {
+            tapPausedPlayback = false
+            tapFlashToken += 1
+            tapFlashPause = nil
+            if !session.isPlaying { session.toggle() }
+        }
         let heart = TapHeart(point: point, tilt: Double.random(in: -14...14))
         tapHearts.append(heart)
         withAnimation(.spring(response: 0.55, dampingFraction: 0.72)) {
@@ -986,9 +1034,10 @@ struct PlayerScreen: View {
         let baseFavorites = session.detail.favorites
         let displayFavorites = baseFavorites > 0 ? max(0, baseFavorites + favoriteDelta) : 0
         let favoriteText = SeriesMetricFormat.railCount(displayFavorites, fallback: favorited ? "已收藏" : "收藏")
-        let currentEpisodeCommentCount = session.detail.episodes.indices.contains(session.index)
-            ? session.detail.episodes[session.index].commentCount
-            : 0
+        let currentEpisodeCommentCount = commentTotals[session.episode.id]
+            ?? (session.detail.episodes.indices.contains(session.index)
+                ? session.detail.episodes[session.index].commentCount
+                : 0)
         let commentText = SeriesMetricFormat.railCount(currentEpisodeCommentCount, fallback: "评论")
         let liked = account.isLiked(episodeID: session.episode.id)
         let likeBusy = account.likeBusyIDs.contains(session.episode.id)
@@ -1255,7 +1304,8 @@ struct PlayerScreen: View {
     private func commentsPanel(side: Bool) -> some View {
         let episode = session.episode
         return EpisodeCommentsPanel(seriesID: session.detail.drama.id, episodeID: episode.id,
-                                    episodeNumber: episode.index, side: side, onClose: closeComments)
+                                    episodeNumber: episode.index, side: side, onClose: closeComments,
+                                    onTotal: { commentTotals[episode.id] = $0 })
             .id(episode.id)
             .environmentObject(model)
             .environmentObject(library)
@@ -1622,9 +1672,11 @@ private struct VideoGestureView: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let view = UIView(); view.backgroundColor = .clear
         let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:))); hold.minimumPressDuration = 0.35; hold.allowableMovement = 18; hold.delegate = context.coordinator
-        // A single tap waits for the double tap to fail (about a quarter second), so a double tap does not also toggle the controls.
+        // A single tap fires immediately (pause/resume); it must not wait for the
+        // double tap to fail. The screen ignores the second tap of a double tap
+        // and undoes the first tap's pause when the double tap lands.
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped(_:))); doubleTap.numberOfTapsRequired = 2; doubleTap.require(toFail: hold)
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))); tap.require(toFail: hold); tap.require(toFail: doubleTap)
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))); tap.require(toFail: hold)
         // Portrait vertical pan drives episode paging; landscape pan follows the configured action.
         // Hold and pan are mutually exclusive via delegate checks so 2× acceleration and drag gestures never overlap.
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.panned(_:))); pan.maximumNumberOfTouches = 1; pan.delegate = context.coordinator
