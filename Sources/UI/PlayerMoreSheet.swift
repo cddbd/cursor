@@ -35,6 +35,24 @@ struct RoundedPlayIcon: View {
     }
 }
 
+/// Pause bars in the same background-free, translucent style as RoundedPlayIcon.
+struct RoundedPauseIcon: View {
+    var size: CGFloat = 34
+    var opacity: Double = 0.80
+
+    var body: some View {
+        HStack(spacing: size * 0.16) {
+            RoundedRectangle(cornerRadius: size * 0.07)
+                .frame(width: size * 0.24, height: size * 0.78)
+            RoundedRectangle(cornerRadius: size * 0.07)
+                .frame(width: size * 0.24, height: size * 0.78)
+        }
+        .foregroundStyle(Color.white.opacity(opacity))
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.38), radius: 10, y: 3)
+    }
+}
+
 /// Ultra-thin 2pt portrait progress bar that thickens to 4pt with a thumb while dragging.
 struct ThinPortraitSeekBar: View {
     let value: Double

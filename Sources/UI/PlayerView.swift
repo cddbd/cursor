@@ -342,13 +342,12 @@ struct PlayerScreen: View {
                     .allowsHitTesting(false).zIndex(2.6)
             }
             if let flashPause = tapFlashPause {
-                Image(systemName: flashPause ? "pause.fill" : "play.fill")
-                    .font(.system(size: 26, weight: .bold)).foregroundStyle(.white)
-                    .frame(width: 52, height: 52)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .allowsHitTesting(false).transition(.opacity).zIndex(2.4)
+                Group {
+                    if flashPause { RoundedPauseIcon(size: 34) }
+                    else { RoundedPlayIcon(size: 34) }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false).transition(.opacity).zIndex(2.4)
             }
             if fullScreenOffered {
                 GeometryReader { full in
