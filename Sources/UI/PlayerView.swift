@@ -30,8 +30,8 @@ struct PlayerScreen: View {
     /// Official comment-list totals by episode ID; the detail payload's
     /// comment_count counts replies too and disagrees with the panel.
     @State private var commentTotals: [String: Int64] = [:]
-    @State private var lastTapAt = Date.distantPast
-    @State private var tapPausedPlayback = false
+    /// Single-tap pause/resume waits out the double-tap window; a double tap cancels it.
+    @State private var pendingTapTask: Task<Void, Never>?
     @State private var tapFlashPause: Bool?
     @State private var tapFlashToken = 0
     @State private var moreVisible = false
@@ -164,6 +164,8 @@ struct PlayerScreen: View {
                 session.onSlide = { target in slide(to: target) }; session.start()
             }
             .onDisappear {
+                pendingTapTask?.cancel()
+                pendingTapTask = nil
                 gestureHudHideTask?.cancel()
                 slideCompletionTask?.cancel()
                 slideCompletionTask = nil
@@ -341,9 +343,10 @@ struct PlayerScreen: View {
             }
             if let flashPause = tapFlashPause {
                 Image(systemName: flashPause ? "pause.fill" : "play.fill")
-                    .font(.system(size: 54, weight: .bold)).foregroundStyle(.white)
-                    .frame(width: 92, height: 92)
-                    .background(.black.opacity(0.45), in: Circle())
+                    .font(.system(size: 26, weight: .bold)).foregroundStyle(.white)
+                    .frame(width: 52, height: 52)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false).transition(.opacity).zIndex(2.4)
             }
@@ -381,8 +384,8 @@ struct PlayerScreen: View {
                 }
                 else if !session.isPlaying && session.player != nil && tapFlashPause == nil {
                     Button(action: session.toggle) {
-                        RoundedPlayIcon(size: 64)
-                            .frame(width: 84, height: 84)
+                        RoundedPlayIcon(size: 34)
+                            .frame(width: 56, height: 56)
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("继续播放").accessibilityIdentifier("player.resume")
                 }
@@ -527,35 +530,37 @@ struct PlayerScreen: View {
         .accessibilityAction(named: "上一集") { session.previous() }
     }
 
-    /// A tap pauses/resumes immediately; a double tap likes this episode. The tap
-    /// recognizer does not wait for the double tap to fail, so pausing is instant:
-    /// the first tap toggles playback, the second tap (within the double-tap
-    /// window) is ignored here and videoDoubleTapped undoes a tap-caused pause.
+    /// A tap pauses/resumes; a double tap likes this episode. The single tap is
+    /// held for the double-tap window (~0.28s): if a second tap lands, the held
+    /// pause/resume is cancelled and playback state never changes; only a lone
+    /// tap toggles playback, with the centre icon as feedback.
     private func videoTapped(at fraction: CGFloat) {
-        let now = Date()
-        guard now.timeIntervalSince(lastTapAt) > 0.4 else { return }
-        lastTapAt = now
         cleanScreen = false
-        let wasPlaying = session.isPlaying || session.preparing
-        if wasPlaying { session.pause() } else { session.toggle() }
-        tapPausedPlayback = wasPlaying
-        tapFlashToken += 1
-        let token = tapFlashToken
-        withAnimation(.easeOut(duration: 0.15)) { tapFlashPause = wasPlaying }
-        Task {
+        if pendingTapTask != nil {
+            // Second tap of a double tap: drop the held toggle; the double-tap
+            // recognizer handles the like.
+            pendingTapTask?.cancel()
+            pendingTapTask = nil
+            return
+        }
+        pendingTapTask = Task {
+            try? await Task.sleep(for: .milliseconds(280))
+            guard !Task.isCancelled else { return }
+            pendingTapTask = nil
+            let wasPlaying = session.isPlaying || session.preparing
+            if wasPlaying { session.pause() } else { session.toggle() }
+            tapFlashToken += 1
+            let token = tapFlashToken
+            withAnimation(.easeOut(duration: 0.15)) { tapFlashPause = wasPlaying }
             try? await Task.sleep(for: .milliseconds(650))
             if tapFlashToken == token { withAnimation(.easeOut(duration: 0.2)) { tapFlashPause = nil } }
         }
     }
 
     private func videoDoubleTapped(at point: CGPoint) {
-        // Undo the pause the first tap of this double tap just caused.
-        if tapPausedPlayback, Date().timeIntervalSince(lastTapAt) < 0.7 {
-            tapPausedPlayback = false
-            tapFlashToken += 1
-            tapFlashPause = nil
-            if !session.isPlaying { session.toggle() }
-        }
+        // The held single-tap toggle must never fire for a double tap.
+        pendingTapTask?.cancel()
+        pendingTapTask = nil
         let heart = TapHeart(point: point, tilt: Double.random(in: -14...14))
         tapHearts.append(heart)
         withAnimation(.spring(response: 0.55, dampingFraction: 0.72)) {
@@ -1672,9 +1677,9 @@ private struct VideoGestureView: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let view = UIView(); view.backgroundColor = .clear
         let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:))); hold.minimumPressDuration = 0.35; hold.allowableMovement = 18; hold.delegate = context.coordinator
-        // A single tap fires immediately (pause/resume); it must not wait for the
-        // double tap to fail. The screen ignores the second tap of a double tap
-        // and undoes the first tap's pause when the double tap lands.
+        // Both tap recognizers fire per tap; the screen holds the single-tap
+        // pause/resume for the double-tap window and cancels it on a double tap,
+        // so liking never pauses.
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped(_:))); doubleTap.numberOfTapsRequired = 2; doubleTap.require(toFail: hold)
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))); tap.require(toFail: hold)
         // Portrait vertical pan drives episode paging; landscape pan follows the configured action.
