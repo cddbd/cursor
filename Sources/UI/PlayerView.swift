@@ -30,8 +30,8 @@ struct PlayerScreen: View {
     /// Official comment-list totals by episode ID; the detail payload's
     /// comment_count counts replies too and disagrees with the panel.
     @State private var commentTotals: [String: Int64] = [:]
-    /// Single-tap pause/resume waits out the double-tap window; a double tap cancels it.
-    @State private var pendingTapTask: Task<Void, Never>?
+    /// Hides the centre pause/play flash icon after a single tap.
+    @State private var tapFlashTask: Task<Void, Never>?
     @State private var tapFlashPause: Bool?
     @State private var tapFlashToken = 0
     @State private var moreVisible = false
@@ -164,8 +164,8 @@ struct PlayerScreen: View {
                 session.onSlide = { target in slide(to: target) }; session.start()
             }
             .onDisappear {
-                pendingTapTask?.cancel()
-                pendingTapTask = nil
+                tapFlashTask?.cancel()
+                tapFlashTask = nil
                 gestureHudHideTask?.cancel()
                 slideCompletionTask?.cancel()
                 slideCompletionTask = nil
@@ -335,10 +335,10 @@ struct PlayerScreen: View {
                     .foregroundStyle(Color(hex: 0xFF4D5E))
                     .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
                     .scaleEffect(heart.grown ? 1 : 0.3)
-                    .opacity(heart.grown ? 0 : 1)
+                    .opacity(heart.fading ? 0 : 1)
                     .rotationEffect(.degrees(heart.tilt))
                     .position(x: heart.point.x * geometry.size.width,
-                              y: heart.point.y * geometry.size.height - (heart.grown ? 90 : 0))
+                              y: heart.point.y * geometry.size.height - (heart.fading ? 90 : 0))
                     .allowsHitTesting(false).zIndex(2.6)
             }
             if let flashPause = tapFlashPause {
@@ -530,44 +530,39 @@ struct PlayerScreen: View {
         .accessibilityAction(named: "上一集") { session.previous() }
     }
 
-    /// A tap pauses/resumes; a double tap likes this episode. The single tap is
-    /// held for the double-tap window (~0.28s): if a second tap lands, the held
-    /// pause/resume is cancelled and playback state never changes; only a lone
-    /// tap toggles playback, with the centre icon as feedback.
+    /// A tap pauses/resumes; a double tap likes this episode. The single-tap
+    /// recognizer requires the double-tap recognizer to fail (see
+    /// VideoGestureView), so this only ever fires for a true single tap and
+    /// a double tap can never pause. No hand-rolled timing window: the old
+    /// 280ms held-task leaked whenever the second tap landed after 280ms but
+    /// still inside UIKit's own double-tap window, pausing after the like.
     private func videoTapped(at fraction: CGFloat) {
         cleanScreen = false
-        if pendingTapTask != nil {
-            // Second tap of a double tap: drop the held toggle; the double-tap
-            // recognizer handles the like.
-            pendingTapTask?.cancel()
-            pendingTapTask = nil
-            return
-        }
-        pendingTapTask = Task {
-            try? await Task.sleep(for: .milliseconds(280))
-            guard !Task.isCancelled else { return }
-            pendingTapTask = nil
-            let wasPlaying = session.isPlaying || session.preparing
-            if wasPlaying { session.pause() } else { session.toggle() }
-            tapFlashToken += 1
-            let token = tapFlashToken
-            withAnimation(.easeOut(duration: 0.15)) { tapFlashPause = wasPlaying }
+        let wasPlaying = session.isPlaying || session.preparing
+        if wasPlaying { session.pause() } else { session.toggle() }
+        tapFlashToken += 1
+        let token = tapFlashToken
+        withAnimation(.easeOut(duration: 0.15)) { tapFlashPause = wasPlaying }
+        tapFlashTask?.cancel()
+        tapFlashTask = Task {
             try? await Task.sleep(for: .milliseconds(650))
             if tapFlashToken == token { withAnimation(.easeOut(duration: 0.2)) { tapFlashPause = nil } }
         }
     }
 
     private func videoDoubleTapped(at point: CGPoint) {
-        // The held single-tap toggle must never fire for a double tap.
-        pendingTapTask?.cancel()
-        pendingTapTask = nil
         let heart = TapHeart(point: point, tilt: Double.random(in: -14...14))
         tapHearts.append(heart)
-        withAnimation(.spring(response: 0.55, dampingFraction: 0.72)) {
+        withAnimation(.spring(response: 0.45, dampingFraction: 0.55)) {
             if let index = tapHearts.firstIndex(where: { $0.id == heart.id }) { tapHearts[index].grown = true }
         }
         Task {
-            try? await Task.sleep(for: .milliseconds(650))
+            // Pop in, hold briefly, then float up and fade: ~1.2s total.
+            try? await Task.sleep(for: .milliseconds(500))
+            withAnimation(.easeOut(duration: 0.7)) {
+                if let index = tapHearts.firstIndex(where: { $0.id == heart.id }) { tapHearts[index].fading = true }
+            }
+            try? await Task.sleep(for: .milliseconds(750))
             tapHearts.removeAll { $0.id == heart.id }
         }
         // Already liked: animation only, never un-like (short-video convention).
@@ -1075,7 +1070,7 @@ struct PlayerScreen: View {
                                 .scaleEffect(likeBurst ? 1.35 : 1)
                         }
                         .frame(height: 28)
-                        .animation(.spring(response: 0.4, dampingFraction: 0.5), value: likeBurst)
+                        .animation(.spring(response: 0.65, dampingFraction: 0.55), value: likeBurst)
                     }
                     Text(likeText)
                         .font(.caption2.weight(.medium))
@@ -1143,7 +1138,7 @@ struct PlayerScreen: View {
         .onChange(of: account.isLiked(episodeID: session.episode.id)) { nowLiked in
             guard nowLiked else { return }
             likeBurst = true
-            Task { try? await Task.sleep(for: .milliseconds(420)); likeBurst = false }
+            Task { try? await Task.sleep(for: .milliseconds(900)); likeBurst = false }
         }
     }
 
@@ -1630,6 +1625,7 @@ private struct TapHeart: Identifiable {
     let point: CGPoint
     let tilt: Double
     var grown = false
+    var fading = false
 }
 
 private struct EpisodePlaceholder: View {
@@ -1677,11 +1673,11 @@ private struct VideoGestureView: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let view = UIView(); view.backgroundColor = .clear
         let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:))); hold.minimumPressDuration = 0.35; hold.allowableMovement = 18; hold.delegate = context.coordinator
-        // Both tap recognizers fire per tap; the screen holds the single-tap
-        // pause/resume for the double-tap window and cancels it on a double tap,
-        // so liking never pauses.
+        // Native dependency: the single tap only fires once the double tap
+        // has failed, so a double tap likes and can never also pause, however
+        // many times it repeats. Both also wait out the hold recognizer.
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped(_:))); doubleTap.numberOfTapsRequired = 2; doubleTap.require(toFail: hold)
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))); tap.require(toFail: hold)
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))); tap.require(toFail: doubleTap); tap.require(toFail: hold)
         // Portrait vertical pan drives episode paging; landscape pan follows the configured action.
         // Hold and pan are mutually exclusive via delegate checks so 2× acceleration and drag gestures never overlap.
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.panned(_:))); pan.maximumNumberOfTouches = 1; pan.delegate = context.coordinator
