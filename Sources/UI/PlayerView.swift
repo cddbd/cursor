@@ -535,7 +535,14 @@ struct PlayerScreen: View {
     /// a double tap can never pause. No hand-rolled timing window: the old
     /// 280ms held-task leaked whenever the second tap landed after 280ms but
     /// still inside UIKit's own double-tap window, pausing after the like.
-    private func videoTapped(at fraction: CGFloat) {
+    private func videoTapped(at point: CGPoint) {
+        // Only the central ~40% x 40% toggles pause/play; taps elsewhere
+        // just show/hide the chrome and never pause. Double-tap like stays
+        // full-screen.
+        guard (0.3...0.7).contains(point.x), (0.3...0.7).contains(point.y) else {
+            cleanScreen.toggle()
+            return
+        }
         cleanScreen = false
         let wasPlaying = session.isPlaying || session.preparing
         if wasPlaying { session.pause() } else { session.toggle() }
@@ -1644,7 +1651,7 @@ private struct VideoGestureView: UIViewRepresentable {
     let canSeek: Bool
     let gestureSettings: PlayerGestureSettings
     /// Where the tap landed across the picture, 0 at the left edge and 1 at the right.
-    let tap: (CGFloat) -> Void
+    let tap: (CGPoint) -> Void
     let doubleTap: (CGPoint) -> Void
     let holdBegan: () -> Void
     let holdEnded: () -> Void
@@ -1714,15 +1721,15 @@ private struct VideoGestureView: UIViewRepresentable {
             pinchDecided = true
             parent.pinched(gesture.scale > 1)
         }
-        @objc func tapped(_ gesture: UITapGestureRecognizer) { if let x = fraction(gesture) { parent.tap(x) } }
+        @objc func tapped(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view, view.bounds.width > 0, view.bounds.height > 0 else { return }
+            let location = gesture.location(in: view)
+            parent.tap(CGPoint(x: location.x / view.bounds.width, y: location.y / view.bounds.height))
+        }
         @objc func doubleTapped(_ gesture: UITapGestureRecognizer) {
             guard let view = gesture.view, view.bounds.width > 0, view.bounds.height > 0 else { return }
             let location = gesture.location(in: view)
             parent.doubleTap(CGPoint(x: location.x / view.bounds.width, y: location.y / view.bounds.height))
-        }
-        private func fraction(_ gesture: UIGestureRecognizer) -> CGFloat? {
-            guard let view = gesture.view, view.bounds.width > 0 else { return nil }
-            return gesture.location(in: view).x / view.bounds.width
         }
         /// Holding plays at 2×; moving sideways past a small threshold while still holding ends the 2× and moves the progress.
         @objc func hold(_ gesture: UILongPressGestureRecognizer) {

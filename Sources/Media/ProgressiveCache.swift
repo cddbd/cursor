@@ -86,8 +86,9 @@ actor ProgressiveCache {
             used += size
             kept.append((directory, size, modified))
         }
-        for (directory, size, _) in kept.sorted(by: { $0.2 < $1.2 }) where used > CacheAutoClean.limitBytes {
-            guard leases[directory.lastPathComponent, default: 0] == 0 else { continue }
+        let recentCutoff = Date().addingTimeInterval(-86_400)
+        for (directory, size, modified) in kept.sorted(by: { $0.2 < $1.2 }) where used > CacheAutoClean.limitBytes {
+            guard leases[directory.lastPathComponent, default: 0] == 0, modified < recentCutoff else { continue }
             try? fm.removeItem(at: directory); used -= size
         }
     }

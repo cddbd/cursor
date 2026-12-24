@@ -172,6 +172,9 @@ final class PlayerSession: ObservableObject {
     private var stallRecoveries = 0
     private var recoveryResumePosition: Double = 0
     private var stallWatchTask: Task<Void, Never>?
+    private var recoveryTask: Task<Void, Never>?
+    private var gestureHoldSince: Date?
+    private var seekPendingSince: Date?
     private var stopped = false
     private var lastSave = Date.distantPast
     private var resumeAfterGesture = false
@@ -285,7 +288,8 @@ final class PlayerSession: ObservableObject {
         switchedEpisode = !sameEpisode
         seamlessTransition = keepVisibleFrame
         desiredAutoPlay = autoPlay
-        index = target; playID = UUID(); resumeAfterGesture = false
+        recoveryTask?.cancel(); recoveryTask = nil
+        index = target; playID = UUID(); resumeAfterGesture = false; gestureHoldSince = nil
         let ticket = playID
         let saved = startAt ?? historyStore?.progress(for: seriesID).flatMap { !$0.completed && $0.episodeID == nextEpisode.id ? $0.position : nil } ?? 0
         position = saved; previewPosition = saved
@@ -385,9 +389,19 @@ final class PlayerSession: ObservableObject {
                 if prepared != nil, saved == 0 { self.watchQueuedStart(ticket: ticket) }
             } catch {
                 guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else { return }
-                self.seamlessTransition = false; self.buffering = false
-                self.preparing = false; self.stage = "准备失败"
-                self.error = error is CancellationError ? "播放准备已中断，请重试。" : friendlyError(error)
+                self.seamlessTransition = false
+                if self.desiredAutoPlay, !self.offlineOnly, !(error is CancellationError) {
+                    // A failed address fetch (rate limit, dead mirror) must not
+                    // latch an error the watchdog then refuses to touch: keep
+                    // rebuilding with backoff until playback resumes.
+                    self.preparing = true; self.buffering = true
+                    self.stage = "网络不稳，正在自动重试"
+                    self.scheduleStallRecovery(resume: saved)
+                } else {
+                    self.buffering = false
+                    self.preparing = false; self.stage = "准备失败"
+                    self.error = error is CancellationError ? "播放准备已中断，请重试。" : friendlyError(error)
+                }
             }
         }
     }
@@ -472,6 +486,18 @@ final class PlayerSession: ObservableObject {
 
     private func stallWatchdogTick() {
         let now = Date()
+        // A gesture hold whose release was lost (cancelled drag, sheet, scene
+        // change) would otherwise disable the watchdog and freeze playback
+        // forever; release it after a grace period.
+        if resumeAfterGesture, let since = gestureHoldSince, now.timeIntervalSince(since) > 10 {
+            releaseGesture()
+        }
+        // A seek whose completion never arrives must not blind the watchdog.
+        if (initialSeekPending || latestSeekTicket != nil), let since = seekPendingSince,
+           now.timeIntervalSince(since) > 10 {
+            initialSeekPending = false; latestSeekTicket = nil; seekPendingSince = nil
+            lastAdvanceAt = now
+        }
         guard !stopped, desiredAutoPlay, !scrubbing, !resumeAfterGesture, !finished,
               error == nil, latestSeekTicket == nil, !initialSeekPending,
               sceneActive || pictureInPicture || app.backgroundPlayback else {
@@ -479,7 +505,7 @@ final class PlayerSession: ObservableObject {
             return
         }
         if preparing {
-            if let since = preparingSince, now.timeIntervalSince(since) > 25 {
+            if recoveryTask == nil, let since = preparingSince, now.timeIntervalSince(since) > 15 {
                 recoverFromStall()
             }
             return
@@ -495,12 +521,15 @@ final class PlayerSession: ObservableObject {
             lastAdvancePosition = pos
             lastAdvanceAt = now
             // Played well past the recovery point: the address is healthy again.
-            if stallRecoveries > 0, pos > recoveryResumePosition + 10 { stallRecoveries = 0 }
+            if stallRecoveries > 0, pos > recoveryResumePosition + 5 { stallRecoveries = 0 }
             return
         }
         if pos < lastAdvancePosition - 1 { lastAdvancePosition = pos }
-        guard qp.timeControlStatus != .paused else { lastAdvanceAt = now; return }
-        if now.timeIntervalSince(lastAdvanceAt) > 8 {
+        // desiredAutoPlay already excludes a user pause, so a .paused player
+        // here is a dead wait (queue advance / waiting state collapsing to
+        // rate 0), not intent. The old guard reset the timer on .paused and
+        // such stalls never recovered.
+        if recoveryTask == nil, now.timeIntervalSince(lastAdvanceAt) > 6 {
             recoverFromStall()
         }
     }
@@ -509,24 +538,36 @@ final class PlayerSession: ObservableObject {
     /// position -- the same thing leaving and re-entering does, without the
     /// viewer having to. Speed and speed-lock survive via playbackRate.
     private func recoverFromStall() {
-        guard !stopped, error == nil else { return }
+        guard !stopped, desiredAutoPlay else { return }
         // While preparing, activeItem may still be the previous episode; the
         // saved position already belongs to the target episode.
         let seconds = preparing ? position : (activeItem?.currentTime().seconds ?? position)
         let resume = seconds.isFinite ? max(0, seconds) : position
-        guard stallRecoveries < 3 else {
-            desiredAutoPlay = false
-            buffering = false; seamlessTransition = false; preparing = false
-            error = "播放多次中断，请重试或选择其他集。"
-            return
-        }
+        error = nil
+        showNotice("播放卡住，正在自动恢复")
+        scheduleStallRecovery(resume: resume)
+    }
+
+    /// Rebuild with a fresh address, retrying indefinitely with capped
+    /// exponential backoff. The old 3-attempt cap latched an error and set
+    /// desiredAutoPlay=false, after which only leaving and re-entering --
+    /// a brand-new session -- could play again.
+    private func scheduleStallRecovery(resume: Double) {
+        guard !stopped, desiredAutoPlay, recoveryTask == nil else { return }
         stallRecoveries += 1
         recoveryResumePosition = resume
         lastAdvancePosition = resume
         lastAdvanceAt = Date()
         preparingSince = nil
-        showNotice("播放卡住，正在自动恢复")
-        load(index: index, startAt: resume, autoPlay: true, seamless: true)
+        let delay = stallRecoveries <= 1 ? 0.0 : min(30.0, pow(2.0, Double(stallRecoveries - 1)))
+        buffering = true
+        recoveryTask = Task { [weak self] in
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            guard let self, !Task.isCancelled else { return }
+            self.recoveryTask = nil
+            guard !self.stopped, self.desiredAutoPlay, !self.finished else { return }
+            self.load(index: self.index, startAt: resume, autoPlay: true, seamless: true)
+        }
     }
 
     func setSceneActive(_ active: Bool) {
@@ -570,6 +611,7 @@ final class PlayerSession: ObservableObject {
         let currentTime = item.currentTime().seconds
         // Keep the decoded frame and buffered media when both screens resume the same position.
         initialSeekPending = reusedPlayer == nil ? startAt > 0.01 : !currentTime.isFinite || abs(startAt - currentTime) > 0.25
+        seekPendingSince = initialSeekPending ? Date() : nil
         attachObservers(to: item, ticket: ticket)
         // Clear any leftover items in the queue before replacing current item.
         for existing in qp.items() where existing !== qp.currentItem { qp.remove(existing) }
@@ -581,11 +623,11 @@ final class PlayerSession: ObservableObject {
                 Task { @MainActor in
                     guard let self, let item, self.playID == ticket, !self.stopped,
                           self.queuePlayer?.currentItem === item else { return }
-                    self.initialSeekPending = false
+                    self.initialSeekPending = false; self.seekPendingSince = nil
                     defer { self.refreshWatchTime() }
                     guard completed else {
-                        self.buffering = false
-                        self.error = "暂时无法恢复播放进度，请重试。"
+                        if self.desiredAutoPlay { self.recoverFromStall() }
+                        else { self.buffering = false; self.error = "暂时无法恢复播放进度，请重试。" }
                         return
                     }
                     NotificationCenter.default.post(name: .hongguoPlaybackSeekCompleted, object: item)
@@ -612,7 +654,7 @@ final class PlayerSession: ObservableObject {
                     guard let self, self.playID == ticket else { return }
                     defer { self.refreshWatchTime() }
                     if status == .failed {
-                        if self.desiredAutoPlay, self.downloadedDefinition == nil, self.stallRecoveries < 3 {
+                        if self.desiredAutoPlay, self.downloadedDefinition == nil {
                             self.recoverFromStall()
                             return
                         }
@@ -645,7 +687,7 @@ final class PlayerSession: ObservableObject {
             NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.playID == ticket else { return }
-                    if self.desiredAutoPlay, self.downloadedDefinition == nil, self.stallRecoveries < 3 {
+                    if self.desiredAutoPlay, self.downloadedDefinition == nil {
                         self.recoverFromStall()
                         return
                     }
@@ -674,10 +716,12 @@ final class PlayerSession: ObservableObject {
 
     func toggle() {
         if finished { load(index: index, startAt: 0, autoPlay: true, seamless: true) }
+        else if error != nil { retry() }
         else if isPlaying || (player?.rate ?? 0) > 0 { pause() }
         else { endHold(); endMessage = nil; desiredAutoPlay = true; currentStream?.resume(); player?.playImmediately(atRate: playbackRate) }
     }
     func pause() {
+        recoveryTask?.cancel(); recoveryTask = nil
         endHold(); desiredAutoPlay = false; player?.pause(); currentStream?.pause(); isPlaying = false
         WatchTimeTracker.shared.update(watchToken, playing: false)
         saveProgress(flush: true); updateNowPlayingInfo()
@@ -806,12 +850,12 @@ final class PlayerSession: ObservableObject {
         if let player, let item = player.currentItem {
             let target = CMTime(seconds: max(0, previewPosition), preferredTimescale: 600)
             let ticket = UUID()
-            latestSeekTicket = ticket
+            latestSeekTicket = ticket; seekPendingSince = Date()
             player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] completed in
                 Task { @MainActor in
                     guard let self, let item, !self.stopped, self.latestSeekTicket == ticket,
                           self.player?.currentItem === item else { return }
-                    self.latestSeekTicket = nil
+                    self.latestSeekTicket = nil; self.seekPendingSince = nil
                     self.refreshWatchTime()
                     guard completed else { return }
                     NotificationCenter.default.post(name: .hongguoPlaybackSeekCompleted, object: item)
@@ -831,12 +875,12 @@ final class PlayerSession: ObservableObject {
     /// A page drag or slide pauses the picture without changing the user's pause intent; coming back to the same episode resumes it.
     func holdForGesture() {
         endHold()
-        if !resumeAfterGesture { resumeAfterGesture = isPlaying || (player?.rate ?? 0) > 0 }
+        if !resumeAfterGesture { resumeAfterGesture = isPlaying || (player?.rate ?? 0) > 0; gestureHoldSince = resumeAfterGesture ? Date() : nil }
         player?.pause()
         WatchTimeTracker.shared.update(watchToken, playing: false)
     }
     func releaseGesture() {
-        let resume = resumeAfterGesture; resumeAfterGesture = false
+        let resume = resumeAfterGesture; resumeAfterGesture = false; gestureHoldSince = nil
         guard resume, !stopped, !finished, error == nil, let player else { return }
         endMessage = nil; player.playImmediately(atRate: playbackRate)
         refreshWatchTime()
@@ -951,10 +995,8 @@ final class PlayerSession: ObservableObject {
             try? await Task.sleep(for: .seconds(5))
             guard let self, let url = self.stalledMovieURL(for: ticket) else { return }
             if retried {
-                self.pause()
-                self.buffering = false
                 self.seamlessTransition = false
-                self.error = "下一集未能开始播放，请重试。"
+                self.recoverFromStall()
                 return
             }
             let replacement = AVPlayerItem(url: url)
@@ -1269,6 +1311,7 @@ final class PlayerSession: ObservableObject {
                                            position: finished ? 0 : currentPlaybackPosition, updatedAt: Date(), completed: finished)
         stopped = true; onSlide = nil; resumeAfterGesture = false
         stallWatchTask?.cancel(); stallWatchTask = nil
+        recoveryTask?.cancel(); recoveryTask = nil
         sleepTimer.stop()
         teardownRemoteCommands()
         requestTask?.cancel(); requestTask = nil
