@@ -17,11 +17,17 @@ struct BackendConfig: Codable, Equatable {
     var tokenRef: String = "backend-token"
 
     var isConfigured: Bool {
-        !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard let url = URL(string: normalizedBaseURL),
+              url.scheme == "http" || url.scheme == "https",
+              let host = url.host, !host.isEmpty
+        else { return false }
+        return true
     }
     var normalizedBaseURL: String {
         var s = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasSuffix("/") { s.removeLast() }
+        // Bare host typed by hand ("beeftv.example.cn") means https.
+        if !s.isEmpty, !s.contains("://") { s = "https://" + s }
         return s
     }
 }
@@ -65,7 +71,8 @@ struct BackendCapabilities: Codable, Equatable {
         func mark(_ ok: Bool, _ name: String) -> String {
             (ok ? "✓" : "✗") + name
         }
-        return [mark(ffmpeg, "FFmpeg"), mark(whisper, "Whisper转写"),
+        return [mark(ffmpeg, "FFmpeg"), mark(ffprobe, "FFprobe"),
+                mark(whisper, "Whisper转写"),
                 mark(visionReview, "审片"), mark(sync, "云同步"),
                 mark(mcp, "MCP"), mark(ytDlp, "yt-dlp")]
             .joined(separator: " · ")
@@ -84,6 +91,12 @@ struct BackendCapabilities: Codable, Equatable {
         case "review":
             return visionReview ? nil
                 : "后端没配视觉模型，可直连当前渠道审片"
+        case "sync":
+            return sync ? nil : "后端没开云同步（/health 里 sync=false）"
+        case "mcp":
+            return mcp ? nil : "后端没开 MCP（/health 里 mcp=false）"
+        case "yt-dlp", "download":
+            return ytDlp ? nil : "后端没装 yt-dlp"
         default:
             return nil
         }
@@ -195,10 +208,11 @@ enum SubtitleFactory {
                       && $0.start.isFinite && $0.end.isFinite }
             .sorted { $0.start < $1.start }
         var clips: [TimelineClip] = []
-        var lastEnd = -Double.infinity
+        var lastEnd = 0.0
+        let shift = offset.isFinite ? offset : 0
         for seg in cleaned {
-            let start = max(seg.start + offset, lastEnd)
-            let end = seg.end + offset
+            let start = max(seg.start + shift, lastEnd, 0)
+            let end = seg.end + shift
             guard end - start >= 0.2 else { continue }
             clips.append(TimelineClip(
                 trackID: trackID, nodeID: nodeID,
@@ -220,8 +234,15 @@ enum SubtitleFactory {
         }
         guard let index = out.tracks.firstIndex(
             where: { $0.kind == .subtitle }) else { return doc }
-        out.tracks[index].clips = clips(
+        let newClips = clips(
             from: segments, trackID: out.tracks[index].id, offset: offset)
+        // Empty transcript must not wipe existing subtitles.
+        guard !newClips.isEmpty else { return doc }
+        out.tracks[index].clips = newClips
+        for ti in out.tracks.indices
+        where ti != index && out.tracks[ti].kind == .subtitle {
+            out.tracks[ti].clips = []
+        }
         return TimelineOps.sanitized(out)
     }
 }
@@ -258,11 +279,14 @@ enum SyncLogic {
         return localDirty ? .conflict : .push
     }
 
-    /// Dirty check: edited after the last successful sync (+1s slack
-    /// for clock/serialization jitter). Never synced = dirty.
+    /// Dirty check: edited after the last successful sync. The
+    /// stamp is the synced snapshot's updatedAt (BackendRuntime),
+    /// and disk iso8601 truncation only moves updatedAt earlier,
+    /// so a tiny epsilon is safe — a 1s slack would silently drop
+    /// edits made within a second of syncing.
     static func isDirty(updatedAt: Date, lastSyncedAt: Date?) -> Bool {
         guard let lastSyncedAt else { return true }
-        return updatedAt.timeIntervalSince(lastSyncedAt) > 1
+        return updatedAt.timeIntervalSince(lastSyncedAt) > 0.01
     }
 }
 
@@ -290,6 +314,7 @@ enum MCPConfigExport {
                      serverName: String = "beeftv") -> String {
         var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
+        if !base.isEmpty, !base.contains("://") { base = "https://" + base }
         let url = base.isEmpty ? "https://你的后端域名/mcp" : base + "/mcp"
         let object: [String: Any] = [
             "mcpServers": [
@@ -368,9 +393,12 @@ struct MCPClient {
                          forHTTPHeaderField: "Content-Type")
         request.setValue("application/json, text/event-stream",
                          forHTTPHeaderField: "Accept")
-        if !token.isEmpty {
-            request.setValue(token, forHTTPHeaderField: "X-BeefTV-Token")
-            request.setValue("Bearer \(token)",
+        let cleanToken = token.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if !cleanToken.isEmpty {
+            request.setValue(cleanToken,
+                             forHTTPHeaderField: "X-BeefTV-Token")
+            request.setValue("Bearer \(cleanToken)",
                              forHTTPHeaderField: "Authorization")
         }
         let body: [String: Any] = ["jsonrpc": "2.0", "id": 1,
@@ -407,7 +435,11 @@ struct MCPClient {
         if status >= 400 {
             throw BackendError.from(status: status, payload: object)
         }
-        return object["result"] as? [String: Any] ?? [:]
+        guard let result = object["result"] as? [String: Any] else {
+            throw BackendError.badResponse(
+                message: "MCP 服务器没返回 result（HTTP \(status)）")
+        }
+        return result
     }
 
     func listTools() async throws -> [MCPToolInfo] {
@@ -457,8 +489,11 @@ struct BackendClient {
         else { throw BackendError.notConfigured }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = method
-        if !token.isEmpty {
-            request.setValue(token, forHTTPHeaderField: "X-BeefTV-Token")
+        let cleanToken = token.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if !cleanToken.isEmpty {
+            request.setValue(cleanToken,
+                             forHTTPHeaderField: "X-BeefTV-Token")
         }
         if let body {
             request.setValue("application/json",
@@ -478,9 +513,17 @@ struct BackendClient {
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let object = (try? JSONSerialization.jsonObject(with: data))
-            as? [String: Any] ?? [:]
+            as? [String: Any]
         if status >= 400 {
-            throw BackendError.from(status: status, payload: object)
+            throw BackendError.from(status: status,
+                                    payload: object ?? [:])
+        }
+        // A 200 with an HTML error page / empty body is not a
+        // success — never let callers read defaults as truth.
+        guard let object else {
+            throw BackendError.badResponse(
+                message: "后端返回了看不懂的内容（HTTP \(status)），"
+                    + "检查后端地址是不是填错了")
         }
         return object
     }
@@ -571,8 +614,15 @@ struct BackendClient {
         let object = try await send("/media/loudness", method: "POST",
                                     body: body, timeout: 600)
         let measured = object["loudness"] as? [String: Any] ?? [:]
-        let inputI = measured["input_i"] as? String ?? "?"
-        let inputTP = measured["input_tp"] as? String ?? "?"
+        func loudValue(_ key: String) -> String {
+            if let str = measured[key] as? String { return str }
+            if let num = measured[key] as? NSNumber {
+                return String(format: "%.1f", num.doubleValue)
+            }
+            return "?"
+        }
+        let inputI = loudValue("input_i")
+        let inputTP = loudValue("input_tp")
         let summary = "综合响度 \(inputI) LUFS，真峰值 \(inputTP) dBTP"
             + "（目标约 -15 LUFS）"
         var media: Data? = nil
@@ -607,7 +657,10 @@ struct BackendClient {
         }
         let object = try await send("/transcribe", method: "POST",
                                     body: body, timeout: 900)
-        let raw = object["segments"] as? [[String: Any]] ?? []
+        guard let raw = object["segments"] as? [[String: Any]] else {
+            throw BackendError.badResponse(
+                message: "后端转写没返回 segments")
+        }
         return raw.compactMap { seg in
             guard let start = (seg["start"] as? NSNumber)?.doubleValue,
                   let end = (seg["end"] as? NSNumber)?.doubleValue,
@@ -642,7 +695,12 @@ struct BackendClient {
             "revision": baseRevision,
             "data": projectObject,
         ], timeout: 120)
-        return (object["revision"] as? NSNumber)?.intValue ?? 0
+        guard let revision = (object["revision"] as? NSNumber)?
+            .intValue, revision > 0 else {
+            throw BackendError.badResponse(
+                message: "后端同步没返回新版本号，推送可能没成功")
+        }
+        return revision
     }
 
     /// Pull: (revision, project JSON data). Throws .notFound when the
@@ -661,7 +719,10 @@ struct BackendClient {
 
     func syncList() async throws -> [SyncListItem] {
         let object = try await send("/sync/list", timeout: 30)
-        let raw = object["projects"] as? [[String: Any]] ?? []
+        guard let raw = object["projects"] as? [[String: Any]] else {
+            throw BackendError.badResponse(
+                message: "后端同步列表格式不对")
+        }
         return raw.compactMap { item in
             guard let id = item["project_id"] as? String else { return nil }
             return SyncListItem(

@@ -173,9 +173,12 @@ struct ModelChannel: Identifiable, Codable, Equatable {
            }) {
             return exact
         }
+        // Only an exact-model row or a deliberately model-less
+        // (per-kind) row may price this model. Falling back to a
+        // different model's row would invent a quote.
         return rows.first(where: {
             $0.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }) ?? rows.first
+        })
     }
 }
 
@@ -280,7 +283,7 @@ enum Pricing {
     /// - lines: human-readable breakdown; when no price table applies,
     ///   falls back to the token/second estimate, clearly labelled.
     static func estimate(images: Int, videos: Int, avgSeconds: Int,
-                         textTokens: Int = 0,
+                         textTokens: Int = 0, audioSeconds: Int = 0,
                          channel: ModelChannel?)
         -> (amount: Double?, currency: String, lines: [String],
             unknown: [String]) {
@@ -335,19 +338,54 @@ enum Pricing {
                 + " = \(formatMoney(cost, currency: price.currency))")
         }
 
+        func addAudio(seconds audioSecs: Int) {
+            guard let channel, let price = channel.price(forKind: "audio") else {
+                let model = channel?.model(forKind: "audio") ?? ""
+                unknown.append(model.isEmpty
+                    ? "音频未设单价" : "音频模型 \(model) 未设单价")
+                return
+            }
+            let cost: Double?
+            switch price.per {
+            case "second": cost = price.unitPrice * Double(audioSecs)
+            case "image", "item", "video": cost = price.unitPrice
+            default: cost = nil
+            }
+            guard let cost else {
+                unknown.append("音频单价单位（\(price.per)）算不了")
+                return
+            }
+            if amount == nil {
+                amount = 0
+                currency = price.currency
+            } else if price.currency != currency {
+                unknown.append("音频币种 \(price.currency) 与 \(currency) 不一致，未计入合计")
+                return
+            }
+            amount = (amount ?? 0) + cost
+            let modelText = price.model.isEmpty ? "音频" : price.model
+            lines.append("\(modelText)：\(audioSecs)s × "
+                + "\(formatMoney(price.unitPrice, currency: price.currency))/\(ModelPrice.perLabel(price.per))"
+                + " = \(formatMoney(cost, currency: price.currency))")
+        }
+
         add(kind: "image", quantity: Double(imageCount),
             quantityText: "\(imageCount) 张")
         add(kind: "video", quantity: Double(videoCount),
             quantityText: "\(videoCount) 条 × \(seconds)s")
         add(kind: "text", quantity: Double(tokens),
             quantityText: "\(tokens) tokens")
+        if audioSeconds > 0 {
+            addAudio(seconds: max(0, audioSeconds))
+        }
 
         if amount == nil {
             // No usable price table: token/second estimate fallback,
             // same calibration as QuoteEstimate (AgentTools.swift).
             let estSeconds = imageCount * 30 + videoCount * (60 + seconds * 5)
             let estTokens = imageCount * 2000 + videoCount * seconds * 4000
-            lines.append("估算：\(imageCount) 张图 + \(videoCount) 条视频（均 \(seconds)s），"
+            lines.append("估算：\(imageCount) 张图 + \(videoCount) 条视频（均 \(seconds)s）"
+                + (audioSeconds > 0 ? " + 音频 \(audioSeconds)s" : "") + "，"
                 + "约 \(estSeconds) 秒、约 \(estTokens) tokens"
                 + "（渠道未设单价，估算值非实际计费）")
         } else if !unknown.isEmpty {
@@ -372,7 +410,10 @@ enum Pricing {
                          channel: ModelChannel?) -> String {
         let result = estimate(images: kind == "image" ? max(1, count) : 0,
                               videos: kind == "video" ? 1 : 0,
-                              avgSeconds: seconds, channel: channel)
+                              avgSeconds: seconds,
+                              audioSeconds: kind == "audio"
+                                  ? max(1, seconds) : 0,
+                              channel: channel)
         let channelName = channel?.name ?? "未选渠道"
         if let amount = result.amount {
             var line = "预计 \(formatMoney(amount, currency: result.currency))"
@@ -387,9 +428,12 @@ enum Pricing {
 
     /// Summary line combining money (when priced) with the estimate.
     static func summary(images: Int, videos: Int, avgSeconds: Int,
+                        audioSeconds: Int = 0,
                         channel: ModelChannel?) -> String {
         let result = estimate(images: images, videos: videos,
-                              avgSeconds: avgSeconds, channel: channel)
+                              avgSeconds: avgSeconds,
+                              audioSeconds: audioSeconds,
+                              channel: channel)
         var parts = result.lines
         if let amount = result.amount {
             parts.append("合计预计 \(formatMoney(amount, currency: result.currency))"
@@ -462,6 +506,12 @@ enum ParamCompat {
     static func clampVideoSeconds(_ raw: Int) -> Int {
         max(4, min(30, raw))
     }
+    /// Seeds ride in JSON / form fields; keep them in the range
+    /// every channel accepts and safe to offset per top-up attempt.
+    static func sanitizeSeed(_ raw: Int?) -> Int? {
+        guard let raw else { return nil }
+        return max(0, min(2_147_483_000, raw))
+    }
 
     /// Long-edge pixel size for a K tier.
     static func longEdge(forImageSize size: String) -> Int {
@@ -506,5 +556,130 @@ enum ParamCompat {
         if !focal.isEmpty { parts.append("焦距/光圈：\(focal)") }
         guard !parts.isEmpty else { return "" }
         return "\n（" + parts.joined(separator: "，") + "）"
+    }
+}
+
+
+// MARK: - Poll / failure classification (desktop uncertain-submit parity)
+
+enum PollLogic {
+    /// Marker written into a node's errorMessage when a submit may
+    /// have reached the channel (timeout / transport drop after the
+    /// request left the phone). Batch retry must skip these: a blind
+    /// resubmit can charge twice (upstream generation-error.ts
+    /// submission_uncertain / blockManualRetry).
+    static let uncertainMarker = "可能已提交"
+
+    static func classify(status raw: String) -> String {
+        switch raw.lowercased().trimmingCharacters(in: .whitespaces) {
+        case "completed", "succeeded", "success", "done", "finished":
+            return "success"
+        case "failed", "error", "cancelled", "canceled", "expired",
+             "timeout", "timed_out", "rejected", "aborted":
+            return "failure"
+        default:
+            // queued / pending / processing / in_progress / running /
+            // unknown-but-not-terminal: keep polling until ceiling.
+            return "pending"
+        }
+    }
+
+    static func isUncertain(errorMessage: String?) -> Bool {
+        errorMessage?.contains(uncertainMarker) == true
+    }
+
+    /// Progress as 0...100 from percent ints, 0...1 fractions, or
+    /// "45%" strings. Exactly 1 stays 1 (percent), fractions are < 1.
+    static func progressPercent(number: Double?, text: String?) -> Int {
+        if let number, number.isFinite {
+            if number > 0, number < 1 { return Int((number * 100).rounded()) }
+            return max(0, min(100, Int(number.rounded())))
+        }
+        if let text {
+            let cleaned = text.replacingOccurrences(of: "%", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            if let value = Double(cleaned) {
+                return progressPercent(number: value, text: nil)
+            }
+        }
+        return 0
+    }
+}
+
+// MARK: - Non-OpenAI chat turn shaping
+
+enum ChatShaping {
+    /// Anthropic and Gemini both require alternating roles starting
+    /// with the user and reject empty turns. Flattened tool history
+    /// produces user-after-user and empty assistant turns, so merge
+    /// consecutive same-role turns, drop empties, and drop a leading
+    /// assistant turn (its context is unusable without a prompt).
+    static func normalizeTurns(_ turns: [[String: String]])
+        -> [[String: String]] {
+        var out: [[String: String]] = []
+        for turn in turns {
+            let role = turn["role"] == "assistant" ? "assistant" : "user"
+            let content = (turn["content"] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if content.isEmpty { continue }
+            if out.isEmpty, role == "assistant" { continue }
+            if var last = out.last, last["role"] == role {
+                last["content"] = (last["content"] ?? "") + "\n\n" + content
+                out[out.count - 1] = last
+            } else {
+                out.append(["role": role, "content": content])
+            }
+        }
+        if out.isEmpty {
+            out = [["role": "user", "content": "（继续）"]]
+        }
+        return out
+    }
+}
+
+// MARK: - Image payload sniffing
+
+enum ImageMime {
+    /// (mime, file extension) from magic bytes, so a PNG reference
+    /// is not uploaded labelled image/jpeg.
+    static func sniff(_ data: Data) -> (mime: String, ext: String) {
+        let head = [UInt8](data.prefix(12))
+        if head.count >= 4, head[0] == 0x89, head[1] == 0x50,
+           head[2] == 0x4E, head[3] == 0x47 {
+            return ("image/png", "png")
+        }
+        if head.count >= 3, head[0] == 0xFF, head[1] == 0xD8,
+           head[2] == 0xFF {
+            return ("image/jpeg", "jpg")
+        }
+        if head.count >= 4, head[0] == 0x47, head[1] == 0x49,
+           head[2] == 0x46 {
+            return ("image/gif", "gif")
+        }
+        if head.count >= 12, head[0] == 0x52, head[1] == 0x49,
+           head[8] == 0x57, head[9] == 0x45 {
+            return ("image/webp", "webp")
+        }
+        return ("image/jpeg", "jpg")
+    }
+
+    static func dataURL(_ data: Data) -> String {
+        "data:\(sniff(data).mime);base64,\(data.base64EncodedString())"
+    }
+}
+
+enum ChannelLogic {
+    /// Dedupe a fetched model list, preserving channel order and
+    /// dropping blanks (some channels repeat ids per capability).
+    static func dedupeModels(_ models: [String]) -> [String] {
+        var seen = Set<String>()
+        return models.compactMap { model in
+            let trimmed = model.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, !seen.contains(trimmed) else {
+                return nil
+            }
+            seen.insert(trimmed)
+            return trimmed
+        }
     }
 }

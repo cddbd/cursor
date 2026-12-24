@@ -94,6 +94,13 @@ struct CanvasNode: Identifiable, Codable, Equatable {
     var localResultFile: String? = nil // media-tool output, filename in Documents/refs; wins over resultURL for display
     // Phase 7 director node: DirectorScene JSON (Director.swift).
     var directorJSON: String = ""
+    // 2.1.0 parity: desktop 锁定位置 (lock position/size) + generation
+    // provenance. All defaulted; old projects.json decodes below.
+    var locked: Bool = false
+    var genModel: String? = nil     // model that produced current result
+    var genChannel: String? = nil   // channel name at submit time
+    var genTaskID: String? = nil    // remote task id (resume after kill)
+    var genAt: Date? = nil          // submit/complete time of last gen
 
     init(id: UUID = UUID(), kind: NodeKind, title: String,
          prompt: String = "", x: Double, y: Double,
@@ -113,7 +120,10 @@ struct CanvasNode: Identifiable, Codable, Equatable {
          lastFrameFile: String? = nil, cameraMove: String = "",
          focalLength: String = "", resultURLs: [String] = [],
          favorite: Bool = false, historyURLs: [String] = [],
-         localResultFile: String? = nil, directorJSON: String = "") {
+         localResultFile: String? = nil, directorJSON: String = "",
+         locked: Bool = false, genModel: String? = nil,
+         genChannel: String? = nil, genTaskID: String? = nil,
+         genAt: Date? = nil) {
         self.id = id; self.kind = kind; self.title = title
         self.prompt = prompt; self.x = x; self.y = y
         self.aspectRatio = aspectRatio; self.duration = duration
@@ -139,6 +149,11 @@ struct CanvasNode: Identifiable, Codable, Equatable {
         self.historyURLs = historyURLs
         self.localResultFile = localResultFile
         self.directorJSON = directorJSON
+        self.locked = locked
+        self.genModel = genModel
+        self.genChannel = genChannel
+        self.genTaskID = genTaskID
+        self.genAt = genAt
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -149,7 +164,7 @@ struct CanvasNode: Identifiable, Codable, Equatable {
         case audioFile, imageSize, count, seed, negativePrompt
         case referenceMode, lastFrameFile, cameraMove, focalLength
         case resultURLs, favorite, historyURLs, localResultFile
-        case directorJSON
+        case directorJSON, locked, genModel, genChannel, genTaskID, genAt
     }
 
     /// decodeIfPresent for every field so 1.1.0 projects.json (which has
@@ -200,10 +215,63 @@ struct CanvasNode: Identifiable, Codable, Equatable {
         historyURLs = (try? c.decodeIfPresent([String].self, forKey: .historyURLs)) ?? nil ?? []
         localResultFile = (try? c.decodeIfPresent(String.self, forKey: .localResultFile)) ?? nil
         directorJSON = (try? c.decodeIfPresent(String.self, forKey: .directorJSON)) ?? nil ?? ""
+        locked = (try? c.decodeIfPresent(Bool.self, forKey: .locked)) ?? nil ?? false
+        genModel = (try? c.decodeIfPresent(String.self, forKey: .genModel)) ?? nil
+        genChannel = (try? c.decodeIfPresent(String.self, forKey: .genChannel)) ?? nil
+        genTaskID = (try? c.decodeIfPresent(String.self, forKey: .genTaskID)) ?? nil
+        genAt = (try? c.decodeIfPresent(Date.self, forKey: .genAt)) ?? nil
+        // Numeric hygiene: NaN/inf/huge values from corrupt or
+        // hand-edited JSON must never reach layout or the encoder
+        // (JSONEncoder throws on non-finite doubles, which would
+        // silently stop every future save).
+        func finite(_ v: Double, _ fallback: Double,
+                    _ lo: Double, _ hi: Double) -> Double {
+            v.isFinite ? min(hi, max(lo, v)) : fallback
+        }
+        x = finite(x, 40, -100_000, 100_000)
+        y = finite(y, 60, -100_000, 100_000)
+        duration = min(120, max(1, duration))
+        progress = min(100, max(0, progress))
+        groupW = finite(groupW, 520, 80, 4000)
+        groupH = finite(groupH, 420, 80, 4000)
+        speed = finite(speed, 1, 0.5, 2)
+        aspectRatio = ParamCompat.sanitizeAspect(aspectRatio)
+        resultURLs = resultURLs.filter { !$0.isEmpty }
+        historyURLs = Array(historyURLs.filter { !$0.isEmpty }.suffix(50))
+        if let r = resultURL, r.isEmpty { resultURL = nil }
+        if let g = genModel, g.isEmpty { genModel = nil }
+        if let g = genChannel, g.isEmpty { genChannel = nil }
+        if let g = genTaskID, g.isEmpty { genTaskID = nil }
+        if let g = genAt { genAt = Project.clampDate(g) }
+        createdAt = Project.clampDate(createdAt)
     }
 
     var hasResult: Bool {
         localResultFile != nil || resultURL != nil || audioFile != nil
+    }
+
+    /// True when a killed generation can resume polling its remote
+    /// task instead of being marked interrupted (image/video only;
+    /// audio TTS has no remote task id).
+    var canResumeGeneration: Bool {
+        (kind == .image || kind == .video)
+            && (status == .queued || status == .running)
+            && !(genTaskID ?? "").isEmpty
+    }
+
+    /// Real generation source for asset detail; nil when the result
+    /// predates provenance recording (never fake it from the
+    /// currently selected channel).
+    var genSourceText: String? {
+        guard let genModel, !genModel.isEmpty else { return nil }
+        var parts = [genModel]
+        if let genChannel, !genChannel.isEmpty {
+            parts.append("渠道 \(genChannel)")
+        }
+        if let genTaskID, !genTaskID.isEmpty {
+            parts.append("任务 \(genTaskID)")
+        }
+        return parts.joined(separator: " · ")
     }
 
     /// Every generated result URL (primary first, extras after).
@@ -221,6 +289,17 @@ struct Connection: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var from: UUID
     var to: UUID
+
+    init(id: UUID = UUID(), from: UUID, to: UUID) {
+        self.id = id; self.from = from; self.to = to
+    }
+    private enum CodingKeys: String, CodingKey { case id, from, to }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil ?? UUID()
+        from = (try? c.decodeIfPresent(UUID.self, forKey: .from)) ?? nil ?? UUID()
+        to = (try? c.decodeIfPresent(UUID.self, forKey: .to)) ?? nil ?? UUID()
+    }
 }
 
 struct Project: Identifiable, Codable, Equatable {
@@ -269,6 +348,103 @@ struct Project: Identifiable, Codable, Equatable {
 
     var coverURL: String? {
         nodes.first(where: { $0.kind == .image && $0.resultURL != nil })?.resultURL
+    }
+    /// Local cover (refs filename) when no remote cover exists.
+    var coverFile: String? {
+        nodes.first(where: {
+            $0.kind == .image
+                && ($0.localResultFile != nil || $0.referenceFile != nil)
+        }).flatMap { $0.localResultFile ?? $0.referenceFile }
+    }
+
+    static func clampDate(_ date: Date) -> Date {
+        let t = date.timeIntervalSince1970
+        guard t.isFinite else { return Date() }
+        // 2000-01-01 ... 2100-01-01; iso8601 encoding of absurd
+        // dates can fail and take the whole save down with it.
+        return Date(timeIntervalSince1970: min(4_102_444_800,
+                                               max(946_684_800, t)))
+    }
+
+    /// Whole-project hygiene for load/import/save: duplicate ids
+    /// re-assigned (first occurrence keeps references), dangling
+    /// connection/group/subject/shot/timeline references dropped,
+    /// timeline sanitized, dates clamped. Idempotent.
+    func sanitizedForPersistence() -> Project {
+        var out = self
+        let trimmedName = out.name.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        out.name = trimmedName.isEmpty ? "未命名项目" : trimmedName
+        out.createdAt = Self.clampDate(out.createdAt)
+        out.updatedAt = Self.clampDate(out.updatedAt)
+        out.aspectRatio = ParamCompat.sanitizeAspect(out.aspectRatio)
+
+        var seenSubjects = Set<UUID>()
+        for i in out.subjects.indices {
+            if seenSubjects.contains(out.subjects[i].id) {
+                out.subjects[i].id = UUID()
+            }
+            seenSubjects.insert(out.subjects[i].id)
+        }
+        let subjectIDs = Set(out.subjects.map { $0.id })
+
+        var seenNodes = Set<UUID>()
+        for i in out.nodes.indices {
+            if seenNodes.contains(out.nodes[i].id) {
+                out.nodes[i].id = UUID()
+            }
+            seenNodes.insert(out.nodes[i].id)
+        }
+        let nodeIDs = Set(out.nodes.map { $0.id })
+        let groupIDs = Set(out.nodes.filter { $0.kind == .group }
+            .map { $0.id })
+        for i in out.nodes.indices {
+            if let gid = out.nodes[i].groupID,
+               !groupIDs.contains(gid) || gid == out.nodes[i].id {
+                out.nodes[i].groupID = nil
+            }
+            if let sid = out.nodes[i].subjectID,
+               !subjectIDs.contains(sid) {
+                out.nodes[i].subjectID = nil
+            }
+            for si in out.nodes[i].shots.indices {
+                if let img = out.nodes[i].shots[si].imageNodeID,
+                   !nodeIDs.contains(img) {
+                    out.nodes[i].shots[si].imageNodeID = nil
+                }
+                if let vid = out.nodes[i].shots[si].videoNodeID,
+                   !nodeIDs.contains(vid) {
+                    out.nodes[i].shots[si].videoNodeID = nil
+                }
+            }
+        }
+
+        var seenConnections = Set<UUID>()
+        var seenPairs = Set<String>()
+        out.connections = out.connections.compactMap { conn in
+            guard nodeIDs.contains(conn.from),
+                  nodeIDs.contains(conn.to), conn.from != conn.to
+            else { return nil }
+            let pair = "\(conn.from)->\(conn.to)"
+            guard !seenPairs.contains(pair) else { return nil }
+            seenPairs.insert(pair)
+            var c = conn
+            if seenConnections.contains(c.id) { c.id = UUID() }
+            seenConnections.insert(c.id)
+            return c
+        }
+
+        var doc = TimelineOps.sanitized(out.timeline)
+        for ti in doc.tracks.indices {
+            for ci in doc.tracks[ti].clips.indices {
+                if let nid = doc.tracks[ti].clips[ci].nodeID,
+                   !nodeIDs.contains(nid) {
+                    doc.tracks[ti].clips[ci].nodeID = nil
+                }
+            }
+        }
+        out.timeline = doc
+        return out
     }
 }
 

@@ -2,14 +2,25 @@ import SwiftUI
 
 @main
 struct BeefTVApp: App {
-    @StateObject private var store = AppStore()
-    init() { CrashReporter.install() }
+    @StateObject private var store: AppStore
+    @Environment(\.scenePhase) private var scenePhase
+    init() {
+        // Crash handler first, so a crash during store load is
+        // still reported on next launch.
+        CrashReporter.install()
+        _store = StateObject(wrappedValue: AppStore())
+    }
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(store)
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
+                .onChange(of: scenePhase) { phase in
+                    if phase == .background || phase == .inactive {
+                        store.flushSave()
+                    }
+                }
         }
     }
 }
@@ -26,7 +37,9 @@ struct RootView: View {
             NavigationStack(path: $assistantPath) {
                 AssistantView(openProject: { id in
                     store.currentProjectID = id
-                    assistantPath.append(id)
+                    if assistantPath.last != id {
+                        assistantPath.append(id)
+                    }
                 })
                 .navigationDestination(for: UUID.self) { id in
                     CanvasView(projectID: id, goAssistant: goAssistant)
@@ -38,7 +51,9 @@ struct RootView: View {
                 ProjectsView(
                     openProject: { id in
                         store.currentProjectID = id
-                        projectPath.append(id)
+                        if projectPath.last != id {
+                            projectPath.append(id)
+                        }
                     },
                     goAssistant: goAssistant)
                 .navigationDestination(for: UUID.self) { id in
@@ -68,11 +83,19 @@ struct RootView: View {
         .onChange(of: store.pendingOpenProjectID) { projectID in
             // 导入同款画布 / 应用工作流 from a tab without a path.
             if let projectID {
-                store.currentProjectID = projectID
-                projectPath = [projectID]
-                tab = 1
+                if store.project(id: projectID) != nil {
+                    store.currentProjectID = projectID
+                    projectPath = [projectID]
+                    tab = 1
+                }
                 store.pendingOpenProjectID = nil
             }
+        }
+        .onChange(of: store.projects.map { $0.id }) { ids in
+            // Deleted projects must not linger in navigation paths.
+            let alive = Set(ids)
+            assistantPath = assistantPath.filter { alive.contains($0) }
+            projectPath = projectPath.filter { alive.contains($0) }
         }
         .sheet(item: Binding(
             get: { store.pendingShareURL.map { ShareItem(url: $0) } },

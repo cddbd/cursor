@@ -34,10 +34,28 @@ extension AppStore {
     @discardableResult
     func testBackend() async throws -> String {
         let health = try await backendClient.health()
+        guard health.ok else {
+            backendCapabilities = nil
+            throw BackendError.badResponse(
+                message: "后端 /health 返回 ok=false，服务不健康")
+        }
+        // /health is unauthenticated on our backend, so it cannot
+        // prove the token. Verify it against an authed endpoint
+        // when the server says auth is required.
+        var tokenNote = ""
+        if health.authRequired {
+            if health.capabilities.sync {
+                _ = try await backendClient.syncList()
+                tokenNote = "；Token 已验证"
+            } else {
+                tokenNote = "；Token 未验证（后端没开同步，无法校验）"
+            }
+        } else {
+            tokenNote = "；注意后端没设 Token"
+        }
         backendCapabilities = health.capabilities
         let summary = "连接成功（后端 v\(health.version)）："
-            + health.capabilities.summary
-            + (health.authRequired ? "" : "；注意后端没设 Token")
+            + health.capabilities.summary + tokenNote
         backendStatus = summary
         return summary
     }
@@ -77,9 +95,14 @@ extension AppStore {
         return try enc.encode(project)
     }
 
-    private func markSynced(projectID: UUID, revision: Int) {
+    /// Stamp = the synced snapshot's updatedAt, not wall-clock now:
+    /// edits made while the request was in flight have a later
+    /// updatedAt and must stay dirty.
+    private func markSynced(projectID: UUID, revision: Int,
+                            snapshotUpdatedAt: Date) {
         syncRevisions[projectID.uuidString] = revision
-        syncStamps[projectID.uuidString] = Date().timeIntervalSince1970
+        syncStamps[projectID.uuidString] =
+            snapshotUpdatedAt.timeIntervalSince1970
     }
 
     func syncRevision(for projectID: UUID) -> Int {
@@ -148,17 +171,27 @@ extension AppStore {
         let revision = try await backendClient.syncPush(
             projectID: project.id, baseRevision: baseRevision,
             projectJSON: try projectJSONData(project))
-        markSynced(projectID: project.id, revision: revision)
+        markSynced(projectID: project.id, revision: revision,
+                   snapshotUpdatedAt: project.updatedAt)
         return .pushed(revision: revision)
     }
 
     private func pullProject(id: UUID) async throws -> SyncOutcome {
+        let localUpdatedAt = project(id: id)?.updatedAt
         let (revision, data) = try await backendClient.syncPull(
             projectID: id)
+        // Local edits during the pull must not be overwritten.
+        if let localUpdatedAt,
+           let nowUpdatedAt = project(id: id)?.updatedAt,
+           nowUpdatedAt > localUpdatedAt {
+            throw BackendError.badResponse(
+                message: "拉取期间本机项目有新修改，已取消覆盖，再同步一次")
+        }
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
         var pulled = try dec.decode(Project.self, from: data)
         pulled.id = id
+        pulled = pulled.sanitizedForPersistence()
         pulled.updatedAt = Date()
         for ni in pulled.nodes.indices
         where pulled.nodes[ni].status == .running
@@ -172,25 +205,38 @@ extension AppStore {
             projects.insert(pulled, at: 0)
         }
         save()
-        markSynced(projectID: id, revision: revision)
+        markSynced(projectID: id, revision: revision,
+                   snapshotUpdatedAt: pulled.updatedAt)
         return .pulled(revision: revision)
     }
 
     /// Sync every project; conflicts are counted, not resolved.
     func syncAllProjects() async throws -> String {
-        var pushed = 0, pulled = 0, current = 0, conflicts: [String] = []
+        var pushed = 0, pulled = 0, current = 0
+        var conflicts: [String] = [], failures: [String] = []
         for project in projects {
-            switch try await syncProject(id: project.id) {
-            case .pushed: pushed += 1
-            case .pulled: pulled += 1
-            case .upToDate: current += 1
-            case .conflict: conflicts.append(project.name)
+            do {
+                switch try await syncProject(id: project.id) {
+                case .pushed: pushed += 1
+                case .pulled: pulled += 1
+                case .upToDate: current += 1
+                case .conflict: conflicts.append(project.name)
+                }
+            } catch {
+                // One bad project must not abort the rest.
+                failures.append(
+                    "「\(project.name)」"
+                    + ((error as? LocalizedError)?.errorDescription
+                       ?? error.localizedDescription))
             }
         }
         var parts = ["推送 \(pushed)", "拉取 \(pulled)", "已最新 \(current)"]
         if !conflicts.isEmpty {
             parts.append("冲突待处理：\(conflicts.joined(separator: "、"))"
                          + "（在项目长按菜单里逐个解决）")
+        }
+        if !failures.isEmpty {
+            parts.append("失败：\(failures.joined(separator: "；"))")
         }
         let summary = "同步完成：" + parts.joined(separator: " · ")
         backendStatus = summary
@@ -233,13 +279,16 @@ extension AppStore {
                     segments = try await backendClient.transcribe(
                         audioData: data, audioURL: nil, videoURL: url)
                 }
+                if segments?.isEmpty == true { segments = nil }
                 engine = "后端 Whisper"
-            } catch let error as BackendError {
-                if case .capabilityMissing = error {
-                    backendFailure = error.errorDescription
-                } else {
-                    throw error
-                }
+            } catch {
+                // Any backend failure (no whisper, offline, bad
+                // token) falls back to on-device recognition when
+                // a local file exists; the failure is reported if
+                // the fallback cannot run either.
+                backendFailure = (error as? LocalizedError)?
+                    .errorDescription ?? error.localizedDescription
+                segments = nil
             }
         }
 
@@ -274,12 +323,25 @@ extension AppStore {
             throw BackendError.badResponse(
                 message: "转写没返回字幕段，素材里可能没有人声")
         }
+        // Time subtitles where the source clip sits on the timeline,
+        // not always at zero.
+        let sourceNodeID = audioNode?.id ?? videoNode?.id
+        let offset = project.timeline.tracks
+            .flatMap { $0.clips }
+            .first(where: { $0.nodeID == sourceNodeID })?.start ?? 0
+        var created = 0
         mutateProject(id: projectID) { proj in
             proj.timeline = SubtitleFactory.applying(
-                segments: segments, to: proj.timeline)
+                segments: segments, to: proj.timeline, offset: offset)
+            created = TimelineOps.subtitleClips(proj.timeline).count
         }
-        return "自动字幕完成（\(engine)）：\(segments.count) 条，"
+        guard created > 0 else {
+            throw BackendError.badResponse(
+                message: "转写段落都太短或为空，没有生成字幕")
+        }
+        return "自动字幕完成（\(engine)）：\(created) 条，"
             + "已替换字幕轨，可在时间线里逐条改"
+            + (backendFailure.map { "（后端转写失败已兜底：\($0)）" } ?? "")
     }
 
     // MARK: 审片 review
@@ -300,13 +362,15 @@ extension AppStore {
                 message: "还没有生成好的视频节点，先生成再审片")
         }
         var frames: [Data] = []
+        var reviewedVideos = 0
         for node in videos.prefix(3) {
             guard let asset = MediaProcessing.videoAsset(
                 node, refsDir: refsDir) else { continue }
             let info = await MediaProcessing.videoInfo(asset)
             let duration = info.duration > 0
                 ? info.duration : Double(node.duration)
-            for fraction in [0.15, 0.5, 0.85] where frames.count < 6 {
+            var gotFrame = false
+            for fraction in [0.25, 0.75] where frames.count < 6 {
                 if let image = await MediaProcessing.extractFrame(
                     asset: asset, at: duration * fraction) {
                     let small = MediaProcessing.downscaled(
@@ -314,9 +378,11 @@ extension AppStore {
                     if let jpeg = small.jpegData(
                         compressionQuality: 0.6) {
                         frames.append(jpeg)
+                        gotFrame = true
                     }
                 }
             }
+            if gotFrame { reviewedVideos += 1 }
         }
         guard !frames.isEmpty else {
             throw BackendError.badResponse(
@@ -324,7 +390,7 @@ extension AppStore {
         }
         let instruction = prompt.trimmingCharacters(
             in: .whitespacesAndNewlines).isEmpty
-            ? "你是短剧审片员。看这几帧（来自 \(videos.count) 条视频），"
+            ? "你是短剧审片员。看这几帧（来自 \(reviewedVideos) 条视频），"
                 + "分条指出：构图与站位、人物/服装一致性、字幕遮挡、"
                 + "画质与穿帮问题，并给出可直接改提示词的修改建议。"
             : prompt
@@ -356,8 +422,9 @@ extension AppStore {
     func nodeVideoSource(_ node: CanvasNode)
         async throws -> (data: Data?, url: String?) {
         if let file = node.localResultFile {
+            let base = (file as NSString).lastPathComponent
             let data = try Data(contentsOf:
-                refsDir.appendingPathComponent(file))
+                refsDir.appendingPathComponent(base))
             return (data, nil)
         }
         if let url = node.resultURL, !url.isEmpty {
@@ -426,7 +493,10 @@ extension AppStore {
         }
         let info = await MediaProcessing.videoInfo(asset)
         let total = info.duration > 0 ? info.duration : duration
-        let bounds = [0.0] + cuts + [total]
+        let cleanCuts = Array(Set(cuts
+            .filter { $0.isFinite && $0 > 0.2 && $0 < total - 0.2 }
+            .map { ($0 * 10).rounded() / 10 })).sorted()
+        let bounds = [0.0] + cleanCuts + [total]
         var made = 0
         for index in 0..<(bounds.count - 1) where made < 12 {
             let start = bounds[index], end = bounds[index + 1]
@@ -441,7 +511,7 @@ extension AppStore {
                 made += 1
             }
         }
-        return "拆镜完成：检测到 \(cuts.count) 个切点，"
+        return "拆镜完成：检测到 \(cleanCuts.count) 个切点，"
             + "已生成 \(made) 个镜头节点"
             + (bounds.count - 1 > 12 ? "（只取前 12 镜）" : "")
     }
@@ -464,8 +534,18 @@ extension AppStore {
             throw BackendError.badResponse(
                 message: "MCP 服务器「\(serverName)」不存在或已停用")
         }
-        let arguments = (try? JSONSerialization.jsonObject(
-            with: Data(argumentsJSON.utf8))) as? [String: Any] ?? [:]
+        let trimmed = argumentsJSON.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let arguments: [String: Any]
+        if trimmed.isEmpty || trimmed == "{}" {
+            arguments = [:]
+        } else if let parsed = (try? JSONSerialization.jsonObject(
+            with: Data(trimmed.utf8))) as? [String: Any] {
+            arguments = parsed
+        } else {
+            throw BackendError.badResponse(
+                message: "MCP 工具参数不是合法 JSON 对象")
+        }
         return try await MCPClient(
             url: server.url, token: mcpToken(for: server))
             .callTool(name: tool, arguments: arguments)

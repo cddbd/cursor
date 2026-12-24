@@ -73,8 +73,12 @@ enum ZipArchive {
         var out = Data()
         var central = Data()
         let (dosDate, dosTime) = dosDateTime(date)
-        for entry in entries {
-            let nameBytes = Data(entry.name.utf8)
+        for entry in entries.prefix(60_000) {
+            // Name length is UInt16 in the format; truncate on a
+            // UTF-8 boundary instead of trapping on conversion.
+            var name = entry.name
+            while name.utf8.count > 512 { name.removeLast() }
+            let nameBytes = Data(name.utf8)
             let crc = CRC32.checksum(entry.data)
             let size = UInt32(min(entry.data.count, Int(UInt32.max)))
             let localOffset = UInt32(out.count)
@@ -195,22 +199,28 @@ enum ZipArchive {
                   let method = u16(off + 10),
                   let compSize = u32(off + 20),
                   let uncompSize = u32(off + 24),
+                  let crc = u32(off + 16),
                   let nameLen = u16(off + 28),
                   let extraLen = u16(off + 30),
                   let commentLen = u16(off + 32),
                   let localOffset = u32(off + 42),
-                  off + 46 + nameLen <= bytes.count
+                  off + 46 + nameLen + extraLen + commentLen
+                      <= bytes.count
             else { return nil }
             let name = String(
                 bytes: bytes[(off + 46)..<(off + 46 + nameLen)],
                 encoding: .utf8) ?? ""
             totalUncompressed += uncompSize
-            guard totalUncompressed <= 512 * 1024 * 1024 else { return nil }
+            guard totalUncompressed <= 512 * 1024 * 1024,
+                  !entries.contains(where: { $0.name == name })
+            else { return nil }
             if !name.hasSuffix("/") {
                 guard let payload = extract(
                     localOffset: localOffset, method: method,
                     compressedSize: compSize,
-                    uncompressedSize: uncompSize)
+                    uncompressedSize: uncompSize),
+                      payload.count == uncompSize,
+                      CRC32.checksum(payload) == UInt32(crc)
                 else { return nil }
                 entries.append(Entry(name: name, data: payload))
             }
@@ -222,7 +232,9 @@ enum ZipArchive {
     private static func inflate(_ payload: Data,
                                 expectedSize: Int) -> Data? {
         #if canImport(Compression)
-        guard !payload.isEmpty else { return nil }
+        if payload.isEmpty {
+            return expectedSize == 0 ? Data() : nil
+        }
         var capacity = max(expectedSize, payload.count * 4, 65536)
         for _ in 0..<4 {
             var dst = [UInt8](repeating: 0, count: capacity)
@@ -230,10 +242,12 @@ enum ZipArchive {
             let written = compression_decode_buffer(
                 &dst, capacity, &src, src.count, nil, COMPRESSION_ZLIB)
             if written > 0 {
-                if expectedSize == 0 || written == expectedSize
-                    || written < capacity {
+                // Exact size only: a truncated/corrupt deflate
+                // stream must fail, not return partial media.
+                if written == expectedSize {
                     return Data(dst.prefix(written))
                 }
+                if written < capacity { return nil }
             }
             capacity *= 4
             if capacity > 256 * 1024 * 1024 { return nil }
@@ -270,9 +284,11 @@ enum ProjectPackage {
     static func referencedFiles(_ project: Project) -> [String] {
         var files: [String] = []
         func add(_ file: String?) {
-            if let file, !file.isEmpty, !files.contains(file) {
-                files.append(file)
-            }
+            guard let file, !file.isEmpty else { return }
+            let base = (file as NSString).lastPathComponent
+            guard !base.isEmpty, base != ".", base != "..",
+                  !files.contains(base) else { return }
+            files.append(base)
         }
         for node in project.nodes {
             add(node.referenceFile)
@@ -344,8 +360,10 @@ enum ProjectPackage {
             data: try exportJSON(project: project)),
             at: min(1, entries.count))
         if let desktopData = try? JSONSerialization.data(
-            withJSONObject: DesktopMapping.desktopExportFileDict(
-                project: project, files: desktopFiles),
+            withJSONObject: withDesktopTimeline(
+                DesktopMapping.desktopExportFileDict(
+                    project: project, files: desktopFiles),
+                project: project),
             options: [.prettyPrinted, .sortedKeys]) {
             entries.append(ZipArchive.Entry(
                 name: "projects.json", data: desktopData))
@@ -372,7 +390,9 @@ enum ProjectPackage {
     static func exportDesktopJSON(project: Project) throws -> Data {
         do {
             return try JSONSerialization.data(
-                withJSONObject: DesktopMapping.desktopExportFileDict(
+                withJSONObject: withDesktopTimeline(
+                    DesktopMapping.desktopExportFileDict(
+                        project: project),
                     project: project),
                 options: [.prettyPrinted, .sortedKeys])
         } catch {
@@ -416,17 +436,35 @@ enum ProjectPackage {
     private static func importJSON(data: Data, refsDir: URL) throws
         -> ImportResult {
         let dec = jsonDecoder()
-        if let package = try? dec.decode(BeefPackageFile.self, from: data),
-           package.format == "beeftv-mobile-project" {
-            var project = package.project
-            project = remapIDs(project)
-            return ImportResult(project: project, kind: "手机工程包",
-                                restoredFiles: 0)
+        if let dict = (try? JSONSerialization.jsonObject(with: data))
+            as? [String: Any],
+           dict["format"] as? String == "beeftv-mobile-project" {
+            guard dict["project"] is [String: Any] else {
+                throw PackageError(message: "工程包缺少 project 数据")
+            }
+            let version = (dict["version"] as? NSNumber)?.intValue ?? 1
+            guard version <= 1 else {
+                throw PackageError(
+                    message: "工程包版本 v\(version) 太新，先升级 BeefTV")
+            }
+            if let package = try? dec.decode(
+                BeefPackageFile.self, from: data) {
+                return ImportResult(
+                    project: remapIDs(package.project),
+                    kind: "手机工程包", restoredFiles: 0)
+            }
+            throw PackageError(message: "工程包数据损坏，读不出来")
         }
         if let projects = try? dec.decode([Project].self, from: data),
            let first = projects.first {
+            var warnings: [String] = []
+            if projects.count > 1 {
+                warnings.append(
+                    "文件里有 \(projects.count) 个项目，只导入了第一个")
+            }
             return ImportResult(project: remapIDs(first),
-                                kind: "手机工程包", restoredFiles: 0)
+                                kind: "手机工程包", restoredFiles: 0,
+                                warnings: warnings)
         }
         // Bare mobile Project only when it really looks like one:
         // our tolerant decoders would otherwise swallow desktop
@@ -456,11 +494,22 @@ enum ProjectPackage {
             name: canvas.title.isEmpty ? "导入的项目" : canvas.title,
             nodes: canvas.nodes, connections: canvas.connections,
             subjects: canvas.subjects)
+        var warnings: [String] = []
+        if let dict = obj as? [String: Any],
+           let list = dict["projects"] as? [[String: Any]],
+           list.count > 1 {
+            warnings.append(
+                "桌面包里有 \(list.count) 个画布，只导入了第一个")
+        }
+        if let timeline = parseDesktopTimeline(obj, canvas: canvas) {
+            project.timeline = timeline.doc
+            warnings.append(contentsOf: timeline.warnings)
+        }
         project = remapIDs(project)
         return ImportResult(
             project: project,
             kind: isGroup ? "分组模板" : "桌面画布",
-            restoredFiles: 0)
+            restoredFiles: 0, warnings: warnings)
     }
 
     private static func importZip(data: Data, refsDir: URL) throws
@@ -468,9 +517,17 @@ enum ProjectPackage {
         guard let entries = ZipArchive.read(data) else {
             throw PackageError(message: "这个 zip 读不出来，可能已损坏")
         }
-        let byName = Dictionary(
+        var byName = Dictionary(
             entries.map { ($0.name, $0.data) },
             uniquingKeysWith: { first, _ in first })
+        // Tolerate a wrapping folder (Finder-made zips).
+        for entry in entries {
+            let base = (entry.name as NSString).lastPathComponent
+            if (base == "project.json" || base == "projects.json"),
+               byName[base] == nil {
+                byName[base] = entry.data
+            }
+        }
 
         // Our package: project.json + assets/<file>.
         if let projectData = byName["project.json"] {
@@ -478,9 +535,18 @@ enum ProjectPackage {
                                         refsDir: refsDir)
             var rename: [String: String] = [:]
             var restored = 0
-            for entry in entries where entry.name.hasPrefix("assets/") {
+            let referenced = Set(referencedFiles(result.project))
+            var seenBases = Set<String>()
+            for entry in entries where entry.name.contains("assets/") {
                 let base = (entry.name as NSString).lastPathComponent
-                guard isSafeBasename(base) else { continue }
+                guard isSafeBasename(base),
+                      referenced.contains(base) else { continue }
+                if seenBases.contains(base) {
+                    result.warnings.append(
+                        "素材 \(base) 在包里重复，只恢复第一份")
+                    continue
+                }
+                seenBases.insert(base)
                 let fresh = freshFilename(base)
                 do {
                     try entry.data.write(
@@ -491,6 +557,9 @@ enum ProjectPackage {
                 } catch {
                     result.warnings.append("素材 \(base) 恢复失败")
                 }
+            }
+            for file in referenced where rename[file] == nil {
+                result.warnings.append("素材 \(file) 不在包里，导入后会缺失")
             }
             result.project = renamingFiles(result.project, rename)
             result.kind = "手机工程包"
@@ -505,7 +574,6 @@ enum ProjectPackage {
            let obj = (try? JSONSerialization.jsonObject(
                with: projectsData)) as? [String: Any] {
             var pathToFresh: [String: String] = [:]
-            var restored = 0
             for entry in entries where entry.name != "projects.json"
                 && !entry.name.hasSuffix(".json") {
                 let base = (entry.name as NSString).lastPathComponent
@@ -515,7 +583,6 @@ enum ProjectPackage {
                     to: refsDir.appendingPathComponent(fresh),
                     options: [.atomic])) != nil {
                     pathToFresh[entry.name] = fresh
-                    restored += 1
                 }
             }
             // storageKey -> zip path from the files manifest.
@@ -535,26 +602,241 @@ enum ProjectPackage {
                     if let path = storageToPath[key] {
                         return pathToFresh[path]
                     }
-                    // Fallback: a restored file whose original
-                    // basename mentions the storage key.
-                    return pathToFresh.first(where: {
-                        $0.key.contains(key)
-                    })?.value
+                    return nil
                 })
             else {
+                // Do not leave orphan media behind on failure.
+                for fresh in pathToFresh.values {
+                    try? FileManager.default.removeItem(
+                        at: refsDir.appendingPathComponent(fresh))
+                }
                 throw PackageError(message: "桌面工程包里没有可导入的画布")
             }
             var project = Project(
                 name: canvas.title.isEmpty ? "导入的桌面项目" : canvas.title,
                 nodes: canvas.nodes, connections: canvas.connections,
                 subjects: canvas.subjects)
+            var warnings: [String] = []
+            if let list = obj["projects"] as? [[String: Any]],
+               list.count > 1 {
+                warnings.append(
+                    "桌面包里有 \(list.count) 个画布，只导入了第一个")
+            }
+            if let timeline = parseDesktopTimeline(obj, canvas: canvas) {
+                project.timeline = timeline.doc
+                warnings.append(contentsOf: timeline.warnings)
+            }
             project = remapIDs(project)
+            // Count only media the imported project actually uses.
+            let usedFiles = Set(referencedFiles(project))
+            let usedRestored = pathToFresh.values
+                .filter { usedFiles.contains($0) }.count
+            for (path, fresh) in pathToFresh
+            where !usedFiles.contains(fresh) {
+                _ = path
+                try? FileManager.default.removeItem(
+                    at: refsDir.appendingPathComponent(fresh))
+            }
             return ImportResult(project: project, kind: "桌面工程包",
-                                restoredFiles: restored)
+                                restoredFiles: usedRestored,
+                                warnings: warnings)
         }
         throw PackageError(
             message: "zip 里没有 project.json / projects.json，"
                 + "不是 BeefTV 工程包")
+    }
+
+    // MARK: Desktop timeline mapping (types/timeline.ts v2)
+
+    /// Inject our timeline into a desktop export envelope as
+    /// project.timeline (version 2, ms timings, transitionIn).
+    static func withDesktopTimeline(
+        _ dict: [String: Any], project: Project) -> [String: Any] {
+        var out = dict
+        guard var projects = out["projects"] as? [[String: Any]],
+              var first = projects.first,
+              var proj = first["project"] as? [String: Any]
+        else { return out }
+        let doc = TimelineOps.sanitized(project.timeline)
+        let tracks: [[String: Any]] = doc.tracks.enumerated().map {
+            index, track in
+            ["id": track.id.uuidString,
+             "kind": track.kind.rawValue,
+             "label": track.name,
+             "order": index,
+             "muted": track.muted,
+             "visible": !track.muted] as [String: Any]
+        }
+        var clips: [[String: Any]] = []
+        for track in doc.tracks {
+            for clip in track.sortedClips {
+                var item: [String: Any] = [
+                    "id": clip.id.uuidString,
+                    "kind": track.kind.rawValue,
+                    "nodeId": clip.nodeID?.uuidString ?? "",
+                    "trackId": track.id.uuidString,
+                    "startMs": Int((clip.start * 1000).rounded()),
+                    "durationMs": Int((clip.duration * 1000).rounded()),
+                    "title": clip.title,
+                    "sourceStartMs": Int((clip.trimStart * 1000).rounded()),
+                    "volume": clip.volume,
+                    "fadeInMs": Int((clip.fadeIn * 1000).rounded()),
+                    "fadeOutMs": Int((clip.fadeOut * 1000).rounded()),
+                    "speed": clip.speed,
+                ]
+                if !clip.text.isEmpty { item["text"] = clip.text }
+                if clip.transition != "none" {
+                    item["transitionIn"] = [
+                        "type": clip.transition == "black"
+                            ? "dip_to_black" : "crossfade",
+                        "durationMs": 500,
+                    ] as [String: Any]
+                }
+                if let url = clip.sourceURL, !url.isEmpty {
+                    item["directMedia"] = [
+                        "id": clip.id.uuidString,
+                        "kind": track.kind.rawValue,
+                        "title": clip.title,
+                        "url": url,
+                    ] as [String: Any]
+                }
+                clips.append(item)
+            }
+        }
+        let size = doc.renderSize
+        proj["timeline"] = [
+            "version": 2,
+            "tracks": tracks,
+            "clips": clips,
+            "durationMs": Int((doc.duration * 1000).rounded()),
+            "output": ["width": size.width, "height": size.height,
+                       "fps": doc.fps, "burnSubtitles": true,
+                       "normalizeLoudness": false] as [String: Any],
+        ] as [String: Any]
+        first["project"] = proj
+        projects[0] = first
+        out["projects"] = projects
+        return out
+    }
+
+    /// Parse desktop project.timeline into our doc. Node links are
+    /// resolved by raw-node order (DesktopMapping preserves order,
+    /// optionally inserting a group frame at index 0).
+    static func parseDesktopTimeline(
+        _ obj: Any, canvas: DesktopMapping.ImportedCanvas)
+        -> (doc: TimelineDoc, warnings: [String])? {
+        guard let root = obj as? [String: Any] else { return nil }
+        var proj = root
+        if let list = root["projects"] as? [[String: Any]],
+           let first = list.first,
+           let inner = first["project"] as? [String: Any] {
+            proj = inner
+        }
+        guard let timeline = proj["timeline"] as? [String: Any],
+              let rawTracks = timeline["tracks"] as? [[String: Any]],
+              let rawClips = timeline["clips"] as? [[String: Any]],
+              !rawClips.isEmpty
+        else { return nil }
+        func num(_ value: Any?) -> Double? {
+            if let n = value as? NSNumber { return n.doubleValue }
+            if let str = value as? String { return Double(str) }
+            return nil
+        }
+        var warnings: [String] = []
+        var tracks: [TimelineTrack] = []
+        var trackIDMap: [String: UUID] = [:]
+        for raw in rawTracks {
+            let kind = TrackKind(
+                rawValue: (raw["kind"] as? String) ?? "") ?? .video
+            let visible = (raw["visible"] as? Bool) ?? true
+            let muted = ((raw["muted"] as? Bool) ?? false) || !visible
+            if !visible && kind == .video {
+                warnings.append(
+                    "桌面时间线有隐藏的视频轨，手机版按静音导入（画面仍显示）")
+            }
+            let track = TimelineTrack(
+                kind: kind,
+                name: (raw["label"] as? String)
+                    ?? (raw["name"] as? String) ?? kind.label,
+                muted: muted)
+            tracks.append(track)
+            if let oldID = raw["id"] as? String {
+                trackIDMap[oldID] = track.id
+            }
+        }
+        if tracks.isEmpty { tracks = TimelineDoc.default.tracks }
+
+        let rawNodes = proj["nodes"] as? [[String: Any]] ?? []
+        let offset = max(0, canvas.nodes.count - rawNodes.count)
+        var nodeByRawID: [String: CanvasNode] = [:]
+        for (i, raw) in rawNodes.enumerated() {
+            guard let oldID = raw["id"] as? String,
+                  i + offset < canvas.nodes.count else { continue }
+            nodeByRawID[oldID] = canvas.nodes[i + offset]
+        }
+
+        var dropped = 0
+        for raw in rawClips {
+            let kind = TrackKind(
+                rawValue: (raw["kind"] as? String) ?? "") ?? .video
+            let trackID = (raw["trackId"] as? String)
+                .flatMap { trackIDMap[$0] }
+                ?? tracks.first(where: { $0.kind == kind })?.id
+            guard let trackID,
+                  let ti = tracks.firstIndex(where: { $0.id == trackID })
+            else { dropped += 1; continue }
+            let node = (raw["nodeId"] as? String)
+                .flatMap { nodeByRawID[$0] }
+            let direct = raw["directMedia"] as? [String: Any]
+            var transition = "none"
+            if let t = raw["transitionIn"] as? [String: Any] {
+                switch t["type"] as? String {
+                case "crossfade": transition = "crossfade"
+                case "dip_to_black": transition = "black"
+                default: break
+                }
+            }
+            let clip = TimelineClip(
+                trackID: trackID, nodeID: node?.id,
+                title: (raw["title"] as? String) ?? node?.title ?? "",
+                start: (num(raw["startMs"]) ?? 0) / 1000,
+                duration: max(0.1, (num(raw["durationMs"]) ?? 3000) / 1000),
+                trimStart: (num(raw["sourceStartMs"]) ?? 0) / 1000,
+                speed: num(raw["speed"]) ?? 1,
+                volume: num(raw["volume"]) ?? 1,
+                fadeIn: (num(raw["fadeInMs"]) ?? 0) / 1000,
+                fadeOut: (num(raw["fadeOutMs"]) ?? 0) / 1000,
+                text: (raw["text"] as? String) ?? "",
+                sourceURL: (direct?["url"] as? String)
+                    ?? node?.resultURL,
+                sourceFile: node?.localResultFile ?? node?.audioFile,
+                transition: transition)
+            tracks[ti].clips.append(clip)
+        }
+        if dropped > 0 {
+            warnings.append("桌面时间线有 \(dropped) 个片段找不到轨道，已跳过")
+        }
+        var doc = TimelineDoc(tracks: tracks)
+        if let output = timeline["output"] as? [String: Any] {
+            if let fps = num(output["fps"]) {
+                doc.fps = max(1, min(60, Int(fps)))
+            }
+            if let w = num(output["width"]),
+               let h = num(output["height"]), w > 0, h > 0 {
+                let ratio = w / h
+                let candidates: [(String, Double)] = [
+                    ("9:16", 9.0 / 16), ("16:9", 16.0 / 9),
+                    ("1:1", 1), ("4:3", 4.0 / 3), ("3:4", 3.0 / 4),
+                    ("21:9", 21.0 / 9), ("2:3", 2.0 / 3),
+                    ("3:2", 3.0 / 2), ("4:5", 4.0 / 5),
+                    ("5:4", 5.0 / 4),
+                ]
+                doc.aspectRatio = candidates.min {
+                    abs($0.1 - ratio) < abs($1.1 - ratio)
+                }?.0 ?? "9:16"
+            }
+        }
+        return (TimelineOps.sanitized(doc), warnings)
     }
 
     /// Parse a group file for insertion into an existing canvas.
@@ -580,7 +862,7 @@ enum ProjectPackage {
 
     private static func freshFilename(_ base: String) -> String {
         let ext = (base as NSString).pathExtension
-        let stem = String(UUID().uuidString.prefix(8)).lowercased()
+        let stem = UUID().uuidString.lowercased()
         return ext.isEmpty ? "import-\(stem)-\(base)"
             : "import-\(stem).\(ext)"
     }
@@ -640,7 +922,7 @@ enum ProjectPackage {
             }
             return t
         }
-        return project
+        return project.sanitizedForPersistence()
     }
 
     /// Point every local-file reference at its restored filename.

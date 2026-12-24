@@ -6,6 +6,8 @@ struct SettingsView: View {
     @State private var testResult: String? = nil
     @State private var showCrash = false
     @State private var editingChannel: ModelChannel? = nil
+    @State private var deleteChannelTarget: ModelChannel? = nil
+    @State private var crashText: String? = nil
 
     private var versionText: String {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -50,12 +52,15 @@ struct SettingsView: View {
                         .onTapGesture {
                             if channel.enabled {
                                 store.switchChannel(id: channel.id)
+                                testResult = nil
+                            } else {
+                                testResult = "「\(channel.name)」已停用，先点铅笔启用再切换"
                             }
                         }
                         .swipeActions(edge: .trailing) {
                             if store.channels.count > 1 {
                                 Button(role: .destructive) {
-                                    store.deleteChannel(id: channel.id)
+                                    deleteChannelTarget = channel
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                 }
@@ -65,9 +70,9 @@ struct SettingsView: View {
                     Menu {
                         ForEach(ChannelPresets.all) { preset in
                             Button {
-                                let created = store.addChannel(
-                                    preset.makeChannel())
-                                editingChannel = created
+                                // Draft only: cancelling the editor
+                                // must not leave an orphan channel.
+                                editingChannel = preset.makeChannel()
                             } label: {
                                 Text(preset.note.isEmpty
                                      ? preset.name
@@ -152,15 +157,21 @@ struct SettingsView: View {
                     }
                     HStack {
                         Text("已生成素材"); Spacer()
-                        Text("\(store.projects.flatMap { $0.nodes }.reduce(0) { $0 + $1.allResultURLs.count + ($1.audioFile != nil ? 1 : 0) })")
+                        Text("\(store.projects.flatMap { $0.nodes }.reduce(0) { $0 + $1.allResultURLs.count + ($1.localResultFile != nil ? 1 : 0) + ($1.audioFile != nil ? 1 : 0) })")
                             .foregroundColor(Theme.muted)
+                    }
+                    if let saveError = store.lastSaveError {
+                        Text(saveError).font(.caption)
+                            .foregroundColor(.red)
                     }
                 }
                 Section("关于") {
                     HStack { Text("版本"); Spacer(); Text(versionText).foregroundColor(Theme.muted) }
-                    Button { showCrash = true } label: {
-                        Label(CrashReporter.lastCrash == nil ? "崩溃报告（无）" : "查看上次崩溃报告",
-                              systemImage: "ladybug")
+                    Button {
+                        crashText = CrashReporter.lastCrash
+                        showCrash = true
+                    } label: {
+                        Label("崩溃报告", systemImage: "ladybug")
                     }
                 }
                 // 底部留白：最后一行能滚到悬浮 Tab 栏上方，不被挡住
@@ -172,15 +183,33 @@ struct SettingsView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .keyboardDoneToolbar()
+            .onChange(of: store.baseURL) { _ in testResult = nil }
+            .onChange(of: store.apiKey) { _ in testResult = nil }
             .navigationTitle("我的")
             .sheet(item: $editingChannel) { channel in
                 ChannelEditorView(channel: channel)
                     .environmentObject(store)
             }
+            .confirmationDialog(
+                "删除渠道「\(deleteChannelTarget?.name ?? "")」？它存的 Key 也会一起删掉。",
+                isPresented: Binding(
+                    get: { deleteChannelTarget != nil },
+                    set: { if !$0 { deleteChannelTarget = nil } }),
+                titleVisibility: .visible) {
+                Button("删除", role: .destructive) {
+                    if let target = deleteChannelTarget {
+                        store.deleteChannel(id: target.id)
+                    }
+                    deleteChannelTarget = nil
+                }
+                Button("取消", role: .cancel) {
+                    deleteChannelTarget = nil
+                }
+            }
             .sheet(isPresented: $showCrash) {
                 NavigationStack {
                     ScrollView {
-                        Text(CrashReporter.lastCrash ?? "没有崩溃记录。")
+                        Text(crashText ?? "没有崩溃记录。（只记录系统异常，Swift 致命错误/信号崩溃不会生成报告）")
                             .font(.system(.footnote, design: .monospaced))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -189,9 +218,16 @@ struct SettingsView: View {
                     .navigationTitle("崩溃报告")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
-                        if CrashReporter.lastCrash != nil {
-                            ToolbarItem(placement: .destructiveAction) {
-                                Button("清除") { CrashReporter.clear(); showCrash = false }
+                        if let crashText {
+                            ToolbarItemGroup(placement: .confirmationAction) {
+                                ShareLink(item: crashText) {
+                                    Label("分享", systemImage: "square.and.arrow.up")
+                                }
+                                Button("清除", role: .destructive) {
+                                    CrashReporter.clear()
+                                    self.crashText = nil
+                                    showCrash = false
+                                }
                             }
                         }
                     }
@@ -218,7 +254,10 @@ struct SettingsView: View {
         Task {
             do {
                 let models = try await store.api.models()
-                testResult = "连接成功，可用模型：\(models.joined(separator: "、"))"
+                testResult = models.isEmpty
+                    ? "连接成功，但渠道没返回模型列表"
+                    : "连接成功，可用模型：\(models.prefix(20).joined(separator: "、"))"
+                        + (models.count > 20 ? " 等 \(models.count) 个" : "")
             } catch {
                 testResult = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
@@ -452,20 +491,31 @@ struct ChannelEditorView: View {
     }
 
     private func draftChannel() -> ModelChannel {
-        ModelChannel(id: channel.id,
-                     name: name.trimmingCharacters(in: .whitespacesAndNewlines)
-                         .isEmpty ? channel.name : name,
-                     baseURL: baseURL.trimmingCharacters(
-                         in: .whitespacesAndNewlines),
-                     apiKeyRef: channel.apiKeyRef,
-                     textModel: textModel, imageModel: imageModel,
-                     videoModel: videoModel, audioModel: audioModel,
-                     protocolKind: protocolKind, enabled: enabled,
-                     prices: prices.filter { $0.unitPrice > 0 })
+        func trim(_ value: String) -> String {
+            value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ModelChannel(
+            id: channel.id,
+            name: trim(name).isEmpty ? channel.name : trim(name),
+            baseURL: trim(baseURL),
+            apiKeyRef: channel.apiKeyRef,
+            textModel: trim(textModel), imageModel: trim(imageModel),
+            videoModel: trim(videoModel), audioModel: trim(audioModel),
+            protocolKind: protocolKind, enabled: enabled,
+            prices: prices.filter {
+                $0.unitPrice.isFinite && $0.unitPrice >= 0
+            })
     }
 
     private func save() {
-        store.updateChannel(draftChannel(), apiKey: key)
+        let draft = draftChannel()
+        let cleanKey = key.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if store.channels.contains(where: { $0.id == draft.id }) {
+            store.updateChannel(draft, apiKey: cleanKey)
+        } else {
+            store.addChannel(draft, apiKey: cleanKey)
+        }
     }
 
     private func fetchModels() {

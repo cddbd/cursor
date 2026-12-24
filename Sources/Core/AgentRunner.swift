@@ -11,8 +11,10 @@ struct AgentRunOutcome {
     var text: String = ""
     var createdProjectID: UUID? = nil
     var executedCount: Int = 0
+    var failedCount: Int = 0
     var cancelled: Bool = false
     var hitRoundLimit: Bool = false
+    var loopDetected: Bool = false
 }
 
 extension AppStore {
@@ -21,27 +23,74 @@ extension AppStore {
     /// model continues. Stops on plain text, user cancellation at the
     /// confirm gate, or ~8 rounds.
     ///
-    /// - authorized: true when the user confirmed a plan (or explicitly
-    ///   asked to generate) — gated tools (generate_*/delete_node) run
-    ///   without another card. False for ad-hoc chat: the first gated
-    ///   batch pauses for `confirmHandler` (inline confirm card).
+    /// - authorized: true when the user confirmed a plan — building
+    ///   nodes runs without cards and the round budget is larger.
+    ///   Gated tools (generate_*/delete/batch/rough-cut/…) ALWAYS
+    ///   pause for `confirmHandler`: confirming a plan to build is
+    ///   not authorization to spend generation quota or delete.
     func runAgent(messages: [[String: Any]], authorized: Bool,
                   onEvent: @escaping @MainActor (AgentEvent) -> Void,
                   confirmHandler: @escaping @MainActor ([ToolCallRequest]) async -> Bool)
         async throws -> AgentRunOutcome {
         var history = messages
-        var state = AgentLoopState(authorized: authorized)
+        // Plan execution legitimately needs more rounds (plan +
+        // project + per-shot nodes/connects) than ad-hoc chat.
+        var state = AgentLoopState(
+            maxRounds: authorized ? 16 : 8, authorized: false)
         var outcome = AgentRunOutcome()
+        var callSignatures: [String: Int] = [:]
 
         while true {
-            let response = try await api.chatWithTools(
-                model: textModel, messages: history,
-                tools: AgentTools.definitions())
-            switch AgentLoop.decide(response: response, state: state) {
-            case .finished(let text):
-                outcome.text = text
+            let response: AgentResponse
+            do {
+                response = try await api.chatWithTools(
+                    model: textModel, messages: history,
+                    tools: AgentTools.definitions())
+            } catch {
+                // Partial execution must be reported, not hidden
+                // behind a bare error.
+                let message = (error as? LocalizedError)?
+                    .errorDescription ?? error.localizedDescription
+                outcome.text = state.executedCount > 0
+                    ? "中途出错了：\(message)。出错前已执行 \(state.executedCount) 步（画布上能看到），剩下的没做，接着跟我说下一步就行。"
+                    : "出错了：\(message)"
                 outcome.createdProjectID = state.createdProjectID
                 outcome.executedCount = state.executedCount
+                outcome.failedCount = state.failedCount
+                finishAgentRun(createdProjectID: state.createdProjectID)
+                return outcome
+            }
+            // Identical call repeated 3+ times: the model is stuck
+            // (usually retrying a failing call verbatim). Stop
+            // honestly instead of burning rounds/quota.
+            for call in response.toolCalls {
+                let sig = call.name + "|" + call.argumentsJSON
+                callSignatures[sig, default: 0] += 1
+            }
+            if response.toolCalls.contains(where: {
+                (callSignatures[$0.name + "|" + $0.argumentsJSON] ?? 0) >= 3
+            }) {
+                outcome.loopDetected = true
+                outcome.text = "助手重复调用同一个工具没进展，先停在这里——已执行 \(state.executedCount) 步，画布上能看到现在的样子。换个说法再让我继续。"
+                outcome.createdProjectID = state.createdProjectID
+                outcome.executedCount = state.executedCount
+                outcome.failedCount = state.failedCount
+                finishAgentRun(createdProjectID: state.createdProjectID)
+                return outcome
+            }
+            switch AgentLoop.decide(response: response, state: state) {
+            case .finished(let text):
+                outcome.text = text.isEmpty
+                    ? (state.executedCount > 0
+                       ? "执行完了（\(state.executedCount) 步"
+                           + (state.failedCount > 0
+                              ? "，\(state.failedCount) 步失败，看上面的工具卡" : "")
+                           + "），画布上能看到结果。"
+                       : "模型没返回内容，什么都没执行。再说一次试试。")
+                    : text
+                outcome.createdProjectID = state.createdProjectID
+                outcome.executedCount = state.executedCount
+                outcome.failedCount = state.failedCount
                 finishAgentRun(createdProjectID: state.createdProjectID)
                 return outcome
 
@@ -50,6 +99,7 @@ extension AppStore {
                 outcome.text = "工具轮次到上限了（\(state.maxRounds) 轮），先停在这里——已执行 \(state.executedCount) 步，画布上能看到现在的样子，接着跟我说下一步就行。"
                 outcome.createdProjectID = state.createdProjectID
                 outcome.executedCount = state.executedCount
+                outcome.failedCount = state.failedCount
                 finishAgentRun(createdProjectID: state.createdProjectID)
                 return outcome
 
@@ -69,12 +119,17 @@ extension AppStore {
                             summary: "已取消，没有执行", status: "failed")))
                     }
                     outcome.cancelled = true
-                    outcome.text = "好，已取消，没有执行。"
+                    outcome.text = state.executedCount > 0
+                        ? "好，这批已取消，没有执行。之前已执行的 \(state.executedCount) 步不会撤销，画布上能看到。"
+                        : "好，已取消，没有执行。"
                     outcome.createdProjectID = state.createdProjectID
                     outcome.executedCount = state.executedCount
+                    outcome.failedCount = state.failedCount
                     return outcome
                 }
-                state.authorized = true
+                // One confirmation authorizes THIS batch only; the
+                // next gated batch asks again (desktop proposal
+                // scope).
                 state.round += 1
                 let results = await executeToolCalls(calls, state: &state,
                                                onEvent: onEvent)
@@ -149,31 +204,89 @@ extension AppStore {
                 state.createdProjectID = created
             }
             if result.ok { state.executedCount += 1 }
+            else { state.failedCount += 1 }
             if let steps = result.planSteps {
                 onEvent(.planUpdated(steps))
             }
+            // Async side effects that can silently no-op: verify
+            // each trigger actually started, else flip the result
+            // so neither the card nor the model claims success.
+            func flipFailed(_ message: String) {
+                if result.ok { state.executedCount -= 1 }
+                result.ok = false
+                state.failedCount += 1
+                result.summary = message
+                result.contentForModel = AgentTools.jsonString(
+                    ["ok": false, "error": message])
+            }
             if let pid = result.generationProjectID,
                let nid = result.generationNodeID {
-                generate(projectID: pid, nodeID: nid)
+                if generatingNodeIDs.contains(nid) {
+                    flipFailed("这个节点已经在生成中了，没有重复触发")
+                    // Workspace marked it queued; restore running
+                    // truth is the generation pipeline's job, but
+                    // don't leave it stuck at queued.
+                    updateNode(projectID: pid, nodeID: nid) {
+                        if $0.status == .queued { $0.status = .running }
+                    }
+                } else {
+                    generate(projectID: pid, nodeID: nid)
+                }
             }
             if let pid = result.batchProjectID, !result.batchNodeIDs.isEmpty {
-                batchGenerate(projectID: pid, nodeIDs: result.batchNodeIDs)
+                if result.batchNodeIDs.allSatisfy({
+                    generatingNodeIDs.contains($0) }) {
+                    flipFailed("这些节点都已经在生成中了，没有重复触发批量生成")
+                    for nid in result.batchNodeIDs {
+                        updateNode(projectID: pid, nodeID: nid) {
+                            if $0.status == .queued {
+                                $0.status = .running
+                            }
+                        }
+                    }
+                } else {
+                    batchGenerate(projectID: pid,
+                                  nodeIDs: result.batchNodeIDs)
+                }
             }
             if let pid = result.exportProjectID {
-                exportTimeline(projectID: pid)
+                if exportState.isRunning {
+                    flipFailed("已经有一个成片在导出了，等它导完再导这个")
+                } else {
+                    exportTimeline(projectID: pid)
+                }
             }
             if let pid = result.packageProjectID {
-                prepareProjectExportShare(projectID: pid)
+                if let filename = prepareProjectExportShare(
+                    projectID: pid) {
+                    result.summary = "工程包已打包（\(filename)），分享面板已弹出，选保存位置即可"
+                    result.contentForModel = AgentTools.jsonString(
+                        ["ok": true, "file": filename,
+                         "note": "分享面板已弹出，等用户选择保存/发送，不要声称已经保存好"])
+                } else {
+                    flipFailed("工程包打包失败了，没有弹出分享面板")
+                }
             }
             if let pid = result.subjectSaveProjectID,
                let nid = result.subjectSaveNodeID {
-                Task { _ = await saveNodeAsSubject(
-                    projectID: pid, nodeID: nid) }
+                // Await it: the card/model must know whether the
+                // card was actually created.
+                if let card = await saveNodeAsSubject(
+                    projectID: pid, nodeID: nid) {
+                    result.summary = "已把「\(card.name)」存为主体卡，提示词里 @\(card.name) 引用"
+                    result.contentForModel = AgentTools.jsonString(
+                        ["ok": true, "subject": card.name,
+                         "note": "主体卡已建好"])
+                } else {
+                    flipFailed("存主体卡失败了：节点图片读不到，先确认图片已生成")
+                }
             }
             if let pid = result.workflowRunProjectID,
                !result.workflowRunNodeIDs.isEmpty {
-                startWorkflowRun(projectID: pid,
-                                 nodeIDs: result.workflowRunNodeIDs)
+                if !startWorkflowRun(projectID: pid,
+                                     nodeIDs: result.workflowRunNodeIDs) {
+                    flipFailed("已经有一个工作流在运行了，等它跑完再运行这个")
+                }
             }
             if call.name == "apply_workflow", result.ok,
                let pid = workspace.currentProjectID,

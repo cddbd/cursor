@@ -27,14 +27,42 @@ extension AppStore {
             return
         }
         generatingNodeIDs.insert(nodeID)
+        // Provenance for asset detail + kill-resume: recorded at
+        // submit, task id filled by onTaskID below. A fresh submit
+        // clears the previous task id so resume can never poll a
+        // stale task for a new generation.
+        let genModelName = node.kind == .image ? self.imageModel
+            : node.kind == .video ? self.videoModel
+            : (self.audioModel.isEmpty ? "本机语音合成" : self.audioModel)
+        let genChannelName = activeChannel?.name
         updateNode(projectID: projectID, nodeID: nodeID) {
             $0.status = .queued; $0.progress = 0; $0.errorMessage = nil
+            $0.genModel = genModelName
+            $0.genChannel = genChannelName
+            $0.genTaskID = nil
+            $0.genAt = Date()
         }
         syncShotStatus(projectID: projectID, nodeID: nodeID, status: "queued")
         defer { generatingNodeIDs.remove(nodeID) }
 
+        // Preflight before submitting anything:
+        // an empty model or a reference mode with no image must
+        // fail honestly instead of silently degrading to a
+        // text-only generation the user did not ask for.
+        let modelForKind = node.kind == .image ? self.imageModel
+            : node.kind == .video ? self.videoModel : "audio"
+        if node.kind != .audio,
+           modelForKind.trimmingCharacters(in: .whitespaces).isEmpty {
+            updateNode(projectID: projectID, nodeID: nodeID) {
+                $0.status = .failed
+                $0.errorMessage = "当前渠道还没填\(node.kind.label)模型，去「我的 → 渠道」填模型名或拉取模型列表后指派"
+            }
+            syncShotStatus(projectID: projectID, nodeID: nodeID, status: "failed")
+            return
+        }
         let api = self.api
-        let kind = node.kind, ratio = node.aspectRatio
+        let kind = node.kind
+        let ratio = ParamCompat.sanitizeAspect(node.aspectRatio)
         let duration = node.duration, audio = node.generateAudio
         let imageModel = self.imageModel, videoModel = self.videoModel
         let audioModel = self.audioModel
@@ -42,7 +70,7 @@ extension AppStore {
         // Phase 4 generation parameters (sanitized at decode/edit).
         let imageSize = node.imageSize
         let genCount = ParamCompat.clampCount(node.count)
-        let seed = node.seed
+        let seed = ParamCompat.sanitizeSeed(node.seed)
         let negativePrompt = node.negativePrompt
         let referenceMode = ParamCompat.sanitizeReferenceMode(node.referenceMode)
         let cameraSuffix = ParamCompat.cameraPromptSuffix(
@@ -90,10 +118,12 @@ extension AppStore {
             extraReferenceData = []
             lastFrameData = nil
         }
-        if kind == .image, referenceData == nil,
+        if kind == .image, referenceData == nil, upstream == nil,
            !extraReferenceData.isEmpty {
-            // JSON image path cannot carry extra reference data;
-            // promote the first extra so it is not lost.
+            // No primary reference at all: promote the first extra
+            // so it is not lost. When an upstream URL exists, extras
+            // ride as data URLs in the JSON path instead (API.swift)
+            // and the upstream image is not dropped.
             referenceData = extraReferenceData.removeFirst()
         }
         if kind == .image,
@@ -104,14 +134,67 @@ extension AppStore {
             extraReferenceData.append(lastFrameData)
         }
 
+        if kind == .video, referenceMode != "none" {
+            let hasPrimary = referenceData != nil || upstream != nil
+            let missing: String?
+            switch referenceMode {
+            case "first_frame":
+                missing = hasPrimary ? nil
+                    : "首帧模式需要一张首帧图：上传参考图或连一个已生成的图片节点"
+            case "last_frame":
+                missing = (lastFrameData != nil || hasPrimary) ? nil
+                    : "尾帧模式需要一张尾帧图：在节点编辑里上传尾帧"
+            case "first_last":
+                missing = !hasPrimary
+                    ? "首尾帧模式需要首帧图：上传参考图或连一个已生成的图片节点"
+                    : (lastFrameData == nil
+                        ? "首尾帧模式还缺尾帧图：在节点编辑里上传尾帧，不会只拿首帧硬生成"
+                        : nil)
+            case "full":
+                missing = (hasPrimary || !extraReferenceData.isEmpty)
+                    ? nil
+                    : "全能参考需要至少一张参考图：上传参考图、连图片节点，或在提示词里 @主体"
+            default:
+                missing = nil
+            }
+            if let missing {
+                updateNode(projectID: projectID, nodeID: nodeID) {
+                    $0.status = .failed
+                    $0.errorMessage = missing
+                }
+                syncShotStatus(projectID: projectID, nodeID: nodeID,
+                               status: "failed")
+                return
+            }
+        }
+
         let progress: (String, Int) -> Void = { [weak self] status, pct in
             Task { @MainActor in
+                // A queued progress callback must never resurrect a
+                // node that already finished/failed.
+                guard let current = self?.node(projectID: projectID,
+                                               nodeID: nodeID),
+                      current.status == .queued
+                        || current.status == .running else { return }
                 self?.updateNode(projectID: projectID, nodeID: nodeID) {
                     $0.status = (status == "queued") ? .queued : .running
                     if pct > 0 { $0.progress = pct }
                 }
                 self?.syncShotStatus(projectID: projectID, nodeID: nodeID,
                                      status: status == "queued" ? "queued" : "running")
+            }
+        }
+
+        // Persist the remote task id the moment it exists (flush,
+        // not the debounced save) so a kill mid-poll can resume
+        // this exact task instead of resubmitting and re-charging.
+        let onTaskID: (String) -> Void = { [weak self] taskID in
+            Task { @MainActor in
+                self?.updateNode(projectID: projectID, nodeID: nodeID) {
+                    $0.genTaskID = taskID
+                    $0.genAt = Date()
+                }
+                self?.flushSave()
             }
         }
 
@@ -124,23 +207,40 @@ extension AppStore {
                 // (canvas count badge / editor gallery / assets).
                 var urls: [String] = []
                 var attempts = 0
+                var topUpError: String? = nil
                 while urls.count < genCount && attempts < genCount {
                     attempts += 1
-                    let batch = try await api.generateImages(
-                        model: imageModel, prompt: prompt, aspectRatio: ratio,
-                        referenceData: referenceData, referenceURL: upstream,
-                        size: imageSize == "2K" ? nil
-                            : ParamCompat.sizeString(imageSize: imageSize,
-                                                     aspect: ratio),
-                        count: genCount - urls.count,
-                        seed: seed.map { $0 + urls.count },
-                        negativePrompt: negativePrompt,
-                        extraReferenceData: extraReferenceData,
-                        onProgress: progress)
-                    for u in batch where !urls.contains(u) {
-                        urls.append(u)
+                    do {
+                        let batch = try await api.generateImages(
+                            model: imageModel, prompt: prompt, aspectRatio: ratio,
+                            referenceData: referenceData, referenceURL: upstream,
+                            // Always send the chosen tier: omitting
+                            // size for 2K silently used the channel
+                            // default while the UI showed 1152x2048.
+                            size: ParamCompat.sizeString(
+                                imageSize: imageSize, aspect: ratio),
+                            count: genCount - urls.count,
+                            // Offset by attempt, not by results: a
+                            // deduped repeat must not resubmit the
+                            // identical seed.
+                            seed: seed.map { $0 + attempts - 1 },
+                            negativePrompt: negativePrompt,
+                            extraReferenceData: extraReferenceData,
+                            onTaskID: onTaskID,
+                            onProgress: progress)
+                        for u in batch where !urls.contains(u) {
+                            urls.append(u)
+                        }
+                        if batch.isEmpty { break }
+                    } catch {
+                        // Partial success is kept: throwing away
+                        // already-paid images and failing the node
+                        // invites a full duplicate-charge retry.
+                        if urls.isEmpty { throw error }
+                        topUpError = (error as? LocalizedError)?
+                            .errorDescription ?? error.localizedDescription
+                        break
                     }
-                    if batch.isEmpty { break }
                 }
                 guard let first = urls.first else {
                     throw APIError(message: "生图接口没有返回图片地址")
@@ -156,7 +256,18 @@ extension AppStore {
                     $0.resultURL = first
                     $0.resultURLs = extras
                     $0.localResultFile = nil
-                    $0.errorMessage = nil
+                    $0.errorMessage = urls.count < genCount
+                        ? "只生成了 \(urls.count)/\(genCount) 张"
+                            + (topUpError.map { "，补齐失败：\($0)" }
+                               ?? "，渠道返回不足")
+                            + "。已生成的已保留，再点生成会重新提交并可能再次计费"
+                        : nil
+                    $0.genAt = Date()
+                }
+                Task { [weak self] in
+                    await self?.persistResultLocally(
+                        projectID: projectID, nodeID: nodeID,
+                        urlString: first, kind: .image)
                 }
             case .video:
                 let url = try await api.generateVideo(
@@ -168,6 +279,7 @@ extension AppStore {
                     referenceMode: referenceMode,
                     lastFrameData: lastFrameData,
                     extraReferenceData: extraReferenceData,
+                    onTaskID: onTaskID,
                     onProgress: progress)
                 updateNode(projectID: projectID, nodeID: nodeID) {
                     if $0.resultURL != url {
@@ -178,6 +290,12 @@ extension AppStore {
                     $0.resultURL = url
                     $0.localResultFile = nil
                     $0.errorMessage = nil
+                    $0.genAt = Date()
+                }
+                Task { [weak self] in
+                    await self?.persistResultLocally(
+                        projectID: projectID, nodeID: nodeID,
+                        urlString: url, kind: .video)
                 }
             case .audio:
                 updateNode(projectID: projectID, nodeID: nodeID) {
@@ -202,16 +320,22 @@ extension AppStore {
                 updateNode(projectID: projectID, nodeID: nodeID) {
                     $0.status = .done; $0.progress = 100
                     $0.audioFile = fileName; $0.errorMessage = nil
+                    $0.genAt = Date()
                 }
             default:
                 return
             }
             syncShotStatus(projectID: projectID, nodeID: nodeID, status: "done")
         } catch {
+            var message = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+            if (error as? APIError)?.uncertain == true,
+               !message.contains(PollLogic.uncertainMarker) {
+                message += "（\(PollLogic.uncertainMarker)，可能已计费，勿立即重试）"
+            }
             updateNode(projectID: projectID, nodeID: nodeID) {
                 $0.status = .failed
-                $0.errorMessage = (error as? LocalizedError)?.errorDescription
-                    ?? error.localizedDescription
+                $0.errorMessage = message
             }
             syncShotStatus(projectID: projectID, nodeID: nodeID, status: "failed")
         }
@@ -232,6 +356,146 @@ extension AppStore {
                 where proj.nodes[ni].shots[si].imageNodeID == nodeID
                     || proj.nodes[ni].shots[si].videoNodeID == nodeID {
                     proj.nodes[ni].shots[si].status = status
+                }
+            }
+        }
+    }
+
+
+    /// Download a finished result into Documents/refs so the asset
+    /// survives the remote link expiring (desktop keeps results in
+    /// its local resource dir). Best-effort: the node is already
+    /// done with its remote URL, a failed download changes nothing
+    /// and never invites a re-charge. Only the primary result is
+    /// localized; extra same-batch URLs stay remote.
+    func persistResultLocally(projectID: UUID, nodeID: UUID,
+                              urlString: String,
+                              kind: NodeKind) async {
+        guard let url = URL(string: urlString),
+              url.scheme == "http" || url.scheme == "https"
+        else { return }
+        do {
+            let (tmp, resp) = try await URLSession.shared.download(from: url)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                try? FileManager.default.removeItem(at: tmp)
+                return
+            }
+            let size = (try? FileManager.default
+                .attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?
+                .intValue ?? 0
+            guard size > 0, size <= 200 * 1024 * 1024 else {
+                try? FileManager.default.removeItem(at: tmp)
+                return
+            }
+            var ext = url.pathExtension.lowercased()
+                .filter { $0.isLetter || $0.isNumber }
+            if ext.count < 2 || ext.count > 5 {
+                ext = kind == .video ? "mp4" : "jpg"
+            }
+            let name = "gen-\(nodeID.uuidString)-"
+                + "\(Int(Date().timeIntervalSince1970)).\(ext)"
+            let dest = refsDir.appendingPathComponent(name)
+            try FileManager.default.copyItem(at: tmp, to: dest)
+            try? FileManager.default.removeItem(at: tmp)
+            // Only attach if the node still shows this exact result
+            // (a newer generation may have replaced it meanwhile).
+            updateNode(projectID: projectID, nodeID: nodeID) {
+                if $0.resultURL == urlString {
+                    $0.localResultFile = name
+                }
+            }
+        } catch {
+            // Remote URL remains the result; nothing to surface.
+        }
+    }
+
+    /// Startup resume: nodes persisted queued/running with a task
+    /// id (app killed mid-generation) poll that task to completion.
+    /// A 404 / uncertain outcome marks the node failed-uncertain —
+    /// never a silent resubmit that could double-charge.
+    func resumeInterruptedGenerations() {
+        let targets: [(UUID, CanvasNode)] = projects.flatMap { p in
+            p.nodes.filter { $0.canResumeGeneration }
+                .map { (p.id, $0) }
+        }
+        for (projectID, node) in targets {
+            guard let taskID = node.genTaskID,
+                  !generatingNodeIDs.contains(node.id) else { continue }
+            generatingNodeIDs.insert(node.id)
+            let nodeID = node.id
+            let kind = node.kind
+            let channel = channels.first(where: {
+                $0.name == node.genChannel && $0.enabled
+            }) ?? activeChannel
+            let client = channel.map { api(for: $0) } ?? api
+            Task { [weak self] in
+                guard let self else { return }
+                defer { self.generatingNodeIDs.remove(nodeID) }
+                let progress: (String, Int) -> Void = {
+                    [weak self] status, pct in
+                    Task { @MainActor in
+                        guard let current = self?.node(
+                            projectID: projectID, nodeID: nodeID),
+                              current.status == .queued
+                                || current.status == .running
+                        else { return }
+                        self?.updateNode(projectID: projectID,
+                                         nodeID: nodeID) {
+                            $0.status = status == "queued"
+                                ? .queued : .running
+                            if pct > 0 { $0.progress = pct }
+                        }
+                    }
+                }
+                do {
+                    let urls = try await client.resumeTask(
+                        kind: kind, taskID: taskID,
+                        onProgress: progress)
+                    guard let first = urls.first else {
+                        throw APIError(
+                            message: "恢复的任务没有返回结果地址，"
+                                + PollLogic.uncertainMarker
+                                + "并可能已计费，先去渠道后台核对",
+                            uncertain: true)
+                    }
+                    self.updateNode(projectID: projectID,
+                                    nodeID: nodeID) {
+                        if $0.resultURL != first {
+                            $0.historyURLs = HistoryLogic.appending(
+                                previous: $0.resultURL,
+                                to: $0.historyURLs)
+                        }
+                        $0.status = .done; $0.progress = 100
+                        $0.resultURL = first
+                        if kind == .image {
+                            $0.resultURLs = Array(urls.dropFirst())
+                        }
+                        $0.localResultFile = nil
+                        $0.errorMessage = nil
+                        $0.genAt = Date()
+                    }
+                    self.syncShotStatus(projectID: projectID,
+                                        nodeID: nodeID, status: "done")
+                    await self.persistResultLocally(
+                        projectID: projectID, nodeID: nodeID,
+                        urlString: first, kind: kind)
+                } catch {
+                    var message = (error as? LocalizedError)?
+                        .errorDescription ?? error.localizedDescription
+                    if (error as? APIError)?.uncertain == true,
+                       !message.contains(PollLogic.uncertainMarker) {
+                        message += "（\(PollLogic.uncertainMarker)，"
+                            + "可能已计费，勿立即重试）"
+                    }
+                    self.updateNode(projectID: projectID,
+                                    nodeID: nodeID) {
+                        $0.status = .failed
+                        $0.errorMessage = message
+                    }
+                    self.syncShotStatus(projectID: projectID,
+                                        nodeID: nodeID,
+                                        status: "failed")
                 }
             }
         }
@@ -273,6 +537,7 @@ extension AppStore {
             updateNode(projectID: projectID, nodeID: id) {
                 $0.status = .queued; $0.progress = 0; $0.errorMessage = nil
             }
+            syncShotStatus(projectID: projectID, nodeID: id, status: "queued")
         }
         publishBatchSummary()
         startBatchLoop()
@@ -297,7 +562,17 @@ extension AppStore {
     }
 
     func retryFailedBatch() {
-        let failed = batchItems.filter { $0.status == "failed" }
+        // Uncertain submits may already be charged; batch retry
+        // must never silently resubmit them. They stay failed with
+        // their warning for a manual, informed decision.
+        let failed = batchItems.filter { item in
+            guard item.status == "failed" else { return false }
+            let pid = item.projectID ?? batchProjectID
+            guard let pid,
+                  let node = node(projectID: pid, nodeID: item.id)
+            else { return true }
+            return !PollLogic.isUncertain(errorMessage: node.errorMessage)
+        }
         guard !failed.isEmpty else { return }
         var byProject: [UUID: [UUID]] = [:]
         for item in failed {
@@ -458,7 +733,30 @@ extension AppStore {
             guard let si = n.shots.firstIndex(where: { $0.id == shotID }) else { return }
             if kind == .image { n.shots[si].imageNodeID = targetID }
             else { n.shots[si].videoNodeID = targetID }
-            n.shots[si].status = "queued"
+            // Preparing a node is not queueing a generation; the
+            // generate/batch entry points set queued when they run.
+        }
+        // First-frame -> video edge must exist whichever node was
+        // created first (video-first used to generate without its
+        // first-frame reference, silently).
+        if let p2 = project(id: projectID),
+           let sb2 = p2.nodes.first(where: { $0.id == storyboardID }),
+           let shot2 = sb2.shots.first(where: { $0.id == shotID }),
+           let imgID = shot2.imageNodeID,
+           let vidID = shot2.videoNodeID, imgID != vidID,
+           p2.nodes.contains(where: { $0.id == imgID }),
+           p2.nodes.contains(where: { $0.id == vidID }),
+           !p2.connections.contains(where: {
+               $0.from == imgID && $0.to == vidID
+           }) {
+            mutateProject(id: projectID) { proj in
+                if !proj.connections.contains(where: {
+                    $0.from == imgID && $0.to == vidID
+                }) {
+                    proj.connections.append(
+                        Connection(from: imgID, to: vidID))
+                }
+            }
         }
         return targetID
     }
@@ -474,17 +772,32 @@ extension AppStore {
 
     /// Batch-generate every shot's first frames (kind .image) or
     /// videos (kind .video) through the concurrency-limited queue.
-    func batchGenerateShots(projectID: UUID, storyboardID: UUID, kind: NodeKind) {
-        guard let sb = node(projectID: projectID, nodeID: storyboardID) else { return }
+    /// Empty-prompt shots are skipped (they could only fail) and
+    /// reported, never silently counted in the batch total.
+    @discardableResult
+    func batchGenerateShots(projectID: UUID, storyboardID: UUID,
+                            kind: NodeKind)
+        -> (queued: Int, skipped: Int) {
+        guard let sb = node(projectID: projectID, nodeID: storyboardID)
+        else { return (0, 0) }
+        let kindKey = kind == .image ? "image" : "video"
         var ids: [UUID] = []
+        var skipped = 0
         for shot in sb.shots {
+            guard ShotOps.canGenerate(shot, kind: kindKey) else {
+                skipped += 1
+                continue
+            }
             if let id = prepareShotNode(projectID: projectID,
                                         storyboardID: storyboardID,
                                         shotID: shot.id, kind: kind) {
                 ids.append(id)
+            } else {
+                skipped += 1
             }
         }
         batchGenerate(projectID: projectID, nodeIDs: ids)
+        return (ids.count, skipped)
     }
 
     struct StoryboardResult {

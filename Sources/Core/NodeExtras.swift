@@ -86,6 +86,29 @@ enum ShotOps {
     static func totalDuration(_ shots: [Shot]) -> Int {
         shots.reduce(0) { $0 + max(0, $1.duration) }
     }
+
+    /// A shot has TWO generation states (首帧 and 视频); the single
+    /// legacy `status` field mirrors whichever ran last, so a finished
+    /// first frame looks "failed/queued" again once the video starts.
+    /// Derive each kind's truth from its linked node's status instead.
+    /// `nodeStatus` is the linked node's GenStatus raw value, nil when
+    /// no node is linked yet.
+    static func kindStatus(linked: Bool, nodeStatus: String?,
+                           legacy: String) -> String {
+        if let nodeStatus { return nodeStatus }
+        if linked { return legacy }
+        return "idle"
+    }
+
+    /// Can this shot's kind actually generate? Mirrors
+    /// Generation.prepareShotNode's prompt fallback (kind prompt, else
+    /// visual) so the UI can disable/warn instead of queueing a node
+    /// that is guaranteed to fail on an empty prompt.
+    static func canGenerate(_ shot: Shot, kind: String) -> Bool {
+        let prompt = kind == "image" ? shot.imagePrompt : shot.videoPrompt
+        return !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !shot.visual.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 /// Parse the AI拆镜 JSON: {"shots":[...]} / {"scenes":[...]} / bare array.
@@ -213,11 +236,51 @@ enum SubjectRef {
         return out
     }
 
+    /// @名字 tokens resolved against the known card names by longest
+    /// prefix match. Chinese prompts have no word boundaries: in
+    /// "@少年走来" the bare token scan reads the name as 少年走来 and
+    /// injection silently misses the 少年 card. When a known card name
+    /// is a prefix of the token, that card is what the user meant.
+    /// Unknown tokens keep their scanned form so callers can warn.
+    static func resolvedNames(in prompt: String,
+                              subjects: [SubjectCard]) -> [String] {
+        let known = subjects.map { $0.name }
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .sorted { $0.count > $1.count }
+        var out: [String] = []
+        for token in names(in: prompt) {
+            let hit = known.first { token == $0 || token.hasPrefix($0) }
+            let name = hit ?? token
+            if !out.contains(name) { out.append(name) }
+        }
+        return out
+    }
+
+    /// @名字 tokens that match no card — generation would silently
+    /// skip them, so editors surface these instead.
+    static func unresolvedNames(in prompt: String,
+                                subjects: [SubjectCard]) -> [String] {
+        let known = Set(subjects.map { $0.name })
+        return resolvedNames(in: prompt, subjects: subjects)
+            .filter { !known.contains($0) }
+    }
+
+    /// First unused "base", "base2", "base3"… so two cards never share
+    /// an @名字 by accident (injection can only pick the first match).
+    static func uniqueName(base: String, existing: [String]) -> String {
+        let taken = Set(existing)
+        if !taken.contains(base) { return base }
+        var n = 2
+        while taken.contains("\(base)\(n)") { n += 1 }
+        return "\(base)\(n)"
+    }
+
     /// Append 【主体设定】 lines for every @名字 that matches a subject
-    /// card, and collect their reference image filenames.
+    /// card, and collect their reference image filenames. A locked
+    /// card still injects — 定稿锁定 freezes editing, not use.
     static func inject(prompt: String, subjects: [SubjectCard])
         -> (prompt: String, refFiles: [String]) {
-        let wanted = names(in: prompt)
+        let wanted = resolvedNames(in: prompt, subjects: subjects)
         guard !wanted.isEmpty else { return (prompt, []) }
         var lines: [String] = []
         var refs: [String] = []
@@ -225,8 +288,8 @@ enum SubjectRef {
             guard let card = subjects.first(where: { $0.name == name }) else { continue }
             let desc = card.desc.trimmingCharacters(in: .whitespacesAndNewlines)
             lines.append(desc.isEmpty
-                ? "- \(card.name)（\(card.kind)）"
-                : "- \(card.name)（\(card.kind)）：\(desc)")
+                ? "- \(card.name)（\(card.kind)·v\(card.version)）"
+                : "- \(card.name)（\(card.kind)·v\(card.version)）：\(desc)")
             for f in card.refFiles where !refs.contains(f) { refs.append(f) }
         }
         guard !lines.isEmpty else { return (prompt, refs) }
@@ -441,37 +504,53 @@ struct BatchSummary: Equatable {
     var failed: Int = 0
     var running: Int = 0
     var queued: Int = 0
+    var cancelled: Int = 0
     var failedNodeIDs: [UUID] = []
     var isActive: Bool { running > 0 || queued > 0 }
+    /// Items that reached a terminal state. Progress must count
+    /// cancelled too, or a cancelled batch's bar never fills and the
+    /// counts never add up to the total the user was shown.
+    var settled: Int { done + failed + cancelled }
 }
 
 enum BatchLogic {
     static let defaultLimit = 3
+
+    /// One entry per node id (first wins). The queue is keyed by node;
+    /// a duplicated id would double-count progress and could start
+    /// the same node twice.
+    static func deduped(_ items: [BatchItem]) -> [BatchItem] {
+        var seen: Set<UUID> = []
+        return items.filter { seen.insert($0.id).inserted }
+    }
 
     /// Queued items that may start now, in queue order.
     static func nextRunnable(items: [BatchItem], runningCount: Int,
                              limit: Int = defaultLimit) -> [UUID] {
         let slots = max(0, limit - runningCount)
         guard slots > 0 else { return [] }
-        return Array(items.filter { $0.status == "queued" }
+        return Array(deduped(items).filter { $0.status == "queued" }
             .prefix(slots).map { $0.id })
     }
 
     static func progress(items: [BatchItem])
         -> (done: Int, total: Int, failed: Int) {
-        (done: items.filter { $0.status == "done" }.count,
-         total: items.count,
-         failed: items.filter { $0.status == "failed" }.count)
+        let items = deduped(items)
+        return (done: items.filter { $0.status == "done" }.count,
+                total: items.count,
+                failed: items.filter { $0.status == "failed" }.count)
     }
 
     static func summary(projectID: UUID?, items: [BatchItem]) -> BatchSummary {
-        BatchSummary(
+        let items = deduped(items)
+        return BatchSummary(
             projectID: projectID,
             total: items.count,
             done: items.filter { $0.status == "done" }.count,
             failed: items.filter { $0.status == "failed" }.count,
             running: items.filter { $0.status == "running" }.count,
             queued: items.filter { $0.status == "queued" }.count,
+            cancelled: items.filter { $0.status == "cancelled" }.count,
             failedNodeIDs: items.filter { $0.status == "failed" }.map { $0.id })
     }
 }
@@ -488,6 +567,79 @@ enum GroupLogic {
         let cx = nodeX + nodeW / 2, cy = nodeY + nodeH / 2
         return cx >= groupX && cx <= groupX + groupW
             && cy >= groupY && cy <= groupY + groupH
+    }
+
+    /// All descendants of a group: direct members plus, for any member
+    /// that is itself a group, that group's members recursively.
+    /// Dragging an outer frame must carry the whole subtree or inner
+    /// members stay behind while still claiming membership.
+    /// `nodes` is (id, groupID) pairs for every node on the canvas.
+    static func descendantIDs(of groupID: UUID,
+                              nodes: [(id: UUID, groupID: UUID?)]) -> Set<UUID> {
+        var out: Set<UUID> = []
+        var frontier: [UUID] = [groupID]
+        while let current = frontier.popLast() {
+            for node in nodes where node.groupID == current {
+                if out.insert(node.id).inserted {
+                    frontier.append(node.id)
+                }
+            }
+        }
+        return out
+    }
+}
+
+// MARK: - Node duplicate / parameter variant
+
+enum NodeOps {
+    /// Copy of a node for 复制. The copy keeps its group (desktop
+    /// duplicates stay in the frame) and its finished result, but a
+    /// copy of a queued/running node is idle — it is not generating.
+    /// Storyboard shots get fresh ids and lose their generated-node
+    /// links so two tables never claim the same generated node.
+    static func duplicate(_ node: CanvasNode) -> CanvasNode {
+        var copy = node
+        copy.id = UUID()
+        copy.title = node.title + " 副本"
+        copy.x += 36; copy.y += 36
+        copy.createdAt = Date()
+        if copy.status == .running || copy.status == .queued {
+            copy.status = .idle
+            copy.progress = 0
+            copy.errorMessage = nil
+        }
+        // A copy is a new node: it must be movable even if the
+        // original is locked, and it owns no remote task to resume.
+        copy.locked = false
+        copy.genTaskID = nil
+        copy.shots = node.shots.map { shot in
+            var m = shot
+            m.id = UUID(); m.imageNodeID = nil; m.videoNodeID = nil
+            m.status = "idle"
+            return m
+        }
+        return copy
+    }
+
+    /// 参数变体: same prompt/params, next seed, NO result carried over
+    /// (the old result is not this variant's output). Image/video only
+    /// in the UI; the transform itself is kind-agnostic.
+    static func variant(_ node: CanvasNode) -> CanvasNode {
+        var copy = duplicate(node)
+        copy.title = node.title + " 变体"
+        copy.seed = (node.seed ?? 0) + 1
+        copy.status = .idle
+        copy.progress = 0
+        copy.errorMessage = nil
+        copy.resultURL = nil
+        copy.resultURLs = []
+        copy.historyURLs = []
+        copy.localResultFile = nil
+        copy.audioFile = nil
+        copy.genModel = nil
+        copy.genChannel = nil
+        copy.genAt = nil
+        return copy
     }
 }
 

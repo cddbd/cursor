@@ -2,6 +2,12 @@ import Foundation
 
 struct APIError: LocalizedError {
     var message: String
+    /// True when the submit may have reached the channel and could
+    /// already be charged (transport drop / poll ceiling). Callers
+    /// must warn before any resubmit; batch retry skips these.
+    var uncertain: Bool = false
+    /// Terminal task failure: polling must stop, not retry.
+    var terminal: Bool = false
     var errorDescription: String? { message }
 }
 
@@ -50,13 +56,49 @@ struct APIClient {
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         if code >= 400 {
             var msg = "请求失败（HTTP \(code)）"
-            if let err = obj["error"] as? [String: Any], let m = err["message"] as? String { msg = m }
-            else if let d = obj["detail"] as? String { msg = d }
-            else if let m = obj["message"] as? String { msg = m }
+            if let err = obj["error"] as? [String: Any],
+               let m = err["message"] as? String, !m.isEmpty {
+                msg = "\(m)（HTTP \(code)）"
+            } else if let err = obj["error"] as? String, !err.isEmpty {
+                msg = "\(err)（HTTP \(code)）"
+            } else if let d = obj["detail"] as? String, !d.isEmpty {
+                msg = "\(d)（HTTP \(code)）"
+            } else if let d = obj["detail"] as? [String: Any],
+                      let m = d["message"] as? String, !m.isEmpty {
+                msg = "\(m)（HTTP \(code)）"
+            } else if let m = obj["message"] as? String, !m.isEmpty {
+                msg = "\(m)（HTTP \(code)）"
+            }
             if code == 401 { msg = "API Key 无效或缺失（401）" }
+            if code == 429 { msg += "，请求太频繁，稍等再试" }
             throw APIError(message: msg)
         }
         return obj
+    }
+
+    /// Image/video/audio generation endpoints are OpenAI-shaped.
+    /// Sending them to a native Anthropic/Gemini base only yields a
+    /// confusing 404, so fail before any submit with the real reason.
+    private func requireOpenAIForGeneration(_ what: String) throws {
+        guard protocolKind == "openai" else {
+            throw APIError(message: "\(what)需要 OpenAI 兼容渠道，当前渠道协议是 "
+                + "\(ModelChannel.protocolLabel(protocolKind))"
+                + "（只能文本对话）。去「我的 → 渠道」切换或新建 OpenAI 兼容渠道")
+        }
+    }
+
+    /// A transport failure on a generation submit is uncertain:
+    /// the request may have reached the channel and been charged.
+    private func submitData(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            return try await URLSession.shared.data(for: req)
+        } catch let error as URLError {
+            throw APIError(
+                message: "提交时网络中断（\(error.localizedDescription)），"
+                    + PollLogic.uncertainMarker
+                    + "到渠道并可能已计费，先别立即重试，去渠道后台核对后再决定",
+                uncertain: true)
+        }
     }
 
     func models() async throws -> [String] {
@@ -68,7 +110,8 @@ struct APIClient {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let obj = try parse(data, resp)
             let list = obj["data"] as? [[String: Any]] ?? []
-            return list.compactMap { $0["id"] as? String }
+            return ChannelLogic.dedupeModels(
+                list.compactMap { $0["id"] as? String })
         case "gemini":
             let req = try rawRequest(
                 urlString: geminiBase + "/models?key=" + encodedKey,
@@ -76,16 +119,21 @@ struct APIClient {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let obj = try parse(data, resp)
             let list = obj["models"] as? [[String: Any]] ?? []
-            return list.compactMap { item -> String? in
+            return ChannelLogic.dedupeModels(list.compactMap { item -> String? in
                 guard let name = item["name"] as? String else { return nil }
                 return name.hasPrefix("models/")
                     ? String(name.dropFirst("models/".count)) : name
-            }
+            })
         default:
             let (data, resp) = try await URLSession.shared.data(for: request("/models", timeout: 30))
             let obj = try parse(data, resp)
-            let list = obj["data"] as? [[String: Any]] ?? []
-            return list.compactMap { $0["id"] as? String }
+            if let list = obj["data"] as? [[String: Any]] {
+                return ChannelLogic.dedupeModels(
+                    list.compactMap { $0["id"] as? String })
+            }
+            // Some compatible channels return bare id strings.
+            return ChannelLogic.dedupeModels(
+                obj["data"] as? [String] ?? [])
         }
     }
 
@@ -134,7 +182,8 @@ struct APIClient {
                           messages: [[String: String]]) async throws -> String {
         let system = messages.filter { $0["role"] == "system" }
             .compactMap { $0["content"] }.joined(separator: "\n\n")
-        let turns = messages.filter { $0["role"] != "system" }
+        let turns = ChatShaping.normalizeTurns(
+            messages.filter { $0["role"] != "system" })
         switch protocolKind {
         case "anthropic":
             var body: [String: Any] = [
@@ -149,6 +198,10 @@ struct APIClient {
                 headers: anthropicHeaders, json: body, timeout: 300)
             let (data, resp) = try await URLSession.shared.data(for: req)
             let obj = try parse(data, resp)
+            if (obj["stop_reason"] as? String) == "max_tokens" {
+                throw APIError(message: "模型输出被长度上限截断（max_tokens），"
+                    + "缩短输入或换模型再试")
+            }
             let blocks = obj["content"] as? [[String: Any]] ?? []
             let text = blocks.compactMap { block -> String? in
                 (block["type"] as? String) == "text"
@@ -167,13 +220,24 @@ struct APIClient {
             if !system.isEmpty {
                 body["systemInstruction"] = ["parts": [["text": system]]]
             }
+            let bareModel = model.hasPrefix("models/")
+                ? String(model.dropFirst("models/".count)) : model
             let req = try rawRequest(
-                urlString: geminiBase + "/models/" + model
+                urlString: geminiBase + "/models/" + bareModel
                     + ":generateContent?key=" + encodedKey,
                 method: "POST", headers: [:], json: body, timeout: 300)
             let (data, resp) = try await URLSession.shared.data(for: req)
             let obj = try parse(data, resp)
+            if let feedback = obj["promptFeedback"] as? [String: Any],
+               let reason = feedback["blockReason"] as? String,
+               !reason.isEmpty {
+                throw APIError(message: "Gemini 拦截了这次请求（\(reason)），改一下说法再试")
+            }
             let candidates = obj["candidates"] as? [[String: Any]] ?? []
+            if (candidates.first?["finishReason"] as? String) == "MAX_TOKENS" {
+                throw APIError(message: "模型输出被长度上限截断（MAX_TOKENS），"
+                    + "缩短输入或换模型再试")
+            }
             let content = candidates.first?["content"] as? [String: Any] ?? [:]
             let parts = content["parts"] as? [[String: Any]] ?? []
             let text = parts.compactMap { $0["text"] as? String }.joined()
@@ -321,6 +385,7 @@ struct APIClient {
     /// so audio nodes normally synthesize on-device (Speech.swift).
     func synthesizeSpeech(model: String, input: String, voice: String,
                           speed: Double) async throws -> Data {
+        try requireOpenAIForGeneration("远程配音")
         let req = try request("/audio/speech", method: "POST", json: [
             "model": model, "input": input, "voice": voice,
             "speed": max(0.25, min(4.0, speed)),
@@ -371,7 +436,9 @@ struct APIClient {
                         seed: Int? = nil, negativePrompt: String = "",
                         referenceURLs: [String] = [],
                         extraReferenceData: [Data] = [],
+                        onTaskID: ((String) -> Void)? = nil,
                         onProgress: @escaping (String, Int) -> Void) async throws -> [String] {
+        try requireOpenAIForGeneration("生图")
         let clampedCount = ParamCompat.clampCount(count)
         if let referenceData {
             let submitted = try await submitImageEdit(
@@ -383,6 +450,7 @@ struct APIClient {
             guard let taskID = submitted.taskID else {
                 throw APIError(message: "图生图接口没有返回任务 ID")
             }
+            onTaskID?(taskID)
             return try await pollAll(path: "/images/tasks/\(taskID)",
                                      onProgress: onProgress) { obj in
                 Self.imageURLs(from: obj)
@@ -393,6 +461,11 @@ struct APIClient {
         var images: [String] = []
         if let referenceURL { images.append(referenceURL) }
         for u in referenceURLs where !images.contains(u) { images.append(u) }
+        // Extra subject references ride as data URLs so they are not
+        // silently dropped when the primary reference is a URL.
+        for data in extraReferenceData {
+            images.append(ImageMime.dataURL(data))
+        }
         if !images.isEmpty { body["images"] = images }
         if let size, !size.isEmpty { body["size"] = size }
         if clampedCount > 1 { body["n"] = clampedCount }
@@ -400,14 +473,15 @@ struct APIClient {
         let negative = negativePrompt
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !negative.isEmpty { body["negative_prompt"] = negative }
-        let (data, resp) = try await URLSession.shared.data(
-            for: request("/images/generations", method: "POST", json: body, timeout: 120))
+        let (data, resp) = try await submitData(
+            request("/images/generations", method: "POST", json: body, timeout: 120))
         let obj = try parse(data, resp)
         let direct = Self.imageURLs(from: obj)
         if !direct.isEmpty { return direct }
         guard let taskID = (obj["id"] as? String) ?? (obj["task_id"] as? String) else {
             throw APIError(message: "生图接口没有返回任务 ID")
         }
+        onTaskID?(taskID)
         return try await pollAll(path: "/images/tasks/\(taskID)",
                                  onProgress: onProgress) { obj in
             Self.imageURLs(from: obj)
@@ -436,17 +510,20 @@ struct APIClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !negative.isEmpty { field("negative_prompt", negative) }
         func imagePart(_ data: Data, filename: String) {
-            body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"image\"; filename=\"\(filename)\"\r\nContent-Type: image/jpeg\r\n\r\n".data(using: .utf8)!)
+            let mime = ImageMime.sniff(data).mime
+            body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"image\"; filename=\"\(filename)\"\r\nContent-Type: \(mime)\r\n\r\n".data(using: .utf8)!)
             body.append(data)
             body.append("\r\n".data(using: .utf8)!)
         }
-        imagePart(imageData, filename: "ref.jpg")
+        imagePart(imageData,
+                  filename: "ref.\(ImageMime.sniff(imageData).ext)")
         for (i, extra) in extraImageData.enumerated() {
-            imagePart(extra, filename: "ref\(i + 2).jpg")
+            imagePart(extra,
+                      filename: "ref\(i + 2).\(ImageMime.sniff(extra).ext)")
         }
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         req.httpBody = body
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await submitData(req)
         let obj = try parse(data, resp)
         let urls = Self.imageURLs(from: obj)
         if !urls.isEmpty { return (nil, urls) }
@@ -462,6 +539,7 @@ struct APIClient {
                            maskData: Data,
                            onProgress: @escaping (String, Int) -> Void)
         async throws -> String {
+        try requireOpenAIForGeneration("局部重绘")
         var req = try request("/images/edits", method: "POST", timeout: 120)
         let boundary = "beeftv-\(UUID().uuidString)"
         req.setValue("multipart/form-data; boundary=\(boundary)",
@@ -482,7 +560,7 @@ struct APIClient {
         part("mask", "mask.png", "image/png", maskData)
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         req.httpBody = body
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await submitData(req)
         let obj = try parse(data, resp)
         if let url = Self.imageURL(from: obj) { return url }
         guard let taskID = (obj["id"] as? String)
@@ -615,7 +693,9 @@ struct APIClient {
                        lastFrameURL: String? = nil, lastFrameData: Data? = nil,
                        referenceURLs: [String] = [],
                        extraReferenceData: [Data] = [],
+                       onTaskID: ((String) -> Void)? = nil,
                        onProgress: @escaping (String, Int) -> Void) async throws -> String {
+        try requireOpenAIForGeneration("生视频")
         var body: [String: Any] = ["model": model, "prompt": prompt,
                                    "seconds": ParamCompat.clampVideoSeconds(seconds),
                                    "ratio": ratio,
@@ -630,8 +710,7 @@ struct APIClient {
         func mediaEntry(_ type: String, data: Data?, url: String?)
             -> [String: Any]? {
             if let data {
-                return ["type": type,
-                        "url": "data:image/jpeg;base64,\(data.base64EncodedString())"]
+                return ["type": type, "url": ImageMime.dataURL(data)]
             }
             if let url, !url.isEmpty { return ["type": type, "url": url] }
             return nil
@@ -661,6 +740,14 @@ struct APIClient {
             // reference / full: subject + reference images together.
             if let e = mediaEntry("reference_image", data: referenceData,
                                   url: referenceURL) { media.append(e) }
+            if referenceData != nil, let referenceURL,
+               !referenceURL.isEmpty,
+               let e = mediaEntry("reference_image", data: nil,
+                                  url: referenceURL) {
+                // Upstream node image must not be dropped just
+                // because a local reference file also exists.
+                media.append(e)
+            }
             for extra in extraReferenceData {
                 if let e = mediaEntry("reference_image", data: extra,
                                       url: nil) { media.append(e) }
@@ -671,12 +758,13 @@ struct APIClient {
             }
         }
         if !media.isEmpty { body["media"] = media }
-        let (data, resp) = try await URLSession.shared.data(
-            for: request("/videos", method: "POST", json: body, timeout: 120))
+        let (data, resp) = try await submitData(
+            request("/videos", method: "POST", json: body, timeout: 120))
         let obj = try parse(data, resp)
         guard let id = (obj["id"] as? String) ?? (obj["task_id"] as? String) else {
             throw APIError(message: "生视频接口没有返回任务 ID")
         }
+        onTaskID?(id)
         return try await poll(path: "/videos/\(id)", onProgress: onProgress) { obj in
             if let u = obj["url"] as? String, !u.isEmpty { return u }
             if let u = obj["video_url"] as? String, !u.isEmpty { return u }
@@ -684,6 +772,39 @@ struct APIClient {
             if let v = obj["video"] as? [String: Any], let u = v["url"] as? String { return u }
             if let r = obj["result"] as? [String: Any], let u = r["url"] as? String { return u }
             return nil
+        }
+    }
+
+    /// Resume polling a previously submitted task (app was killed
+    /// mid-generation; task id persisted on the node). Never
+    /// resubmits: a 404 surfaces as uncertain via pollAll, so the
+    /// caller marks the node honestly instead of re-charging.
+    func resumeTask(kind: NodeKind, taskID: String,
+                    onProgress: @escaping (String, Int) -> Void)
+        async throws -> [String] {
+        try requireOpenAIForGeneration("恢复生成任务")
+        switch kind {
+        case .image:
+            return try await pollAll(path: "/images/tasks/\(taskID)",
+                                     onProgress: onProgress) { obj in
+                Self.imageURLs(from: obj)
+            }
+        case .video:
+            let url = try await poll(path: "/videos/\(taskID)",
+                                     onProgress: onProgress) { obj in
+                if let u = obj["url"] as? String, !u.isEmpty { return u }
+                if let u = obj["video_url"] as? String, !u.isEmpty { return u }
+                if let d = obj["data"] as? [[String: Any]],
+                   let u = d.first?["url"] as? String { return u }
+                if let v = obj["video"] as? [String: Any],
+                   let u = v["url"] as? String { return u }
+                if let r = obj["result"] as? [String: Any],
+                   let u = r["url"] as? String { return u }
+                return nil
+            }
+            return [url]
+        default:
+            throw APIError(message: "这类节点没有可恢复的远程任务")
         }
     }
 
@@ -701,24 +822,77 @@ struct APIClient {
 
     private func pollAll(path: String, onProgress: @escaping (String, Int) -> Void,
                          extract: ([String: Any]) -> [String]) async throws -> [String] {
+        // ~15 min ceiling, 5s interval. Transient poll failures
+        // (network drop, 429, 5xx) do NOT fail the generation: the
+        // task is already submitted and may be charged, so keep
+        // polling through a bounded run of them instead of inviting
+        // a duplicate-charge resubmit.
+        var consecutivePollFailures = 0
         for _ in 0..<180 {
-            let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: 30))
-            let obj = try parse(data, resp)
-            let status = (obj["status"] as? String) ?? ""
-            let progress = (obj["progress"] as? NSNumber)?.intValue ?? 0
-            onProgress(status, progress)
-            switch status {
-            case "completed", "succeeded", "success", "done":
-                let urls = extract(obj)
-                if !urls.isEmpty { return urls }
-                throw APIError(message: "任务完成但没有返回结果地址")
-            case "failed", "error", "cancelled":
-                throw APIError(message: (obj["error"] as? String) ?? "生成失败，稍后重试")
-            default:
-                break
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: 30))
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 404 {
+                    throw APIError(
+                        message: "渠道查不到这个任务（\(path)），"
+                            + PollLogic.uncertainMarker
+                            + "并可能已计费，先去渠道后台核对，不要立即重新生成",
+                        uncertain: true)
+                }
+                let obj = try parse(data, resp)
+                consecutivePollFailures = 0
+                let status = (obj["status"] as? String) ?? ""
+                let progress = PollLogic.progressPercent(
+                    number: (obj["progress"] as? NSNumber)?.doubleValue,
+                    text: obj["progress"] as? String)
+                onProgress(status, progress)
+                switch PollLogic.classify(status: status) {
+                case "success":
+                    let urls = extract(obj)
+                    if !urls.isEmpty { return urls }
+                    throw APIError(
+                        message: "任务完成但没有返回结果地址，"
+                            + PollLogic.uncertainMarker
+                            + "并可能已计费，先去渠道后台核对结果，不要立即重新生成",
+                        uncertain: true)
+                case "failure":
+                    var detail = obj["error"] as? String
+                    if detail == nil,
+                       let err = obj["error"] as? [String: Any] {
+                        detail = err["message"] as? String
+                    }
+                    if detail == nil {
+                        detail = obj["message"] as? String
+                    }
+                    throw APIError(message: detail ?? "生成失败，稍后重试",
+                                   terminal: true)
+                default:
+                    break
+                }
+            } catch let error as APIError
+                where error.uncertain || error.terminal {
+                throw error
+            } catch {
+                // Auth failures will not heal by polling.
+                if (error as? APIError)?.message.contains("401") == true {
+                    throw error
+                }
+                consecutivePollFailures += 1
+                if consecutivePollFailures > 12 {
+                    throw APIError(
+                        message: "轮询任务状态连续失败（\(path)），任务"
+                            + PollLogic.uncertainMarker
+                            + "并可能已计费，先别立即重试，网络恢复后去渠道后台核对",
+                        uncertain: true)
+                }
+                onProgress("running", 0)
             }
             try await Task.sleep(nanoseconds: 5_000_000_000)
         }
-        throw APIError(message: "生成超时（15 分钟），任务可能还在服务端跑，稍后重试")
+        throw APIError(
+            message: "生成超时（15 分钟，任务 \(path)），任务可能还在服务端跑并已计费，"
+                + PollLogic.uncertainMarker
+                + "，先去渠道后台核对，不要立即重新生成",
+            uncertain: true)
     }
 }

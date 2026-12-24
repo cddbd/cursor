@@ -13,8 +13,16 @@ struct AssetItem: Identifiable {
     /// "audio" for audioFile.
     var resultKey: String = "0"
     var isLocal: Bool { resultKey == "local" }
+    var isHistory: Bool { resultKey.hasPrefix("history-") }
+    var historyIndex: Int? {
+        isHistory ? Int(resultKey.dropFirst("history-".count)) : nil
+    }
     var resultIndex: Int { Int(resultKey) ?? 0 }
     var remoteURL: String? {
+        if let historyIndex {
+            return node.historyURLs.indices.contains(historyIndex)
+                ? node.historyURLs[historyIndex] : nil
+        }
         let urls = node.allResultURLs
         return urls.indices.contains(resultIndex) ? urls[resultIndex] : nil
     }
@@ -29,6 +37,10 @@ struct AssetItem: Identifiable {
         return nil
     }
     var title: String {
+        if isHistory {
+            let ordinal = node.historyURLs.count - (historyIndex ?? 0)
+            return "\(node.title) · 历史版本\(ordinal)"
+        }
         if isLocal { return "\(node.title) · 本地处理" }
         if resultIndex > 0 { return "\(node.title) · 第\(resultIndex + 1)张" }
         return node.title
@@ -80,6 +92,14 @@ struct AssetsView: View {
                               projectName: project.name,
                               node: node, resultKey: String(index))
                 }
+                // 生成历史 is part of the library (desktop parity),
+                // labelled as history, not passed off as current.
+                items += node.historyURLs.indices.map { index in
+                    AssetItem(projectID: project.id,
+                              projectName: project.name,
+                              node: node,
+                              resultKey: "history-\(index)")
+                }
                 return items
             }
         }
@@ -100,25 +120,49 @@ struct AssetsView: View {
         }
         switch sort {
         case "oldest":
-            list.sort { $0.node.createdAt < $1.node.createdAt }
+            list.sort {
+                (($0.node.genAt ?? $0.node.createdAt), $0.id)
+                    < (($1.node.genAt ?? $1.node.createdAt), $1.id)
+            }
         case "title":
-            list.sort { $0.title < $1.title }
+            list.sort { ($0.title, $0.id) < ($1.title, $1.id) }
         default:
-            list.sort { $0.node.createdAt > $1.node.createdAt }
+            list.sort {
+                let d0 = $0.node.genAt ?? $0.node.createdAt
+                let d1 = $1.node.genAt ?? $1.node.createdAt
+                if d0 != d1 {
+                    return d0 > d1
+                }
+                return $0.id < $1.id
+            }
         }
         return list
     }
 
-    private var groupedAssets: [(project: String, items: [AssetItem])] {
-        var order: [String] = []
-        var groups: [String: [AssetItem]] = [:]
+    private struct AssetGroup: Identifiable {
+        var projectID: UUID
+        var project: String
+        var items: [AssetItem]
+        var id: UUID { projectID }
+    }
+
+    private var groupedAssets: [AssetGroup] {
+        // Keyed by project id: two projects sharing a name must not
+        // merge into one group with a wrong count.
+        var order: [UUID] = []
+        var groups: [UUID: [AssetItem]] = [:]
+        var names: [UUID: String] = [:]
         for asset in assets {
-            if groups[asset.projectName] == nil {
-                order.append(asset.projectName)
+            if groups[asset.projectID] == nil {
+                order.append(asset.projectID)
+                names[asset.projectID] = asset.projectName
             }
-            groups[asset.projectName, default: []].append(asset)
+            groups[asset.projectID, default: []].append(asset)
         }
-        return order.map { ($0, groups[$0] ?? []) }
+        return order.map {
+            AssetGroup(projectID: $0, project: names[$0] ?? "",
+                       items: groups[$0] ?? [])
+        }
     }
 
     private var allSubjects: [(project: Project, card: SubjectCard)] {
@@ -143,15 +187,23 @@ struct AssetsView: View {
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        if !allSubjects.isEmpty && search.isEmpty {
+                        if !allSubjects.isEmpty && search.isEmpty
+                            && filter == nil && !favoritesOnly {
                             subjectSection
+                        }
+                        if !assets.isEmpty {
+                            Text("共 \(assets.count) 个素材"
+                                 + (currentOnly ? "（当前项目）" : "（全部项目）")
+                                 + (favoritesOnly ? " · 仅收藏" : ""))
+                                .font(.caption).foregroundColor(Theme.muted)
                         }
                         if assets.isEmpty {
                             emptyState
                         } else if groupByProject {
-                            ForEach(groupedAssets, id: \.project) { group in
+                            ForEach(groupedAssets) { group in
                                 VStack(alignment: .leading, spacing: 10) {
-                                    Text(group.project).font(.headline)
+                                    Text("\(group.project)（\(group.items.count)）")
+                                        .font(.headline)
                                         .foregroundColor(.white)
                                     grid(group.items)
                                 }
@@ -163,6 +215,7 @@ struct AssetsView: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, multiSelect ? 120 : 96)
                 }
+                .scrollDismissesKeyboard(.immediately)
                 if multiSelect {
                     multiSelectBar
                 }
@@ -300,15 +353,26 @@ struct AssetsView: View {
     private var emptyState: some View {
         VStack(spacing: 12) {
             Image(systemName: "photo.stack").font(.largeTitle)
-            Text(search.isEmpty
-                 ? (currentOnly
-                    ? "当前项目还没有生成好的素材\n去画布点「生成」，成品会出现在这里"
-                    : "还没有生成好的素材\n去画布点「生成」，成品会出现在这里")
-                 : "没有匹配「\(search)」的素材")
+            Text(emptyMessage)
                 .multilineTextAlignment(.center).font(.subheadline)
         }
         .foregroundColor(Theme.muted)
         .frame(maxWidth: .infinity).padding(.top, 70)
+    }
+
+    private var emptyMessage: String {
+        if !search.trimmingCharacters(in: .whitespaces).isEmpty {
+            return "没有匹配「\(search)」的素材"
+        }
+        if favoritesOnly {
+            return "还没有收藏的素材\n点素材右上角星标收藏"
+        }
+        if filter != nil {
+            return "这个类型下还没有素材\n换个类型或去画布生成"
+        }
+        return currentOnly
+            ? "当前项目还没有生成好的素材\n去画布点「生成」，成品会出现在这里"
+            : "还没有生成好的素材\n去画布点「生成」，成品会出现在这里"
     }
 
     private func grid(_ items: [AssetItem]) -> some View {
@@ -368,6 +432,14 @@ struct AssetsView: View {
                 AsyncImage(url: url) { phase in
                     if let image = phase.image {
                         image.resizable().scaledToFill()
+                    } else if phase.error != nil {
+                        VStack(spacing: 4) {
+                            Image(systemName: "photo.badge.exclamationmark")
+                            Text("加载失败\n链接可能已过期")
+                                .font(.caption2)
+                                .multilineTextAlignment(.center)
+                        }
+                        .foregroundColor(Theme.muted)
                     } else {
                         Image(systemName: "photo")
                             .foregroundColor(Theme.muted)
@@ -442,6 +514,19 @@ struct AssetsView: View {
         if !urls.isEmpty { shareItems = urls }
     }
 
+    /// Download with HTTP status check: an expired result URL
+    /// returns an error page, which must not be fed to Photos as
+    /// if it were media.
+    static func downloadChecked(_ url: URL) async throws -> Data {
+        if url.isFileURL { return try Data(contentsOf: url) }
+        let (data, resp) = try await URLSession.shared.data(from: url)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            throw APIError(message: "下载失败（HTTP \(code)），结果链接可能已过期")
+        }
+        return data
+    }
+
     private func saveSelectedToPhotos() async {
         busy = true
         var saved = 0
@@ -455,12 +540,7 @@ struct AssetsView: View {
                 continue
             }
             do {
-                let data: Data
-                if url.isFileURL {
-                    data = try Data(contentsOf: url)
-                } else {
-                    data = try await URLSession.shared.data(from: url).0
-                }
+                let data = try await Self.downloadChecked(url)
                 if asset.node.kind == .image {
                     guard let image = UIImage(data: data) else {
                         skipped += 1
@@ -475,6 +555,7 @@ struct AssetsView: View {
                         .appendingPathComponent(
                             "beeftv-\(UUID().uuidString).mp4")
                     try data.write(to: tmp)
+                    defer { try? FileManager.default.removeItem(at: tmp) }
                     try await PHPhotoLibrary.shared().performChanges {
                         PHAssetChangeRequest
                             .creationRequestForAssetFromVideo(
@@ -487,33 +568,54 @@ struct AssetsView: View {
             }
         }
         notice = "已保存 \(saved) 个到相册"
-            + (skipped > 0 ? "，\(skipped) 个跳过（音频/下载失败）" : "")
+            + (skipped > 0
+               ? "，\(skipped) 个跳过（音频不能存相册，或链接已过期/下载失败）"
+               : "")
         busy = false
     }
 
     /// Delete results only; nodes (and prompts) stay on the canvas.
+    /// Local files are removed from refs when nothing else
+    /// references them, so deleted media does not linger on disk.
     private func deleteSelected() {
-        for asset in selectedAssets {
+        var deleted = 0
+        var orphanFiles: [String] = []
+        // Result/history indices shift as items are removed (and
+        // deleting the primary promotes an extra), so delete
+        // higher indices first per node within each group.
+        func rank(_ asset: AssetItem) -> (String, Int, Int) {
+            if let historyIndex = asset.historyIndex {
+                return (asset.node.id.uuidString, 0, -historyIndex)
+            }
+            if Int(asset.resultKey) != nil {
+                return (asset.node.id.uuidString, 1, -asset.resultIndex)
+            }
+            return (asset.node.id.uuidString, 2, 0)
+        }
+        let ordered = selectedAssets.sorted { rank($0) < rank($1) }
+        for asset in ordered {
+            guard let current = store.node(
+                projectID: asset.projectID, nodeID: asset.node.id)
+            else { continue }
+            let outcome = AssetLogic.deletingResult(
+                from: current, resultKey: asset.resultKey)
+            guard outcome.removed else { continue }
+            deleted += 1
+            if let file = outcome.orphanFile {
+                orphanFiles.append(file)
+            }
             store.updateNode(projectID: asset.projectID,
                              nodeID: asset.node.id) { node in
-                if asset.isLocal {
-                    node.localResultFile = nil
-                } else if node.kind == .audio {
-                    node.audioFile = nil
-                } else if let url = asset.remoteURL {
-                    if node.resultURL == url {
-                        node.resultURL = node.resultURLs.first
-                        if !node.resultURLs.isEmpty {
-                            node.resultURLs.removeFirst()
-                        }
-                    } else {
-                        node.resultURLs.removeAll { $0 == url }
-                    }
-                }
-                if !node.hasResult { node.status = .idle }
+                node = outcome.node
             }
         }
-        notice = "已删除 \(selectedIDs.count) 个素材结果（节点保留）"
+        for file in orphanFiles
+        where !AssetLogic.fileStillReferenced(
+            file, projects: store.projects) {
+            try? FileManager.default.removeItem(
+                at: store.refsDir.appendingPathComponent(file))
+        }
+        notice = "已删除 \(deleted) 个素材结果（节点保留）"
         selectedIDs = []
         multiSelect = false
     }
@@ -528,6 +630,7 @@ struct AssetDetailView: View {
     @State private var saving = false
     @State private var notice: String? = nil
     @State private var showMediaTools = false
+    @State private var showRegenConfirm = false
 
     private var liveNode: CanvasNode {
         store.node(projectID: asset.projectID, nodeID: asset.node.id)
@@ -535,6 +638,12 @@ struct AssetDetailView: View {
     }
 
     private var modelText: String {
+        // Real provenance recorded at submit (2.1.0+). Older
+        // results have none: say so, never present the currently
+        // selected channel/model as the generation source.
+        if let source = liveNode.genSourceText {
+            return source
+        }
         let channel = store.activeChannel
         let model: String
         switch asset.node.kind {
@@ -544,7 +653,7 @@ struct AssetDetailView: View {
             ? "本机语音合成" : store.audioModel
         default: model = store.textModel
         }
-        return "\(model)（当前渠道：\(channel?.name ?? "未配置")）"
+        return "\(model)（当前渠道：\(channel?.name ?? "未配置")，生成时模型未记录）"
     }
 
     var body: some View {
@@ -574,7 +683,12 @@ struct AssetDetailView: View {
                         }
                         infoRow("项目", asset.projectName)
                         infoRow("节点", "\(asset.node.title)（\(asset.node.kind.label)）")
-                        infoRow("模型", modelText)
+                        infoRow(liveNode.genSourceText == nil
+                                ? "当前模型" : "生成来源", modelText)
+                        if let genAt = liveNode.genAt {
+                            infoRow("生成时间", genAt.formatted(
+                                date: .abbreviated, time: .shortened))
+                        }
                         infoRow("创建时间", asset.node.createdAt.formatted(
                             date: .abbreviated, time: .shortened))
                         if asset.node.kind == .image
@@ -610,6 +724,17 @@ struct AssetDetailView: View {
                                nodeID: asset.node.id)
                     .environmentObject(store)
             }
+            .confirmationDialog(
+                "重新生成会再次提交到渠道，可能再次计费。原结果会进生成历史。",
+                isPresented: $showRegenConfirm,
+                titleVisibility: .visible) {
+                Button("重新生成") {
+                    store.generate(projectID: asset.projectID,
+                                   nodeID: asset.node.id)
+                    notice = "已开始重新生成（原结果进生成历史）"
+                }
+                Button("取消", role: .cancel) {}
+            }
         }
     }
 
@@ -628,13 +753,29 @@ struct AssetDetailView: View {
                 AsyncImage(url: url) { phase in
                     if let image = phase.image {
                         image.resizable().scaledToFit()
+                    } else if phase.error != nil {
+                        VStack(spacing: 8) {
+                            Image(systemName: "photo.badge.exclamationmark")
+                                .font(.largeTitle)
+                            Text("图片加载失败，结果链接可能已过期。\n重新生成会再次提交并可能再次计费。")
+                                .multilineTextAlignment(.center)
+                                .font(.subheadline)
+                        }
+                        .foregroundColor(Theme.muted)
+                        .frame(maxWidth: .infinity).padding(.vertical, 40)
                     } else { ProgressView() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: 460)
                 .cornerRadius(14)
             } else {
-                VideoPlayer(player: AVPlayer(url: url))
-                    .frame(height: 440).cornerRadius(14)
+                VStack(alignment: .leading, spacing: 6) {
+                    VideoPlayer(player: AVPlayer(url: url))
+                        .frame(height: 440).cornerRadius(14)
+                    if !url.isFileURL {
+                        Text("远程结果链接：若一直黑屏/转圈，多半是链接已过期，可重新生成（会再次提交并可能再次计费）。")
+                            .font(.caption).foregroundColor(Theme.muted)
+                    }
+                }
             }
         }
     }
@@ -756,12 +897,7 @@ struct AssetDetailView: View {
         notice = nil
         Task {
             do {
-                let data: Data
-                if url.isFileURL {
-                    data = try Data(contentsOf: url)
-                } else {
-                    data = try await URLSession.shared.data(from: url).0
-                }
+                let data = try await AssetsView.downloadChecked(url)
                 if asset.node.kind == .image {
                     guard let image = UIImage(data: data) else {
                         throw APIError(message: "图片下载下来不是有效图片")
@@ -775,6 +911,7 @@ struct AssetDetailView: View {
                         .appendingPathComponent(
                             "beeftv-\(UUID().uuidString).mp4")
                     try data.write(to: tmp)
+                    defer { try? FileManager.default.removeItem(at: tmp) }
                     try await PHPhotoLibrary.shared().performChanges {
                         PHAssetChangeRequest
                             .creationRequestForAssetFromVideo(

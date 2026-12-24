@@ -47,6 +47,10 @@ struct SkillsView: View {
             .padding(.horizontal, 16)
             .padding(.top, 10)
             searchField
+            Text(countLine)
+                .font(.caption).foregroundColor(Theme.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
             switch tab {
             case 1: workflowList
             case 2: caseWall
@@ -54,6 +58,7 @@ struct SkillsView: View {
             }
         }
         .background(Theme.bg)
+        .keyboardDoneToolbar()
         .navigationTitle("技能 · 工作流 · 案例")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -98,15 +103,22 @@ struct SkillsView: View {
         .sheet(item: $detailCase) { item in caseDetail(item) }
         .sheet(isPresented: $showCreateSkill) {
             SkillEditorSheet { skill in
+                let existed = store.customSkills.contains {
+                    $0.id == skill.id }
                 let saved = store.addCustomSkill(skill)
-                notice = "技能「\(saved.name)」已保存"
+                notice = existed
+                    ? "技能「\(saved.name)」已更新（同名自定义技能被覆盖）"
+                    : "技能「\(saved.name)」已保存"
             }
             .environmentObject(store)
         }
         .sheet(isPresented: $showPasteImport) {
             SkillPasteImportSheet { text in
+                let before = Set(store.customSkills.map { $0.id })
                 if let skill = store.importSkillMD(text: text) {
-                    notice = "已导入技能「\(skill.name)」"
+                    notice = before.contains(skill.id)
+                        ? "已更新技能「\(skill.name)」（同名自定义技能被覆盖）"
+                        : "已导入技能「\(skill.name)」"
                     return true
                 }
                 return false
@@ -129,8 +141,11 @@ struct SkillsView: View {
                 }
                 let text = String(data: data, encoding: .utf8)
                     ?? String(decoding: data, as: UTF8.self)
+                let before = Set(store.customSkills.map { $0.id })
                 if let skill = store.importSkillMD(text: text) {
-                    notice = "已导入技能「\(skill.name)」"
+                    notice = before.contains(skill.id)
+                        ? "已更新技能「\(skill.name)」（同名自定义技能被覆盖）"
+                        : "已导入技能「\(skill.name)」"
                 } else {
                     notice = "导入失败：文件里没有可用的技能提示词"
                 }
@@ -162,6 +177,21 @@ struct SkillsView: View {
         .padding(.horizontal, 12).padding(.vertical, 9)
         .background(Theme.card).cornerRadius(12)
         .padding(.horizontal, 16)
+    }
+
+    /// Counts from the same filtered lists the tabs render.
+    private var countLine: String {
+        switch tab {
+        case 1:
+            return "工作流 \(filteredWorkflows.count) 个（内置 \(filteredWorkflows.filter { $0.builtin }.count) · 我的 \(filteredWorkflows.filter { !$0.builtin }.count)）"
+        case 2:
+            return "案例 \(filteredCases.count) 个"
+        default:
+            let enabled = filteredSkills.filter { $0.enabled }.count
+            return "技能 \(filteredSkills.count) 个（启用 \(enabled) 个"
+                + (store.activeSkill.map { "，当前「\($0.name)」" } ?? "")
+                + "）"
+        }
     }
 
     private func matches(_ fields: [String]) -> Bool {
@@ -227,6 +257,7 @@ struct SkillsView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func skillRow(_ skill: SkillDef) -> some View {
@@ -396,6 +427,7 @@ struct SkillsView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func workflowRow(_ wf: WorkflowTemplate) -> some View {
@@ -406,7 +438,7 @@ struct SkillsView: View {
                 Text(wf.name).font(.subheadline).fontWeight(.semibold)
                     .foregroundColor(.white)
                 Spacer()
-                Text("\(wf.category) · \(wf.nodes.count) 节点")
+                Text("\(wf.category) · \(wf.effectiveNodeCount) 节点")
                     .font(.caption2).foregroundColor(Theme.muted)
             }
             Text(wf.desc).font(.caption).foregroundColor(Theme.muted)
@@ -451,7 +483,7 @@ struct SkillsView: View {
         return NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("\(wf.category) · \(wf.nodes.count) 个节点 · \(wf.connections.count) 条连线")
+                    Text("\(wf.category) · \(wf.effectiveNodeCount) 个节点 · \(wf.connections.count) 条连线")
                         .font(.caption).foregroundColor(Theme.muted)
                     Text(wf.desc).font(.body)
                         .foregroundColor(.white.opacity(0.92))
@@ -520,6 +552,10 @@ struct SkillsView: View {
     }
 
     private func applyWorkflow(_ wf: WorkflowTemplate, newProject: Bool) {
+        guard wf.effectiveNodeCount > 0 else {
+            notice = "工作流「\(wf.name)」是空的，没有可建的节点"
+            return
+        }
         let projectID: UUID
         if newProject {
             projectID = store.applyWorkflowToNewProject(template: wf).id
@@ -589,6 +625,7 @@ struct SkillsView: View {
                     .padding(.bottom, 48)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
         }
     }
 
@@ -653,6 +690,9 @@ struct SkillsView: View {
                     PrimaryButton(title: "让 Agent 照着做",
                                   icon: "sparkles") {
                         detailCase = nil
+                        if let ratio = item.suggestedAspect {
+                            store.composerAspect = ratio
+                        }
                         store.pendingAssistantInput = item.idea
                         onClose?()
                     }
@@ -662,6 +702,9 @@ struct SkillsView: View {
                         }) else {
                             notice = "同款工作流不存在了"
                             return
+                        }
+                        if let ratio = item.suggestedAspect {
+                            store.composerAspect = ratio
                         }
                         let project = store.applyWorkflowToNewProject(
                             template: wf, name: item.name)
@@ -775,7 +818,7 @@ private struct SkillPasteImportSheet: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 12) {
-                Text("粘贴 SKILL.md 全文（带 --- frontmatter 的 name/description，或以 # 标题开头），正文就是技能提示词。")
+                Text("粘贴 SKILL.md 全文（带 --- frontmatter 的 name/description，或以 # 标题开头），正文就是技能提示词。手机版只导入提示词：桌面版的 ZIP 技能包、GitHub 导入和技能脚本在手机上不运行。")
                     .font(.caption).foregroundColor(Theme.muted)
                 TextEditor(text: $text)
                     .frame(minHeight: 240)

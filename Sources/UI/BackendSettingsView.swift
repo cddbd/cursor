@@ -14,6 +14,7 @@ struct BackendSettingsSections: View {
     @State private var showMCPExport = false
     @State private var editingServer: MCPServerConfig? = nil
     @State private var addingServer = false
+    @State private var deleteServerTarget: MCPServerConfig? = nil
 
     var body: some View {
         Section {
@@ -39,7 +40,7 @@ struct BackendSettingsSections: View {
                           systemImage: "server.rack")
                 }
             }
-            .disabled(testing || !store.backendConfigured)
+            .disabled(testing || syncing || !store.backendConfigured)
             if let capabilities = store.backendCapabilities {
                 Text(capabilities.summary).font(.subheadline)
                     .foregroundColor(Theme.muted)
@@ -53,7 +54,7 @@ struct BackendSettingsSections: View {
                           systemImage: "arrow.triangle.2.circlepath")
                 }
             }
-            .disabled(syncing || !store.backendConfigured)
+            .disabled(syncing || testing || !store.backendConfigured)
             if let message {
                 Text(message).font(.subheadline)
                     .foregroundColor(message.hasPrefix("连接成功")
@@ -99,7 +100,7 @@ struct BackendSettingsSections: View {
                 .onTapGesture { toggle(server) }
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) {
-                        delete(server)
+                        deleteServerTarget = server
                     } label: {
                         Label("删除", systemImage: "trash")
                     }
@@ -129,6 +130,20 @@ struct BackendSettingsSections: View {
             MCPServerEditorView(server: nil)
                 .environmentObject(store)
         }
+        .confirmationDialog(
+            "删除 MCP 服务器「\(deleteServerTarget?.name ?? "")」？它存的 Token 也会一起删掉。",
+            isPresented: Binding(
+                get: { deleteServerTarget != nil },
+                set: { if !$0 { deleteServerTarget = nil } }),
+            titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let target = deleteServerTarget { delete(target) }
+                deleteServerTarget = nil
+            }
+            Button("取消", role: .cancel) { deleteServerTarget = nil }
+        }
+        .onChange(of: store.backendURL) { _ in message = nil }
+        .onChange(of: store.backendToken) { _ in message = nil }
     }
 
     private func toggle(_ server: MCPServerConfig) {
@@ -288,8 +303,7 @@ struct MCPServerEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save(); dismiss() }
-                        .disabled(name.trimmingCharacters(
-                            in: .whitespaces).isEmpty || url.isEmpty)
+                        .disabled(!isValidDraft)
                 }
             }
             .onAppear {
@@ -304,6 +318,22 @@ struct MCPServerEditorView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var isValidDraft: Bool {
+        let cleanName = name.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let cleanURL = url.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty,
+              let parsed = URL(string: cleanURL),
+              parsed.scheme == "http" || parsed.scheme == "https",
+              parsed.host?.isEmpty == false
+        else { return false }
+        // mcp_call resolves servers by name; duplicates are ambiguous.
+        return !store.mcpServers.contains {
+            $0.name == cleanName && $0.id != server?.id
+        }
     }
 
     private func draft() -> MCPServerConfig {
@@ -323,7 +353,9 @@ struct MCPServerEditorView: View {
         } else {
             store.mcpServers.append(config)
         }
-        store.setMCPToken(token, for: config)
+        store.setMCPToken(
+            token.trimmingCharacters(in: .whitespacesAndNewlines),
+            for: config)
     }
 
     private func test() {
@@ -474,6 +506,10 @@ struct ReviewView: View {
     }
 
     private func appendToPrompt(node: CanvasNode, text: String) {
+        if node.prompt.contains(text) {
+            notice = "这份审片意见已经附过了"
+            return
+        }
         store.updateNode(projectID: projectID, nodeID: node.id) {
             $0.prompt += "\n【审片修改】" + text
         }

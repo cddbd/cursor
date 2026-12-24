@@ -22,7 +22,10 @@ extension AppStore {
 
     var activeSkill: SkillDef? {
         guard let activeSkillID else { return nil }
-        return allSkills.first(where: { $0.id == activeSkillID })
+        // A disabled skill is never "current": banner, toggle and
+        // prompt injection must agree.
+        return allSkills.first(where: {
+            $0.id == activeSkillID && $0.enabled })
     }
 
     /// Appended to assistant system prompts while a skill is active.
@@ -86,6 +89,11 @@ extension AppStore {
     func deleteCustomSkill(id: String) {
         customSkills.removeAll(where: { $0.id == id })
         if activeSkillID == id { activeSkillID = nil }
+        // Drop the enabled flag too, unless a builtin with the same
+        // id resurfaces (then its enable state is the user's call).
+        if !SkillCatalog.builtin.contains(where: { $0.id == id }) {
+            enabledSkillIDs.remove(id)
+        }
         persistSkills()
     }
 
@@ -152,13 +160,25 @@ extension AppStore {
     func applyWorkflow(projectID: UUID, template: WorkflowTemplate,
                        offsetX: Double? = nil,
                        offsetY: Double? = nil) -> [UUID] {
-        guard let project = project(id: projectID) else { return [] }
+        guard let project = project(id: projectID),
+              template.effectiveNodeCount > 0 else { return [] }
         let ox = offsetX ?? (project.nodes.map { $0.x }.min() ?? 40)
         let oy = offsetY ?? (project.nodes.isEmpty
             ? 60 : (project.nodes.map { $0.y }.max() ?? 0) + 340)
-        let (group, members, conns) = template.instantiate(
+        var (group, members, conns) = template.instantiate(
             offsetX: ox, offsetY: oy)
+        group.title = SkillStore.uniqueTitle(
+            group.title, existing: project.nodes.map { $0.title })
         var nodes = members
+        // Builtin templates default to 9:16; the composer ratio the
+        // user picked wins. Custom templates keep their own ratios.
+        if template.builtin {
+            for ni in nodes.indices
+            where nodes[ni].kind == .image
+                || nodes[ni].kind == .video {
+                nodes[ni].aspectRatio = composerAspect
+            }
+        }
         let newCards = SkillStore.linkSubjects(
             nodes: &nodes, existing: project.subjects)
         mutateProject(id: projectID) { proj in
@@ -197,12 +217,16 @@ extension AppStore {
     // MARK: Group-as-workflow runner
 
     /// Fire-and-forget entry for canvas menus / agent tool.
-    func startWorkflowRun(projectID: UUID, nodeIDs: [UUID]) {
-        guard workflowRun?.running != true else { return }
+    /// Returns false when a run is already in progress, so callers
+    /// don't claim a second run started.
+    @discardableResult
+    func startWorkflowRun(projectID: UUID, nodeIDs: [UUID]) -> Bool {
+        guard workflowRun?.running != true else { return false }
         workflowRunCancelled = false
         workflowRunTask = Task { [weak self] in
             await self?.runWorkflow(projectID: projectID, nodeIDs: nodeIDs)
         }
+        return true
     }
 
     func runGroup(projectID: UUID, groupID: UUID) {
@@ -240,14 +264,21 @@ extension AppStore {
             }
         }
         guard let fresh = self.project(id: projectID) else { return }
-        let runIDs = fresh.nodes
-            .filter { memberIDs.contains($0.id)
-                && $0.kind.isGeneratable && $0.status != .done }
-            .map { $0.id }
+        let candidates = fresh.nodes.filter {
+            memberIDs.contains($0.id)
+                && $0.kind.isGeneratable && $0.status != .done
+        }
+        let runIDs = candidates.filter {
+            !$0.prompt.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+        }.map { $0.id }
+        let emptyPromptCount = candidates.count - runIDs.count
         guard !runIDs.isEmpty else {
             workflowRun = WorkflowRunProgress(
                 projectID: projectID, total: 0, running: false,
-                message: "没有需要生成的节点（都已完成，或分组里没有可生成节点）")
+                message: emptyPromptCount > 0
+                    ? "没有可运行的节点：\(emptyPromptCount) 个节点提示词是空的，先补提示词"
+                    : "没有需要生成的节点（都已完成，或分组里没有可生成节点）")
             return
         }
         let runSet = Set(runIDs)
@@ -359,6 +390,9 @@ extension AppStore {
                 parts.append("失败 \(progress.failed - skippedCount)")
             }
             if skippedCount > 0 { parts.append("跳过 \(skippedCount)") }
+            if emptyPromptCount > 0 {
+                parts.append("提示词为空跳过 \(emptyPromptCount)")
+            }
             progress.message = "工作流跑完：" + parts.joined(separator: "，")
         }
         workflowRun = progress

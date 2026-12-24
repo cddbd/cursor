@@ -11,10 +11,13 @@ struct SubjectCardSections: View {
     var onRename: ((String) -> Void)? = nil
 
     @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var snapshot: SubjectCard? = nil
+    @State private var noticeText: String? = nil
 
     private var card: SubjectCard? {
         store.subject(projectID: projectID, subjectID: cardID)
     }
+    private var project: Project? { store.project(id: projectID) }
 
     var body: some View {
         if let card {
@@ -29,9 +32,10 @@ struct SubjectCardSections: View {
                               text: Binding(
                                 get: { card.name },
                                 set: { v in
+                                    guard !card.locked else { return }
                                     store.updateSubject(projectID: projectID,
                                                         subjectID: cardID) {
-                                        $0.name = v
+                                        if !$0.locked { $0.name = v }
                                     }
                                     onRename?(v)
                                 }))
@@ -45,14 +49,32 @@ struct SubjectCardSections: View {
                         .frame(minHeight: 90)
                         .disabled(card.locked)
                 }
-                Toggle("锁定（只读，防误改）",
-                       isOn: binding(\SubjectCard.locked, fallback: false))
+                Toggle("锁定定稿（只读，防误改；锁定后不能删卡）",
+                       isOn: binding(\SubjectCard.locked, fallback: false,
+                                     allowWhenLocked: true))
+                if card.name.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Text("主体名是空的，提示词里没法 @引用，先起个名字。")
+                        .font(.caption).foregroundColor(.orange)
+                } else if (project?.subjects ?? []).contains(where: {
+                    $0.id != card.id && $0.name == card.name
+                }) {
+                    Text("已有另一张主体卡叫 @\(card.name)，@引用只能命中第一张，改个名字区分。")
+                        .font(.caption).foregroundColor(.orange)
+                }
+                if card.name.contains(where: { " \t\n，。；：、！？,.!?;:()[]{}".contains($0) }) {
+                    Text("名字里有空格或标点，@引用时容易断开，建议只用文字和数字。")
+                        .font(.caption).foregroundColor(.orange)
+                }
+                if let noticeText {
+                    Text(noticeText).font(.caption).foregroundColor(Theme.accent)
+                }
                 HStack {
-                    Text("版本 v\(card.version)")
+                    Text("版本 v\(card.version)（改动设定后自动升一版）")
+                        .font(.subheadline)
                     Spacer()
                     Button("升一版") {
                         store.updateSubject(projectID: projectID, subjectID: cardID) {
-                            $0.version += 1
+                            if !$0.locked { $0.version += 1 }
                         }
                     }
                     .disabled(card.locked)
@@ -74,8 +96,17 @@ struct SubjectCardSections: View {
                     }
                     .padding(.vertical, 4)
                 }
+                let missing = card.refFiles.filter {
+                    !FileManager.default.fileExists(
+                        atPath: store.refsDir.appendingPathComponent($0).path)
+                }.count
+                if missing > 0 {
+                    Text("\(missing) 张参考图文件已丢失，生成时不会带上；删掉后重新添加。")
+                        .font(.caption).foregroundColor(.orange)
+                }
                 PhotosPicker(selection: $pickerItems,
-                             maxSelectionCount: SubjectCard.maxRefFiles,
+                             maxSelectionCount: max(1, SubjectCard.maxRefFiles
+                                                    - card.refFiles.count),
                              matching: .images) {
                     Label("从相册加参考图", systemImage: "photo.on.rectangle.angled")
                 }
@@ -86,6 +117,8 @@ struct SubjectCardSections: View {
                 pickerItems = []
                 Task { await addRefImages(items) }
             }
+            .onAppear { if snapshot == nil { snapshot = card } }
+            .onDisappear { finalizeEdits() }
         } else {
             Section {
                 Text("主体卡已不存在").foregroundColor(Theme.muted)
@@ -106,7 +139,9 @@ struct SubjectCardSections: View {
             if !locked {
                 Button {
                     store.updateSubject(projectID: projectID, subjectID: cardID) {
-                        $0.refFiles.removeAll(where: { $0 == file })
+                        if !$0.locked {
+                            $0.refFiles.removeAll(where: { $0 == file })
+                        }
                     }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -118,9 +153,34 @@ struct SubjectCardSections: View {
         }
     }
 
+    /// Desktop bumps the entity-card version on save. Mobile autosaves
+    /// per keystroke, so bump once when editing ends if the content
+    /// actually changed — and keep linked subject nodes' prompt (the
+    /// stale copy used if the card is later deleted) in sync.
+    private func finalizeEdits() {
+        guard let before = snapshot, let now = card else { return }
+        let changed = before.name != now.name || before.kind != now.kind
+            || before.desc != now.desc || before.refFiles != now.refFiles
+        // Refresh the snapshot either way: onDisappear can fire when
+        // the Form section scrolls out, and re-firing with a stale
+        // snapshot would bump the version again for the same edit.
+        snapshot = now
+        guard changed, !now.locked else { return }
+        store.updateSubject(projectID: projectID, subjectID: cardID) {
+            if !$0.locked { $0.version += 1 }
+        }
+        store.mutateProject(id: projectID) { p in
+            for ni in p.nodes.indices where p.nodes[ni].subjectID == cardID {
+                p.nodes[ni].prompt = now.desc
+                if !now.name.isEmpty { p.nodes[ni].title = now.name }
+            }
+        }
+    }
+
     private func addRefImages(_ items: [PhotosPickerItem]) async {
+        var added = 0
         for item in items {
-            guard let current = card,
+            guard let current = card, !current.locked,
                   current.refFiles.count < SubjectCard.maxRefFiles else { break }
             guard let data = try? await item.loadTransferable(type: Data.self),
                   let image = UIImage(data: data),
@@ -129,19 +189,29 @@ struct SubjectCardSections: View {
             try? jpeg.write(to: store.refsDir.appendingPathComponent(name),
                             options: [.atomic])
             store.updateSubject(projectID: projectID, subjectID: cardID) {
-                if $0.refFiles.count < SubjectCard.maxRefFiles {
+                if !$0.locked, $0.refFiles.count < SubjectCard.maxRefFiles {
                     $0.refFiles.append(name)
                 }
             }
+            added += 1
+        }
+        if added < items.count {
+            noticeText = "只加了 \(added)/\(items.count) 张（已锁定、已满 \(SubjectCard.maxRefFiles) 张或图片读不出来）"
+        } else if added > 0 {
+            noticeText = "已加 \(added) 张参考图"
         }
     }
 
     private func binding<T>(_ keyPath: WritableKeyPath<SubjectCard, T>,
-                            fallback: T) -> Binding<T> {
+                            fallback: T,
+                            allowWhenLocked: Bool = false) -> Binding<T> {
         Binding(
             get: { card?[keyPath: keyPath] ?? fallback },
             set: { value in
                 store.updateSubject(projectID: projectID, subjectID: cardID) {
+                    // Locked定稿 blocks every edit except unlocking
+                    // itself, even if a control slips past .disabled.
+                    if $0.locked && !allowWhenLocked { return }
                     $0[keyPath: keyPath] = value
                 }
             })
@@ -166,12 +236,19 @@ struct SubjectEditorSections: View {
                 }
             }
             Section {
+                let locked = store.subject(projectID: projectID,
+                                           subjectID: subjectID)?.locked
+                    ?? false
                 Button(role: .destructive) {
                     store.deleteSubject(projectID: projectID, subjectID: subjectID)
                 } label: {
                     Label("删除这张主体卡", systemImage: "trash")
                 }
-                Text("删卡不删节点；节点会变成未关联状态。提示词里的 @引用将不再注入。")
+                .disabled(locked)
+                .opacity(locked ? 0.55 : 1)
+                Text(locked
+                     ? "主体卡已锁定定稿，先解锁才能删除。"
+                     : "删卡不删节点；节点会变成未关联状态。提示词里的 @引用将不再注入。")
                     .font(.caption).foregroundColor(Theme.muted)
             }
         } else {
@@ -179,8 +256,11 @@ struct SubjectEditorSections: View {
                 Text("这个节点还没关联主体卡。新建一张，或从主体库选一张。")
                     .font(.subheadline).foregroundColor(Theme.muted)
                 Button {
-                    let card = SubjectCard(name: node?.title ?? "新主体",
-                                           kind: "角色", desc: node?.prompt ?? "")
+                    let card = SubjectCard(
+                        name: SubjectRef.uniqueName(
+                            base: node?.title ?? "新主体",
+                            existing: (project?.subjects ?? []).map { $0.name }),
+                        kind: "角色", desc: node?.prompt ?? "")
                     store.addSubject(projectID: projectID, card: card)
                     store.updateNode(projectID: projectID, nodeID: nodeID) {
                         $0.subjectID = card.id
@@ -257,8 +337,12 @@ struct SubjectLibraryView: View {
                     .onDelete { offsets in
                         guard let subjects = project?.subjects else { return }
                         for idx in offsets where subjects.indices.contains(idx) {
-                            store.deleteSubject(projectID: projectID,
-                                                subjectID: subjects[idx].id)
+                            // Locked定稿 cards must be unlocked first.
+                            if !subjects[idx].locked {
+                                store.deleteSubject(
+                                    projectID: projectID,
+                                    subjectID: subjects[idx].id)
+                            }
                         }
                     }
                 } else {
@@ -277,7 +361,11 @@ struct SubjectLibraryView: View {
                 }
                 Section {
                     Button {
-                        let card = SubjectCard(name: "新主体", kind: "角色", desc: "")
+                        let card = SubjectCard(
+                            name: SubjectRef.uniqueName(
+                                base: "新主体",
+                                existing: (project?.subjects ?? []).map { $0.name }),
+                            kind: "角色", desc: "")
                         store.addSubject(projectID: projectID, card: card)
                         editingCardID = card.id
                     } label: {
@@ -317,12 +405,27 @@ struct SubjectLibraryView: View {
     private struct IdentifiedID: Identifiable { var id: UUID }
 
     private func insertNode(_ card: SubjectCard) {
-        let count = project?.nodes.count ?? 0
+        // Spawn in a free spot near the existing layout and ask the
+        // canvas to frame it — fixed world coordinates landed
+        // off-screen or on top of other nodes.
+        let existing = (project?.nodes ?? []).map {
+            CGRect(x: $0.x, y: $0.y, width: 210, height: 250)
+        }
+        let center = existing.isEmpty
+            ? CGPoint(x: 145, y: 185)
+            : CGPoint(x: existing.map { $0.midX }.reduce(0, +)
+                        / CGFloat(existing.count),
+                      y: existing.map { $0.midY }.reduce(0, +)
+                        / CGFloat(existing.count))
+        let spawn = CanvasMath.freeSpawnPosition(
+            center: center, size: CGSize(width: 210, height: 250),
+            existing: existing)
         let node = CanvasNode(
             kind: .subject, title: card.name, prompt: card.desc,
-            x: 560, y: 60 + Double(count % 6) * 300,
+            x: Double(spawn.x - 105), y: Double(spawn.y - 125),
             subjectID: card.id)
         store.mutateProject(id: projectID) { $0.nodes.append(node) }
+        store.requestCanvasFocus(ids: [node.id])
         dismiss()
     }
 }

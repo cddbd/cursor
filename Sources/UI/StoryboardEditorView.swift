@@ -13,6 +13,10 @@ struct StoryboardEditorSections: View {
     @State private var showImporter = false
     @State private var splitting = false
     @State private var errorText: String? = nil
+    @State private var noticeText: String? = nil
+    @State private var scriptDraft: String? = nil
+    @State private var confirmResplit = false
+    @State private var pendingImportText: String? = nil
 
     private var node: CanvasNode? { store.node(projectID: projectID, nodeID: nodeID) }
     private var project: Project? { store.project(id: projectID) }
@@ -29,22 +33,23 @@ struct StoryboardEditorSections: View {
 
     private func scriptSection(_ node: CanvasNode) -> some View {
         Section("剧本") {
+            // Local draft: writing through to the store on every
+            // keystroke re-saves the whole project per character and
+            // can fight the cursor. Saved on disappear / before split.
             TextEditor(text: Binding(
-                get: { node.scriptText },
-                set: { v in store.updateNode(projectID: projectID, nodeID: nodeID) {
-                    $0.scriptText = v
-                } }))
+                get: { scriptDraft ?? node.scriptText },
+                set: { scriptDraft = $0 }))
                 .frame(minHeight: 110)
+                .onAppear { if scriptDraft == nil { scriptDraft = node.scriptText } }
+                .onDisappear { saveScriptDraft() }
             TextField("粘贴剧本到这里导入", text: $importText, axis: .vertical)
                 .lineLimit(2...5)
             HStack(spacing: 12) {
                 Button {
                     let text = importText.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { return }
-                    store.updateNode(projectID: projectID, nodeID: nodeID) {
-                        $0.scriptText = text
-                    }
                     importText = ""
+                    requestImport(text)
                 } label: {
                     Label("导入粘贴文本", systemImage: "doc.on.clipboard")
                 }
@@ -58,13 +63,36 @@ struct StoryboardEditorSections: View {
                 .font(.caption).foregroundColor(Theme.muted)
             PrimaryButton(title: splitting ? "AI 拆镜中…" : "AI 拆镜",
                           icon: "sparkles", busy: splitting) {
-                split()
+                saveScriptDraft()
+                if node.shots.isEmpty { split() }
+                else { confirmResplit = true }
             }
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
             if let errorText {
                 Text(errorText).font(.subheadline).foregroundColor(.red)
             }
+            if let noticeText {
+                Text(noticeText).font(.subheadline).foregroundColor(Theme.accent)
+            }
+        }
+        .confirmationDialog(
+            "已有 \(node.shots.count) 镜，AI 拆镜会整表替换（已生成的节点保留在画布上，但不再关联镜头）。",
+            isPresented: $confirmResplit, titleVisibility: .visible) {
+            Button("替换镜头表", role: .destructive) { split() }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "导入会覆盖当前剧本文本，继续？",
+            isPresented: Binding(
+                get: { pendingImportText != nil },
+                set: { if !$0 { pendingImportText = nil } }),
+            titleVisibility: .visible) {
+            Button("覆盖导入", role: .destructive) {
+                if let text = pendingImportText { applyImport(text) }
+                pendingImportText = nil
+            }
+            Button("取消", role: .cancel) { pendingImportText = nil }
         }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: Self.importTypes,
@@ -80,8 +108,48 @@ struct StoryboardEditorSections: View {
         return types
     }
 
+    private func saveScriptDraft() {
+        guard let draft = scriptDraft,
+              let node, draft != node.scriptText else { return }
+        store.updateNode(projectID: projectID, nodeID: nodeID) {
+            $0.scriptText = draft
+        }
+    }
+
+    private func requestImport(_ text: String) {
+        let current = (scriptDraft ?? node?.scriptText ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if current.isEmpty || current == text {
+            applyImport(text)
+        } else {
+            pendingImportText = text
+        }
+    }
+
+    private func applyImport(_ text: String) {
+        errorText = nil
+        scriptDraft = text
+        store.updateNode(projectID: projectID, nodeID: nodeID) {
+            $0.scriptText = text
+        }
+        noticeText = "剧本已导入（\(text.count) 字），点 AI 拆镜生成镜头表"
+    }
+
     private func handleImport(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result, let url = urls.first else { return }
+        switch result {
+        case .failure(let error):
+            // User cancelling the picker is not an error to report.
+            if (error as NSError).code != NSUserCancelledError {
+                errorText = "导入失败：\(error.localizedDescription)"
+            }
+            return
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            handleImportFile(url)
+        }
+    }
+
+    private func handleImportFile(_ url: URL) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else {
@@ -101,10 +169,7 @@ struct StoryboardEditorSections: View {
             errorText = "没从文件里读到文本（docx 只支持标准 Word 文档）"
             return
         }
-        errorText = nil
-        store.updateNode(projectID: projectID, nodeID: nodeID) {
-            $0.scriptText = text
-        }
+        requestImport(text)
     }
 
     private func split() {
@@ -163,6 +228,53 @@ struct StoryboardEditorSections: View {
         }
     }
 
+    /// 首帧/视频 each have their own truth (the linked node's status);
+    /// the shot's single legacy status mirrors whichever ran last.
+    private func kindStatus(_ shot: Shot, kind: NodeKind) -> String {
+        let linkedID = kind == .image ? shot.imageNodeID : shot.videoNodeID
+        let nodeStatus = linkedID.flatMap { id in
+            project?.nodes.first(where: { $0.id == id })?.status.rawValue
+        }
+        return ShotOps.kindStatus(linked: linkedID != nil,
+                                  nodeStatus: nodeStatus,
+                                  legacy: shot.status)
+    }
+
+    private func generateShot(_ shot: Shot, kind: NodeKind) {
+        store.generateShot(projectID: projectID, storyboardID: nodeID,
+                           shotID: shot.id, kind: kind)
+        linkShotNodes(shotID: shot.id)
+    }
+
+    /// If the video node was created before the first frame, nothing
+    /// connected 首帧→视频 and the video would generate without its
+    /// first-frame reference. Add the link once both nodes exist.
+    private func linkShotNodes(shotID: UUID? = nil) {
+        guard let project,
+              let sb = project.nodes.first(where: { $0.id == nodeID })
+        else { return }
+        var pairs: [(UUID, UUID)] = []
+        for shot in sb.shots where shotID == nil || shot.id == shotID {
+            if let img = shot.imageNodeID, let vid = shot.videoNodeID,
+               project.nodes.contains(where: { $0.id == img }),
+               project.nodes.contains(where: { $0.id == vid }),
+               !project.connections.contains(where: {
+                   $0.from == img && $0.to == vid
+               }) {
+                pairs.append((img, vid))
+            }
+        }
+        guard !pairs.isEmpty else { return }
+        store.mutateProject(id: projectID) { p in
+            for (img, vid) in pairs
+            where !p.connections.contains(where: {
+                $0.from == img && $0.to == vid
+            }) {
+                p.connections.append(Connection(from: img, to: vid))
+            }
+        }
+    }
+
     private func shotRow(_ shot: Shot) -> some View {
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 10) {
@@ -178,23 +290,24 @@ struct StoryboardEditorSections: View {
                     subjectChips(shot: shot, subjects: subjects)
                 }
                 HStack(spacing: 10) {
-                    Button {
-                        store.generateShot(projectID: projectID,
-                                           storyboardID: nodeID,
-                                           shotID: shot.id, kind: .image)
-                    } label: {
-                        Label("生成首帧", systemImage: "photo")
-                    }
-                    Button {
-                        store.generateShot(projectID: projectID,
-                                           storyboardID: nodeID,
-                                           shotID: shot.id, kind: .video)
-                    } label: {
-                        Label("生成视频", systemImage: "film")
-                    }
+                    shotGenerateButton(shot, kind: .image, label: "首帧",
+                                       icon: "photo")
+                    shotGenerateButton(shot, kind: .video, label: "视频",
+                                       icon: "film")
                     Spacer()
-                    Text(shotStatusLabel(shot.status))
-                        .font(.caption).foregroundColor(Theme.muted)
+                }
+                Text("首帧：\(shotStatusLabel(kindStatus(shot, kind: .image))) · 视频：\(shotStatusLabel(kindStatus(shot, kind: .video)))")
+                    .font(.caption).foregroundColor(Theme.muted)
+                if !ShotOps.canGenerate(shot, kind: "image")
+                    || !ShotOps.canGenerate(shot, kind: "video") {
+                    Text("画面和提示词都为空的镜头不能生成，先写一句画面。")
+                        .font(.caption).foregroundColor(.orange)
+                }
+                let unknownRefs = SubjectRef.unresolvedNames(
+                    in: shot.subjectRefs, subjects: project?.subjects ?? [])
+                if !unknownRefs.isEmpty {
+                    Text("关联主体 \(unknownRefs.map { "@\($0)" }.joined(separator: "、")) 没有对应的主体卡，生成时不会注入。")
+                        .font(.caption).foregroundColor(.orange)
                 }
                 .font(.subheadline).foregroundColor(Theme.accent)
                 if shot.imageNodeID != nil || shot.videoNodeID != nil {
@@ -210,17 +323,29 @@ struct StoryboardEditorSections: View {
                     .font(.subheadline).foregroundColor(Theme.muted).lineLimit(1)
                 Spacer()
                 Text("\(shot.duration)s").font(.caption).foregroundColor(Theme.muted)
-                if shot.status == "done" {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green).font(.caption)
-                } else if shot.status == "running" || shot.status == "queued" {
-                    ProgressView().scaleEffect(0.7)
-                } else if shot.status == "failed" {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundColor(.red).font(.caption)
-                }
+                shotKindIcon(kindStatus(shot, kind: .image))
+                shotKindIcon(kindStatus(shot, kind: .video))
             }
         }
+    }
+
+    private func shotGenerateButton(_ shot: Shot, kind: NodeKind,
+                                    label: String, icon: String) -> some View {
+        let status = kindStatus(shot, kind: kind)
+        let busy = status == "queued" || status == "running"
+        let can = ShotOps.canGenerate(
+            shot, kind: kind == .image ? "image" : "video")
+        return Button {
+            generateShot(shot, kind: kind)
+        } label: {
+            Label(busy ? "\(label)生成中"
+                  : status == "failed" ? "重试\(label)"
+                  : status == "done" ? "重新生成\(label)"
+                  : "生成\(label)",
+                  systemImage: icon)
+        }
+        .disabled(busy || !can)
+        .opacity(busy || !can ? 0.55 : 1)
     }
 
     private func shotField(_ label: String, shotID: UUID,
@@ -245,8 +370,9 @@ struct StoryboardEditorSections: View {
                             let token = "@\(card.name)"
                             if !n.shots[si].subjectRefs.contains(token) {
                                 n.shots[si].subjectRefs =
-                                    (n.shots[si].subjectRefs + " " + token)
+                                    (n.shots[si].subjectRefs + " " + token + " ")
                                         .trimmingCharacters(in: .whitespaces)
+                                    + " "
                             }
                         }
                     } label: {
@@ -278,6 +404,23 @@ struct StoryboardEditorSections: View {
             })
     }
 
+    @ViewBuilder
+    private func shotKindIcon(_ status: String) -> some View {
+        switch status {
+        case "done":
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundColor(.green).font(.caption)
+        case "running", "queued":
+            ProgressView().scaleEffect(0.7)
+        case "failed":
+            Image(systemName: "exclamationmark.circle.fill")
+                .foregroundColor(.red).font(.caption)
+        default:
+            Image(systemName: "circle")
+                .foregroundColor(Theme.muted).font(.caption)
+        }
+    }
+
     private func shotStatusLabel(_ status: String) -> String {
         switch status {
         case "queued": return "排队中"
@@ -298,38 +441,84 @@ struct StoryboardEditorSections: View {
     // MARK: Batch
 
     private func batchSection(_ node: CanvasNode) -> some View {
-        Section("批量生成") {
-            Text(Pricing.summary(
-                    images: node.shots.count,
-                    videos: node.shots.count,
-                    avgSeconds: node.shots.isEmpty ? 6
-                        : max(4, ShotOps.totalDuration(node.shots)
-                              / node.shots.count),
-                    channel: store.activeChannel)
-                 + "\n" + QuoteEstimate(
-                    images: node.shots.count,
-                    videos: node.shots.count,
-                    avgVideoSeconds: node.shots.isEmpty ? 6
-                        : max(4, ShotOps.totalDuration(node.shots)
-                              / node.shots.count)).summary)
-                .font(.caption).foregroundColor(Theme.muted)
+        let imageReady = node.shots.filter {
+            ShotOps.canGenerate($0, kind: "image")
+        }.count
+        let videoReady = node.shots.filter {
+            ShotOps.canGenerate($0, kind: "video")
+        }.count
+        let avgSeconds = node.shots.isEmpty ? 6
+            : max(4, Int((Double(ShotOps.totalDuration(node.shots))
+                          / Double(node.shots.count)).rounded()))
+        let batchActive = store.batchSummary?.projectID == projectID
+            && store.batchSummary?.isActive == true
+        return Section("批量生成") {
+            // 首帧 and 视频 are separate batches with separate
+            // buttons, so price them separately — one combined
+            // estimate implied both would run.
+            if !node.shots.isEmpty {
+                Text("批量首帧（\(imageReady)/\(node.shots.count) 镜可生成）：\n"
+                     + Pricing.summary(images: imageReady, videos: 0,
+                                       avgSeconds: avgSeconds,
+                                       channel: store.activeChannel))
+                    .font(.caption).foregroundColor(Theme.muted)
+                Text("批量视频（\(videoReady)/\(node.shots.count) 镜可生成）：\n"
+                     + Pricing.summary(images: 0, videos: videoReady,
+                                       avgSeconds: avgSeconds,
+                                       channel: store.activeChannel))
+                    .font(.caption).foregroundColor(Theme.muted)
+                if imageReady < node.shots.count
+                    || videoReady < node.shots.count {
+                    Text("提示词和画面都为空的镜头批量时会跳过，先补画面描述。")
+                        .font(.caption).foregroundColor(.orange)
+                }
+            }
             HStack(spacing: 12) {
                 Button {
-                    store.batchGenerateShots(projectID: projectID,
-                                             storyboardID: nodeID, kind: .image)
+                    let r = store.batchGenerateShots(
+                        projectID: projectID,
+                        storyboardID: nodeID, kind: .image)
+                    linkShotNodes()
+                    noticeText = "首帧已排队 \(r.queued) 镜"
+                        + (r.skipped > 0
+                           ? "，跳过 \(r.skipped) 镜（提示词和画面都为空）"
+                           : "")
+                        + "，并发上限 3，进度在画布底部批量条看"
                 } label: {
                     Label("批量生成全部首帧", systemImage: "photo.stack")
                 }
-                .disabled(node.shots.isEmpty)
+                .disabled(node.shots.isEmpty || batchActive)
                 Button {
-                    store.batchGenerateShots(projectID: projectID,
-                                             storyboardID: nodeID, kind: .video)
+                    let r = store.batchGenerateShots(
+                        projectID: projectID,
+                        storyboardID: nodeID, kind: .video)
+                    linkShotNodes()
+                    noticeText = "视频已排队 \(r.queued) 镜"
+                        + (r.skipped > 0
+                           ? "，跳过 \(r.skipped) 镜（提示词和画面都为空）"
+                           : "")
+                        + "，并发上限 3，进度在画布底部批量条看"
                 } label: {
                     Label("批量生成全部视频", systemImage: "film.stack")
                 }
-                .disabled(node.shots.isEmpty)
+                .disabled(node.shots.isEmpty || batchActive)
             }
             .font(.subheadline).foregroundColor(Theme.accent)
+            .opacity(batchActive ? 0.55 : 1)
+            if batchActive {
+                Text("批量生成进行中，等这一批跑完或在画布底部取消后再批量。")
+                    .font(.caption).foregroundColor(Theme.muted)
+            }
+            Button {
+                noticeText = store.addNodeToTimeline(
+                    projectID: projectID, nodeID: nodeID)
+                    ? "已按镜头顺序加入时间线（台词作字幕），回画布点「时间线」合并导出"
+                    : "没能加入时间线：先生成镜头视频再合并成片"
+            } label: {
+                Label("合并成片（加入时间线）", systemImage: "timeline.selection")
+            }
+            .font(.subheadline).foregroundColor(Theme.accent)
+            .disabled(node.shots.isEmpty)
             Text("并发上限 3，进度在画布底部批量条看；生成的节点排在分镜表右侧。")
                 .font(.caption).foregroundColor(Theme.muted)
         }

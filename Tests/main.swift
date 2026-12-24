@@ -2058,6 +2058,858 @@ let oldProj = try! JSONDecoder().decode(
     Project.self, from: Data(oldProjJSON.utf8))
 check("old project aspect defaults", oldProj.aspectRatio == "9:16")
 
+
+// ===== Parity audit domain A (merged 2.1.0) =====
+// Domain A audit self-tests (assistant flow & agent tools,
+// skills/workflows/cases, ratio/attachment flow).
+// Coordinator: paste into Tests/main.swift before the final
+// summary/exit. Uses only Core files in the selftest compile line
+// (AssistantFlow, AgentTools, Skills, Models, Channels, Timeline,
+// NodeExtras, Director, Backend, ProjectPackage, CanvasMath,
+// MediaMath) and the existing check()/toolCall() helpers.
+
+// A1. Plan detection: structure required, bare 方案/镜头 mention is chat.
+check("A plan marker", AssistantFlow.looksLikePlan(
+    "【方案】片名\n概念：钩子\n镜头大纲：镜头1"))
+check("A plan structure without marker", AssistantFlow.looksLikePlan(
+    "概念：一句话讲清钩子在哪，人物在废墟里找水。人物/世界：少年与小女孩。"
+    + "镜头大纲：镜头1找水，镜头2脚步声，镜头3分水，镜头4反转。"
+    + "时长/画幅：24秒，竖屏9:16。这个方向行吗？"))
+check("A chat mentioning plan not plan", !AssistantFlow.looksLikePlan(
+    "这个方案我觉得不错，镜头顺序也可以再想想，方案本身没有大问题，"
+    + "镜头之间的衔接是关键，你先看看这个方案的镜头安排合不合理再说。"))
+
+// A2. Routing: creative ideas not hijacked, explicit ops routed.
+check("A route idea with case word stays discussion",
+      !AssistantFlow.isToolRequest("做一部短剧，讲一个案例库管理员的故事"))
+check("A route idea with skill word stays discussion",
+      !AssistantFlow.isToolRequest("做一部短剧，主角有个隐藏技能"))
+check("A route revise ending stays discussion",
+      !AssistantFlow.isToolRequest("把结尾改成反转，方案再出一版"))
+check("A route run this group",
+      AssistantFlow.isToolRequest("运行这个分组"))
+check("A route new project",
+      AssistantFlow.isToolRequest("新建项目叫最后一瓶水"))
+check("A route use named skill",
+      AssistantFlow.isToolRequest("用电影感技能出方案"))
+check("A route cases still discussion", CaseCatalog.builtin.allSatisfy {
+    !AssistantFlow.isToolRequest($0.idea)
+})
+
+// A3. Conversation attachments capped at 8, newest wins.
+let cappedA = AssistantFlow.cappedConversationAttachments(
+    existing: (1...8).map { "f\($0).jpg" }, adding: ["f9.jpg", "f9.jpg"])
+check("A conversation attachments capped",
+      cappedA.count == 8 && cappedA.first == "f2.jpg"
+          && cappedA.last == "f9.jpg")
+
+// A4. Gated set includes audio + destructive rough cut.
+check("A gated audio and rough cut",
+      AgentTools.isGated("generate_audio")
+          && AgentTools.isGated("timeline_rough_cut")
+          && AgentTools.allNames.contains("generate_audio"))
+
+// A5. create_node restrictions + duplicate titles.
+var wsA = AgentWorkspace(projects: [], currentProjectID: nil)
+_ = wsA.execute(toolCall("create_project",
+    #"{"name":"A片","aspect_ratio":"16:9"}"#))
+check("A create_project ratio", wsA.projects[0].aspectRatio == "16:9"
+      && wsA.projects[0].timeline.aspectRatio == "16:9")
+check("A create_node subject rejected",
+      !wsA.execute(toolCall("create_node",
+          #"{"kind":"subject","title":"少年","prompt":"x"}"#)).ok)
+check("A create_node storyboard rejected",
+      !wsA.execute(toolCall("create_node",
+          #"{"kind":"storyboard","title":"分镜","prompt":"x"}"#)).ok)
+_ = wsA.execute(toolCall("create_node",
+    #"{"kind":"image","title":"镜头1 首帧","prompt":"废墟"}"#))
+check("A create_node duplicate title rejected",
+      !wsA.execute(toolCall("create_node",
+          #"{"kind":"image","title":"镜头1 首帧","prompt":"别的"}"#)).ok)
+_ = wsA.execute(toolCall("create_node",
+    #"{"kind":"video","title":"镜头1 视频","prompt":"推近"}"#))
+_ = wsA.execute(toolCall("create_node",
+    #"{"kind":"audio","title":"配音1","prompt":"给你"}"#))
+check("A rename to duplicate rejected",
+      !wsA.execute(toolCall("update_node",
+          #"{"node":"镜头1 视频","title":"镜头1 首帧"}"#)).ok)
+
+// A6. Connect cycle rejected.
+_ = wsA.execute(toolCall("connect_nodes",
+    #"{"from":"镜头1 首帧","to":"镜头1 视频"}"#))
+check("A connect cycle rejected",
+      !wsA.execute(toolCall("connect_nodes",
+          #"{"from":"镜头1 视频","to":"镜头1 首帧"}"#)).ok)
+
+// A7. generate_audio queues an audio node, rejects image node.
+let genAudioA = wsA.execute(toolCall("generate_audio",
+    #"{"node":"配音1"}"#))
+check("A generate_audio ok", genAudioA.ok
+      && genAudioA.generationNodeID != nil)
+check("A generate_audio wrong kind fails",
+      !wsA.execute(toolCall("generate_audio",
+          #"{"node":"镜头1 首帧"}"#)).ok)
+
+// A8. batch_generate never regenerates done nodes.
+if let idx = wsA.projects[0].nodes.firstIndex(
+    where: { $0.title == "镜头1 首帧" }) {
+    wsA.projects[0].nodes[idx].status = .done
+}
+let batchA = wsA.execute(toolCall("batch_generate", #"{"kind":"all"}"#))
+check("A batch skips done", batchA.ok
+      && batchA.contentForModel.contains("\"skipped_done\":1")
+      && !batchA.batchNodeIDs.contains(
+          wsA.projects[0].nodes.first { $0.title == "镜头1 首帧" }!.id))
+
+// A9. quote excludes done/in-flight, lists audio as unpriced.
+var wsQA = AgentWorkspace(projects: [], currentProjectID: nil)
+_ = wsQA.execute(toolCall("create_project", #"{"name":"报价片"}"#))
+_ = wsQA.execute(toolCall("create_node",
+    #"{"kind":"image","title":"图1","prompt":"a"}"#))
+_ = wsQA.execute(toolCall("create_node",
+    #"{"kind":"audio","title":"配音","prompt":"台词"}"#))
+let quoteA = wsQA.execute(toolCall("quote_estimate", "{}"))
+check("A quote audio unpriced listed", quoteA.ok
+      && quoteA.summary.contains("配音 1 条")
+      && quoteA.summary.contains("未设单价")
+      && quoteA.contentForModel.contains("\"audios\":1"))
+
+// A10. plan_update >12 rejected (desktop plan.mjs parity).
+let manyStepsA = (1...13).map { "\"步骤\($0)\"" }.joined(separator: ",")
+check("A plan over 12 rejected",
+      !wsA.execute(toolCall("plan_update",
+          "{\"steps\":[\(manyStepsA)]}")).ok)
+
+// A11. inspect_canvas surfaces error + truncation + counts.
+if let idx = wsA.projects[0].nodes.firstIndex(
+    where: { $0.title == "镜头1 视频" }) {
+    wsA.projects[0].nodes[idx].status = .failed
+    wsA.projects[0].nodes[idx].errorMessage = "上游超时"
+    wsA.projects[0].nodes[idx].prompt = String(repeating: "长", count: 200)
+}
+let inspectA = wsA.execute(toolCall("inspect_canvas", "{}"))
+check("A inspect error and truncation", inspectA.ok
+      && inspectA.contentForModel.contains("上游超时")
+      && inspectA.contentForModel.contains("\"prompt_truncated\":true")
+      && inspectA.contentForModel.contains("composer_aspect_ratio"))
+
+// A12. delete subject node removes its card; rename syncs card.
+_ = wsA.execute(toolCall("create_subject",
+    #"{"name":"少年","kind":"角色","desc":"瘦高"}"#))
+_ = wsA.execute(toolCall("update_node",
+    #"{"node":"少年","title":"少年阿水","prompt":"瘦高，蓝外套"}"#))
+check("A subject rename syncs card",
+      wsA.projects[0].subjects.first?.name == "少年阿水"
+          && wsA.projects[0].subjects.first?.desc == "瘦高，蓝外套")
+_ = wsA.execute(toolCall("delete_node", #"{"node":"少年阿水"}"#))
+check("A delete subject removes card",
+      wsA.projects[0].subjects.isEmpty)
+
+// A13. add_to_timeline: duplicate clip allowed (editing), count
+// reported truthfully; no-source node warns.
+let addA = wsA.execute(toolCall("add_to_timeline",
+    #"{"node":"镜头1 视频"}"#))
+check("A add_to_timeline no-source warns", addA.ok
+      && addA.summary.contains("还没生成素材")
+      && addA.contentForModel.contains("\"has_source\":false"))
+
+// A14. update_shot prompt edit resets done status.
+_ = wsA.execute(toolCall("create_storyboard",
+    #"{"title":"分镜表A","shots":[{"visual":"找水","image_prompt":"废墟","video_prompt":"推近","duration":6}]}"#))
+if let ni = wsA.projects[0].nodes.firstIndex(
+    where: { $0.title == "分镜表A" }) {
+    wsA.projects[0].nodes[ni].shots[0].status = "done"
+}
+_ = wsA.execute(toolCall("update_shot",
+    #"{"node":"分镜表A","shot_no":1,"image_prompt":"新首帧"}"#))
+check("A update_shot resets done",
+      wsA.projects[0].nodes.first { $0.title == "分镜表A" }?
+          .shots.first?.status == "idle")
+
+// A15. apply_workflow: builtin ratio follows composer, group unique.
+var wsWA = AgentWorkspace(projects: [], currentProjectID: nil,
+                          defaultAspect: "16:9")
+_ = wsWA.execute(toolCall("create_project", #"{"name":"工作流片"}"#))
+_ = wsWA.execute(toolCall("apply_workflow",
+    #"{"workflow":"首帧→视频标准链"}"#))
+_ = wsWA.execute(toolCall("apply_workflow",
+    #"{"workflow":"首帧→视频标准链"}"#))
+let groupsA = wsWA.projects[0].nodes.filter { $0.kind == .group }
+check("A apply_workflow group titles unique",
+      groupsA.count == 2
+          && Set(groupsA.map { $0.title }).count == 2)
+check("A apply_workflow builtin ratio",
+      wsWA.projects[0].nodes
+          .filter { $0.kind == .image || $0.kind == .video }
+          .allSatisfy { $0.aspectRatio == "16:9" })
+
+// A16. run_workflow empty-prompt excluded + cycle detection.
+check("A hasCycle", {
+    let a = CanvasNode(kind: .image, title: "a", prompt: "x", x: 0, y: 0)
+    let b = CanvasNode(kind: .video, title: "b", prompt: "y", x: 0, y: 0)
+    return SkillStore.hasCycle(nodes: [a, b], connections: [
+        Connection(from: a.id, to: b.id),
+        Connection(from: b.id, to: a.id)])
+        && !SkillStore.hasCycle(nodes: [a, b], connections: [
+            Connection(from: a.id, to: b.id)])
+}())
+check("A uniqueTitle",
+      SkillStore.uniqueTitle("组", existing: ["组", "组 2"]) == "组 3"
+          && SkillStore.uniqueTitle("新组", existing: ["组"]) == "新组")
+
+// A17. Skill find prefers custom copy; effective workflow count.
+let customCopyA = SkillDef(id: "my-cinematic", name: "电影感",
+                           category: "自定义", desc: "我的版本",
+                           systemPrompt: "按我的方法", builtin: false)
+check("A find prefers custom",
+      SkillStore.find("电影感",
+                      in: SkillCatalog.builtin + [customCopyA])?.id
+          == "my-cinematic")
+check("A effectiveNodeCount", {
+    let wf = WorkflowTemplate(id: "t", name: "t", desc: "", category: "c",
+        nodes: [TemplateNode(key: "g", kind: .group, title: "组"),
+                TemplateNode(key: "a", kind: .image, title: "图"),
+                TemplateNode(key: "a", kind: .image, title: "图2")])
+    return wf.effectiveNodeCount == 1
+}())
+
+// A18. Case suggested aspect.
+check("A case aspect", CaseCatalog.builtin.allSatisfy {
+    $0.suggestedAspect != nil
+} && CaseCatalog.builtin.first { $0.id == "case-campus-band" }?
+    .suggestedAspect == "16:9")
+
+// A19. SKILL.md single-quote frontmatter + desktop caps.
+let quotedA = SkillStore.parseSkillMD(
+    "---\nname: '引号技能'\ndescription: '说明'\n---\n正文提示词")
+check("A skillmd single quotes", quotedA?.name == "引号技能"
+      && quotedA?.desc == "说明")
+let longNameA = SkillStore.parseSkillMD(
+    "---\nname: \(String(repeating: "名", count: 100))\n---\n正文")
+check("A skillmd name capped", longNameA?.name.count == 80)
+
+// ===== Parity audit domain B (merged 2.1.0) =====
+// Domain B self-tests (canvas / nodes / storyboard / subjects / batch /
+// groups). Paste into Tests/main.swift before the final summary; uses the
+// existing check()/approx() helpers and only Core-subset types
+// (CanvasMath, NodeExtras, Models) compiled by scripts/build-unsigned.sh.
+
+// B1. Fit with real rects: a wide group frame is fully framed, and a
+// layout too big for minScale anchors top-left instead of centering
+// the overflow off both sides.
+let groupRect = CGRect(x: 0, y: 0, width: 520, height: 420)
+let fitGroup = CanvasMath.fitTransform(rects: [groupRect], viewport: viewport)
+check("B fit group width inside",
+      fitGroup.offset.width >= 0
+      && fitGroup.offset.width + 520 * CGFloat(fitGroup.scale)
+          <= viewport.width + 1)
+let hugeRects = [CGRect(x: 0, y: 0, width: 210, height: 250),
+                 CGRect(x: 20000, y: 20000, width: 210, height: 250)]
+let fitHuge = CanvasMath.fitTransform(rects: hugeRects, viewport: viewport)
+check("B fit huge anchors top-left visible",
+      CanvasMath.anyRectVisible(rects: hugeRects, offset: fitHuge.offset,
+                                scale: fitHuge.scale, viewport: viewport)
+      && fitHuge.offset.width >= 0 && fitHuge.offset.height >= 0)
+
+// B2. Zoom anchor: world point under an off-center anchor stays put;
+// non-finite magnification/scale cannot poison the camera.
+let zoomAnchor = CGPoint(x: 80, y: 120)
+let zoomed = CanvasMath.zoomedCamera(
+    startScale: 0.5, startOffset: CGSize(width: 10, height: 20),
+    magnification: 2, viewport: viewport, anchor: zoomAnchor)
+let worldBefore = CGPoint(x: (zoomAnchor.x - 10) / 0.5,
+                          y: (zoomAnchor.y - 20) / 0.5)
+let worldAfter = CGPoint(
+    x: (zoomAnchor.x - zoomed.offset.width) / CGFloat(zoomed.scale),
+    y: (zoomAnchor.y - zoomed.offset.height) / CGFloat(zoomed.scale))
+check("B zoom anchor fixed",
+      approx(Double(worldBefore.x), Double(worldAfter.x), 0.01)
+      && approx(Double(worldBefore.y), Double(worldAfter.y), 0.01))
+let zoomNaN = CanvasMath.zoomedCamera(
+    startScale: .nan, startOffset: .zero, magnification: .infinity,
+    viewport: viewport)
+check("B zoom non-finite safe",
+      zoomNaN.scale.isFinite && zoomNaN.offset.width.isFinite)
+
+// B3. Free spawn: no overlap with existing rects, center kept when free.
+let spawnExisting = [CGRect(x: 0, y: 0, width: 210, height: 250)]
+let spawn = CanvasMath.freeSpawnPosition(
+    center: CGPoint(x: 105, y: 125),
+    size: CGSize(width: 210, height: 250), existing: spawnExisting)
+let spawnRect = CGRect(x: spawn.x - 105, y: spawn.y - 125,
+                       width: 210, height: 250)
+check("B spawn avoids overlap", !spawnRect.intersects(spawnExisting[0]))
+check("B spawn free center kept",
+      CanvasMath.freeSpawnPosition(center: CGPoint(x: 900, y: 900),
+                                   size: CGSize(width: 210, height: 250),
+                                   existing: spawnExisting)
+          == CGPoint(x: 900, y: 900))
+
+// B4. @主体 longest-prefix match: "@少年走来" resolves to the 少年 card
+// (Chinese has no word boundary), unknown refs are reported, and the
+// injection carries the card version.
+let boyCard = SubjectCard(name: "少年", kind: "角色", desc: "短发",
+                          version: 3, locked: true)
+let injectCJK = SubjectRef.inject(prompt: "@少年走来，抬头看天",
+                                  subjects: [boyCard])
+check("B inject CJK prefix match",
+      injectCJK.prompt.contains("少年（角色·v3）：短发"))
+check("B unresolved names reported",
+      SubjectRef.unresolvedNames(in: "@少年 和 @路人甲",
+                                 subjects: [boyCard]) == ["路人甲"])
+check("B unique subject name",
+      SubjectRef.uniqueName(base: "新主体",
+                            existing: ["新主体", "新主体2"]) == "新主体3"
+      && SubjectRef.uniqueName(base: "阿明", existing: ["新主体"]) == "阿明")
+
+// B5. Batch summary: cancelled counts toward settled/total, duplicate
+// ids are counted once, nextRunnable never returns a node twice.
+let dupID = UUID()
+let batchMixed = [
+    BatchItem(id: dupID, status: "done"),
+    BatchItem(id: dupID, status: "done"),
+    BatchItem(id: UUID(), status: "failed"),
+    BatchItem(id: UUID(), status: "cancelled"),
+    BatchItem(id: UUID(), status: "queued"),
+]
+let summaryB = BatchLogic.summary(projectID: nil, items: batchMixed)
+check("B batch counts add up",
+      summaryB.total == 4 && summaryB.done == 1 && summaryB.failed == 1
+      && summaryB.cancelled == 1 && summaryB.queued == 1
+      && summaryB.settled == 3)
+check("B batch nextRunnable deduped",
+      BatchLogic.nextRunnable(
+          items: [BatchItem(id: dupID, status: "queued"),
+                  BatchItem(id: dupID, status: "queued")],
+          runningCount: 0) == [dupID])
+
+// B6. Shot per-kind status + generatability mirror prepareShotNode.
+check("B shot kind status from node",
+      ShotOps.kindStatus(linked: true, nodeStatus: "done",
+                         legacy: "failed") == "done"
+      && ShotOps.kindStatus(linked: false, nodeStatus: nil,
+                            legacy: "done") == "idle")
+check("B shot canGenerate fallback",
+      ShotOps.canGenerate(Shot(visual: "街道"), kind: "image")
+      && !ShotOps.canGenerate(Shot(), kind: "video"))
+
+// B7. Group descendants are transitive (nested group members move too).
+let outerG = UUID(), innerG = UUID(), memberA = UUID(), memberB = UUID()
+let descendants = GroupLogic.descendantIDs(
+    of: outerG,
+    nodes: [(outerG, nil), (innerG, outerG),
+            (memberA, innerG), (memberB, outerG), (UUID(), nil)])
+check("B group descendants transitive",
+      descendants == Set([innerG, memberA, memberB]))
+
+// B8. Duplicate keeps group + result but not a running state; variant
+// bumps the seed and carries no result.
+var srcNode = CanvasNode(kind: .image, title: "首帧", prompt: "p",
+                         x: 0, y: 0, status: .running, progress: 40,
+                         resultURL: "https://example.com/a.png",
+                         seed: 7)
+srcNode.groupID = outerG
+let dupNode = NodeOps.duplicate(srcNode)
+check("B duplicate keeps group, idles running copy",
+      dupNode.id != srcNode.id && dupNode.groupID == outerG
+      && dupNode.status == .idle && dupNode.progress == 0
+      && dupNode.resultURL == srcNode.resultURL)
+let variantNode = NodeOps.variant(srcNode)
+check("B variant seed+1 no result",
+      variantNode.seed == 8 && variantNode.resultURL == nil
+      && variantNode.status == .idle)
+
+// ===== Parity audit domain C (merged 2.1.0) =====
+// Domain C audit tests — merge into Tests/main.swift (uses its
+// check/approx helpers). Only Channels.swift + MediaMath.swift +
+// Models.swift types, matching the CI self-test compile list.
+
+// Pricing honesty: a price row for a DIFFERENT model must not price
+// the current model; a model-less per-kind row still may.
+var mismatchChannel = ModelChannel(
+    name: "错配渠道", baseURL: "https://example.com/v1",
+    imageModel: "img-new", videoModel: "vid-1", audioModel: "tts-1")
+mismatchChannel.prices = [
+    ModelPrice(model: "img-old", kind: "image", unitPrice: 9),
+]
+let mismatch = Pricing.estimate(images: 1, videos: 0, avgSeconds: 6,
+                                channel: mismatchChannel)
+check("pricing other-model row not quoted",
+      mismatch.amount == nil && mismatch.unknown.count == 1
+      && mismatch.unknown[0].contains("img-new"))
+mismatchChannel.prices = [
+    ModelPrice(model: "", kind: "image", unitPrice: 2),
+    ModelPrice(model: "tts-1", kind: "audio", unitPrice: 0.1,
+               per: "second"),
+]
+let audioPriced = Pricing.estimate(images: 1, videos: 0, avgSeconds: 6,
+                                   audioSeconds: 10,
+                                   channel: mismatchChannel)
+check("pricing model-less row + audio per-second",
+      audioPriced.amount != nil
+      && approx(audioPriced.amount!, 2 + 1.0)
+      && audioPriced.unknown.isEmpty)
+check("pricing audio node line priced",
+      Pricing.nodeLine(kind: "audio", count: 1, seconds: 10,
+                       channel: mismatchChannel).contains("¥1.00"))
+
+// Poll classification: terminal spellings + progress shapes.
+check("poll classify success/failure/pending",
+      PollLogic.classify(status: "completed") == "success"
+      && PollLogic.classify(status: "canceled") == "failure"
+      && PollLogic.classify(status: "expired") == "failure"
+      && PollLogic.classify(status: "processing") == "pending"
+      && PollLogic.classify(status: "in_progress") == "pending"
+      && PollLogic.classify(status: "") == "pending")
+check("poll progress percent shapes",
+      PollLogic.progressPercent(number: 40, text: nil) == 40
+      && PollLogic.progressPercent(number: 0.4, text: nil) == 40
+      && PollLogic.progressPercent(number: 1, text: nil) == 1
+      && PollLogic.progressPercent(number: nil, text: "45%") == 45
+      && PollLogic.progressPercent(number: nil, text: nil) == 0)
+check("poll uncertain marker",
+      PollLogic.isUncertain(
+          errorMessage: "任务可能已提交并可能已计费")
+      && !PollLogic.isUncertain(errorMessage: "生成失败")
+      && !PollLogic.isUncertain(errorMessage: nil))
+
+// Seed sanitize.
+check("seed sanitize range",
+      ParamCompat.sanitizeSeed(nil) == nil
+      && ParamCompat.sanitizeSeed(-5) == 0
+      && ParamCompat.sanitizeSeed(42) == 42
+      && ParamCompat.sanitizeSeed(Int.max) == 2_147_483_000)
+
+// Chat shaping: merge same-role, drop empty + leading assistant.
+let shaped = ChatShaping.normalizeTurns([
+    ["role": "assistant", "content": "旧回复"],
+    ["role": "user", "content": "问题"],
+    ["role": "user", "content": "【工具执行结果】ok"],
+    ["role": "assistant", "content": "  "],
+    ["role": "assistant", "content": "回答"],
+])
+check("chat shaping alternates from user",
+      shaped.count == 2
+      && shaped[0]["role"] == "user"
+      && (shaped[0]["content"] ?? "").contains("工具执行结果")
+      && shaped[1] == ["role": "assistant", "content": "回答"])
+check("chat shaping empty history fallback",
+      ChatShaping.normalizeTurns([]).first?["role"] == "user")
+
+// Image mime sniffing.
+check("image mime sniff",
+      ImageMime.sniff(Data([0x89, 0x50, 0x4E, 0x47, 0, 0, 0, 0])).ext
+          == "png"
+      && ImageMime.sniff(Data([0xFF, 0xD8, 0xFF, 0xE0])).mime
+          == "image/jpeg"
+      && ImageMime.dataURL(Data([0x89, 0x50, 0x4E, 0x47]))
+          .hasPrefix("data:image/png;base64,"))
+
+// Model list dedupe.
+check("model dedupe preserves order",
+      ChannelLogic.dedupeModels(["a", " b ", "a", "", "c"])
+          == ["a", "b", "c"])
+
+// Panorama seam: 后 (yaw 180) wraps into two segments whose total
+// width is a quarter of the equirect width, centred on the seam.
+let panoSize = CGSize(width: 3600, height: 1800)
+let backSegments = MediaMath.panoramaSegments(
+    size: panoSize, yaw: 180, pitch: 0, fov: 90)
+check("panorama back wraps seam",
+      backSegments.count == 2
+      && approx(Double(backSegments.reduce(0) { $0 + $1.width }), 900)
+      && backSegments[0].maxX == 3600 && backSegments[1].minX == 0)
+let frontSegments = MediaMath.panoramaSegments(
+    size: panoSize, yaw: 0, pitch: 0, fov: 90)
+check("panorama front single centred segment",
+      frontSegments.count == 1
+      && approx(Double(frontSegments[0].midX), 1800))
+let directionSegments = MediaMath.panoramaDirectionSegments(size: panoSize)
+check("panorama directions labelled + widths",
+      directionSegments.map { $0.label } == ["前", "右", "后", "左"]
+      && directionSegments.allSatisfy {
+          approx(Double($0.segments.reduce(0) { $0 + $1.width }), 900)
+      })
+
+// Asset deletion: history / primary promotion / local orphan.
+var assetNode = CanvasNode(kind: .image, title: "图", x: 0, y: 0,
+                           status: .done, resultURL: "https://e/a.jpg",
+                           resultURLs: ["https://e/b.jpg"],
+                           historyURLs: ["https://e/old1.jpg",
+                                         "https://e/old2.jpg"],
+                           localResultFile: "local-1.jpg")
+let delHistory = AssetLogic.deletingResult(from: assetNode,
+                                           resultKey: "history-0")
+check("asset delete history entry",
+      delHistory.removed
+      && delHistory.node.historyURLs == ["https://e/old2.jpg"]
+      && delHistory.node.resultURL == "https://e/a.jpg")
+let delPrimary = AssetLogic.deletingResult(from: assetNode,
+                                           resultKey: "0")
+check("asset delete primary promotes extra",
+      delPrimary.removed
+      && delPrimary.node.resultURL == "https://e/b.jpg"
+      && delPrimary.node.resultURLs.isEmpty)
+let delLocal = AssetLogic.deletingResult(from: assetNode,
+                                         resultKey: "local")
+check("asset delete local reports orphan file",
+      delLocal.removed && delLocal.orphanFile == "local-1.jpg"
+      && delLocal.node.localResultFile == nil)
+let delMissing = AssetLogic.deletingResult(from: assetNode,
+                                           resultKey: "history-9")
+check("asset delete missing is no-op",
+      !delMissing.removed && delMissing.node == assetNode)
+var bareNode = CanvasNode(kind: .video, title: "片", x: 0, y: 0,
+                          status: .done, resultURL: "https://e/v.mp4")
+let delBare = AssetLogic.deletingResult(from: bareNode, resultKey: "0")
+check("asset delete last result resets status",
+      delBare.removed && delBare.node.status == .idle
+      && delBare.node.resultURL == nil)
+let refProject = Project(name: "p", nodes: [assetNode])
+check("asset file still referenced check",
+      AssetLogic.fileStillReferenced("local-1.jpg",
+                                     projects: [refProject])
+      && !AssetLogic.fileStillReferenced("nope.jpg",
+                                         projects: [refProject]))
+
+// ===== Parity audit domain D (merged 2.1.0) =====
+// Domain D regression snippets — paste into the pure-logic self-test
+// compile list from scripts/build-unsigned.sh (Models/Timeline/
+// ProjectPackage/Director/Backend + check()). Not standalone.
+// All names carry a d_ prefix to avoid colliding with Tests/main.swift.
+
+// --- Timeline sanitize: huge/duplicate values fail soft ---
+var d_doc = TimelineDoc.default
+d_doc.tracks[0].clips = [
+    TimelineClip(trackID: d_doc.tracks[0].id, title: "huge",
+                 start: 1e12, duration: 1e12, trimStart: -5,
+                 speed: 99, volume: 9, fadeIn: 100, fadeOut: 100),
+    TimelineClip(trackID: d_doc.tracks[0].id, title: "dup",
+                 start: 0, duration: 2),
+]
+d_doc.tracks[0].clips[1].id = d_doc.tracks[0].clips[0].id
+let d_clean = TimelineOps.sanitized(d_doc)
+check(d_clean.tracks[0].clips.allSatisfy {
+    $0.start <= TimelineOps.maxTimelineSeconds
+        && $0.duration <= TimelineOps.maxTimelineSeconds
+        && $0.speed <= 4 && $0.volume <= 1.5
+        && $0.fadeIn + $0.fadeOut <= $0.duration + 0.001
+}, "D: sanitized caps start/duration/speed/volume/fades")
+check(Set(d_clean.tracks[0].clips.map { $0.id }).count == 2,
+      "D: sanitized reassigns duplicate clip ids")
+
+// --- Duplicate ripple-inserts, never overlaps the next clip ---
+var d_dup = TimelineDoc.default
+let d_vid = d_dup.tracks[0].id
+d_dup.tracks[0].clips = [
+    TimelineClip(trackID: d_vid, title: "a", start: 0, duration: 2),
+    TimelineClip(trackID: d_vid, title: "b", start: 2, duration: 2),
+]
+d_dup = TimelineOps.duplicateClip(d_dup,
+                                  clipID: d_dup.tracks[0].clips[0].id)
+check(d_dup.tracks[0].sortedClips.map { $0.start } == [0, 2, 4],
+      "D: duplicate ripple-inserts and shifts later clips")
+check(!TimelineOps.validate(d_dup).contains { $0.contains("重叠") },
+      "D: duplicate leaves no overlap")
+
+// --- Ripple delete floor: later clips never pulled into previous ---
+var d_rip = TimelineDoc.default
+let d_rid = d_rip.tracks[0].id
+d_rip.tracks[0].clips = [
+    TimelineClip(trackID: d_rid, title: "a", start: 0, duration: 10),
+    TimelineClip(trackID: d_rid, title: "gap", start: 10, duration: 1),
+    TimelineClip(trackID: d_rid, title: "b", start: 11, duration: 2),
+]
+d_rip = TimelineOps.rippleDelete(
+    d_rip, clipID: d_rip.tracks[0].clips[1].id)
+check(d_rip.tracks[0].sortedClips.last?.start == 11,
+      "D: ripple delete floor keeps clip out of previous")
+
+// --- setSpeed clamps fades to new duration ---
+var d_spd = TimelineDoc.default
+d_spd.tracks[0].clips = [TimelineClip(
+    trackID: d_spd.tracks[0].id, title: "s", start: 0, duration: 4,
+    fadeIn: 2, fadeOut: 2)]
+d_spd = TimelineOps.setSpeed(d_spd,
+                             clipID: d_spd.tracks[0].clips[0].id,
+                             speed: 4)
+let d_spdClip = d_spd.tracks[0].clips[0]
+check(d_spdClip.fadeIn + d_spdClip.fadeOut
+        <= d_spdClip.duration + 0.001,
+      "D: setSpeed clamps fades")
+
+// --- Muted subtitle track: excluded everywhere, kind preserved ---
+var d_mute = TimelineDoc.default
+let d_subIdx = d_mute.tracks.firstIndex { $0.kind == .subtitle }!
+d_mute.tracks[d_subIdx].muted = true
+d_mute.tracks[d_subIdx].clips = [TimelineClip(
+    trackID: d_mute.tracks[d_subIdx].id, title: "字幕", start: 0,
+    duration: 2, text: "听不见")]
+check(TimelineOps.subtitleClips(d_mute).isEmpty
+        && TimelineOps.burnInClips(d_mute).isEmpty
+        && TimelineOps.exportSRT(d_mute).isEmpty,
+      "D: muted subtitle excluded from SRT/burn-in")
+d_mute.tracks[d_subIdx].muted = false
+check(TimelineOps.burnInClipsWithKind(d_mute).first?.kind == .subtitle,
+      "D: burn-in kind comes from track, not title")
+
+// --- SRT cue hygiene + overlap resolution ---
+var d_srt = TimelineDoc.default
+let d_sid = d_srt.tracks[d_subIdx].id
+d_srt.tracks[d_subIdx].clips = [
+    TimelineClip(trackID: d_sid, title: "1", start: 0, duration: 5,
+                 text: "第一行\n\n第二行 --> 箭头"),
+    TimelineClip(trackID: d_sid, title: "2", start: 2, duration: 2,
+                 text: "重叠"),
+]
+let d_srtText = TimelineOps.exportSRT(d_srt)
+check(d_srtText.contains("00:00:00,000 --> 00:00:02,000")
+        && !d_srtText.contains("第二行 --> "),
+      "D: SRT overlap trimmed, cue arrow escaped")
+
+// --- VTT parse: header/NOTE/settings tolerated, bad time rejected ---
+let d_vtt = """
+WEBVTT
+
+NOTE this is a comment
+
+00:00:01.000 --> 00:00:03.000 align:start
+你好
+
+00:99:00.000 --> 00:99:02.000
+坏时间
+"""
+let d_parsed = TimelineOps.parseSRT(d_vtt)
+check(d_parsed.count == 1 && d_parsed[0].text == "你好",
+      "D: VTT parse skips NOTE/settings, rejects 99 minutes")
+
+// --- FCPXML structure ---
+var d_fc = TimelineDoc.default
+d_fc.tracks[0].clips = [TimelineClip(
+    trackID: d_fc.tracks[0].id, title: "v", start: 2, duration: 3,
+    sourceFile: "clip.mov")]
+d_fc.tracks[1].clips = [TimelineClip(
+    trackID: d_fc.tracks[1].id, title: "a", start: 2.5, duration: 1,
+    sourceFile: "voice.m4a", volume: 0.5)]
+d_fc.tracks[d_subIdx].clips = [TimelineClip(
+    trackID: d_fc.tracks[d_subIdx].id, title: "字幕", start: 2,
+    duration: 2, text: "台词")]
+let d_xml = TimelineOps.exportFCPXML(d_fc)
+check(d_xml.contains("<gap ") && d_xml.contains("lane=\"-")
+        && d_xml.contains("media/clip.mov")
+        && d_xml.contains("text-style-def")
+        && d_xml.contains("adjust-volume")
+        && !d_xml.contains("/Documents/refs/"),
+      "D: FCPXML gap/connected audio/title/relative media")
+
+// --- Rough cut keeps images alongside video, project aspect ---
+var d_proj = Project(name: "D", aspectRatio: "16:9")
+d_proj.nodes = [
+    CanvasNode(kind: .video, title: "v", x: 0, y: 0),
+    CanvasNode(kind: .image, title: "i", x: 300, y: 0),
+]
+d_proj.nodes[0].resultURL = "https://example.com/v.mp4"
+d_proj.nodes[1].resultURL = "https://example.com/i.png"
+let d_cut = TimelineFactory.roughCut(project: d_proj)
+check(d_cut.aspectRatio == "16:9" && d_cut.clipCount == 2,
+      "D: rough cut keeps video+image, uses project aspect")
+
+// --- Exact 镜头N audio match (镜头1 must not match 镜头10) ---
+var d_audioProj = Project(name: "D2")
+var d_a10 = CanvasNode(kind: .audio, title: "镜头10 配音", x: 0, y: 0)
+d_a10.audioFile = "a10.m4a"
+d_audioProj.nodes = [d_a10]
+check(TimelineFactory.audioNode(for: Shot(no: 1), in: d_audioProj) == nil
+        && TimelineFactory.audioNode(for: Shot(no: 10), in: d_audioProj) != nil,
+      "D: audioNode exact shot-number match")
+
+// --- subtitlesFromDialogue: no dialogue keeps existing subtitles ---
+var d_keep = TimelineDoc.default
+d_keep.tracks[d_subIdx].clips = [TimelineClip(
+    trackID: d_keep.tracks[d_subIdx].id, title: "旧", start: 0,
+    duration: 2, text: "旧字幕")]
+let d_noDialogue = TimelineFactory.subtitlesFromDialogue(
+    project: Project(name: "空"), doc: d_keep)
+check(TimelineOps.subtitleClips(d_noDialogue).count == 1,
+      "D: no dialogue does not wipe subtitles")
+
+// --- Project sanitize: dedupe + dangling refs dropped ---
+var d_dirty = Project(name: "  ")
+let d_n1 = CanvasNode(kind: .image, title: "n1", x: 0, y: 0)
+var d_n2 = CanvasNode(kind: .image, title: "n2", x: 0, y: 0)
+d_n2.id = d_n1.id
+d_dirty.nodes = [d_n1, d_n2]
+d_dirty.connections = [
+    Connection(from: d_n1.id, to: UUID()),
+    Connection(from: d_n1.id, to: d_n1.id),
+]
+let d_sane = d_dirty.sanitizedForPersistence()
+check(d_sane.name == "未命名项目"
+        && Set(d_sane.nodes.map { $0.id }).count == 2
+        && d_sane.connections.isEmpty,
+      "D: project sanitize dedupes, drops dangling/self links")
+
+// --- Old JSON (no timeline field) still decodes ---
+let d_oldJSON = #"{"id":"\#(UUID().uuidString)","name":"旧项目","nodes":[],"connections":[]}"#
+let d_old = try? JSONDecoder().decode(
+    Project.self, from: Data(d_oldJSON.utf8))
+check(d_old != nil && d_old?.timeline.tracks.isEmpty == false,
+      "D: legacy project JSON decodes with default timeline")
+
+// --- Package validation ---
+let d_future = Data(
+    #"{"format":"beeftv-mobile-project","version":99,"project":{}}"#.utf8)
+check((try? ProjectPackage.importProject(data: d_future)) == nil,
+      "D: future package version rejected")
+let d_noProject = Data(
+    #"{"format":"beeftv-mobile-project","version":1}"#.utf8)
+check((try? ProjectPackage.importProject(data: d_noProject)) == nil,
+      "D: package without project rejected")
+
+// --- Desktop timeline round-trip ---
+var d_rt = Project(name: "往返")
+var d_node = CanvasNode(kind: .video, title: "镜头1", x: 0, y: 0)
+d_node.resultURL = "https://example.com/a.mp4"
+d_rt.nodes = [d_node]
+d_rt.timeline.tracks[0].clips = [TimelineClip(
+    trackID: d_rt.timeline.tracks[0].id, nodeID: d_node.id,
+    title: "镜头1", start: 1.5, duration: 3, speed: 1.5,
+    sourceURL: "https://example.com/a.mp4",
+    transition: "crossfade")]
+let d_desktopData = try? ProjectPackage.exportDesktopJSON(project: d_rt)
+let d_back = d_desktopData.flatMap {
+    try? ProjectPackage.importProject(data: $0)
+}
+let d_backClip = d_back?.project.timeline.tracks
+    .first { $0.kind == .video }?.clips.first
+check(d_backClip?.start == 1.5 && d_backClip?.duration == 3
+        && d_backClip?.transition == "crossfade"
+        && d_backClip?.nodeID != nil,
+      "D: desktop timeline export/import round-trip")
+
+// --- Backend config / subtitle factory / sync dirty ---
+check(BackendConfig(baseURL: "beeftv.example.com").isConfigured
+        && !BackendConfig(baseURL: "ftp://x").isConfigured,
+      "D: backend bare host ok, bad scheme not configured")
+let d_emptyApply = SubtitleFactory.applying(
+    segments: [], to: d_keep, offset: -10)
+check(TimelineOps.subtitleClips(d_emptyApply).count == 1,
+      "D: empty transcription keeps existing subtitles")
+let d_stamp = Date()
+check(SyncLogic.isDirty(
+        updatedAt: d_stamp.addingTimeInterval(0.5),
+        lastSyncedAt: d_stamp),
+      "D: edit 0.5s after sync still counts dirty")
+
+// --- Director tolerant decode / template / aspect prompt ---
+let d_sceneJSON = Data(#"{"characters":[{"name":"甲"}],"props":[]}"#.utf8)
+let d_scene = try? JSONDecoder().decode(
+    DirectorScene.self, from: d_sceneJSON)
+check(d_scene?.characters.count == 1,
+      "D: director scene tolerates missing fields")
+let d_templateKeep = DirectorOps.applyingTemplate(
+    DirectorScene(), template: "不存在的模板")
+check(d_templateKeep.props.count == DirectorScene().props.count,
+      "D: invalid director template keeps scene")
+let d_cam = DirectorCamera(name: "机位1")
+check(DirectorExport.firstFramePrompt(
+        scene: DirectorScene(), camera: d_cam, aspectRatio: "16:9")
+        .contains("横版"),
+      "D: first-frame prompt follows aspect")
+
+// ===== Integration (2.1.0 shared-file fixes) =====
+
+// I1. Old node JSON (no locked/gen* keys) decodes with defaults.
+let iOldNodeJSON = #"{"kind":"image","title":"旧图","x":10,"y":20}"#
+let iOldNode = try! JSONDecoder().decode(
+    CanvasNode.self, from: Data(iOldNodeJSON.utf8))
+check("I old node locked/gen defaults",
+      !iOldNode.locked && iOldNode.genModel == nil
+      && iOldNode.genChannel == nil && iOldNode.genTaskID == nil
+      && iOldNode.genAt == nil && iOldNode.genSourceText == nil
+      && !iOldNode.canResumeGeneration)
+
+// I2. Locked + provenance round-trip; resume predicate; source text.
+var iNode = CanvasNode(kind: .video, title: "镜头1 视频",
+                       prompt: "推近", x: 0, y: 0, status: .running,
+                       locked: true, genModel: "muse-video-2.0",
+                       genChannel: "我的反代", genTaskID: "task-42",
+                       genAt: Date(timeIntervalSince1970: 1_700_000_000))
+let iEnc = JSONEncoder(); iEnc.dateEncodingStrategy = .iso8601
+let iDec = JSONDecoder(); iDec.dateDecodingStrategy = .iso8601
+let iBack = try! iDec.decode(CanvasNode.self,
+                             from: try! iEnc.encode(iNode))
+check("I locked/gen roundtrip",
+      iBack.locked && iBack.genModel == "muse-video-2.0"
+      && iBack.genChannel == "我的反代"
+      && iBack.genTaskID == "task-42" && iBack.genAt != nil)
+check("I canResume running+task", iBack.canResumeGeneration)
+iNode.status = .done
+check("I no resume when done", !iNode.canResumeGeneration)
+iNode.status = .running; iNode.genTaskID = nil
+check("I no resume without task", !iNode.canResumeGeneration)
+check("I genSourceText real source",
+      iBack.genSourceText?.contains("muse-video-2.0") == true
+      && iBack.genSourceText?.contains("task-42") == true)
+
+// I3. Duplicate unlocks + drops task; variant drops provenance.
+let iDup = NodeOps.duplicate(iBack)
+check("I duplicate unlocked no task",
+      !iDup.locked && iDup.genTaskID == nil
+      && iDup.genModel == "muse-video-2.0")
+let iVar = NodeOps.variant(iBack)
+check("I variant no provenance",
+      !iVar.locked && iVar.genModel == nil
+      && iVar.genChannel == nil && iVar.genTaskID == nil
+      && iVar.genAt == nil)
+
+// I4. Audio pricing: per-second row priced, missing row unpriced.
+var iChannel = ModelChannel(name: "报价渠道", baseURL: "https://x/v1",
+                            textModel: "t", imageModel: "img",
+                            videoModel: "vid", audioModel: "tts")
+iChannel.prices = [ModelPrice(model: "tts", kind: "audio",
+                              unitPrice: 0.5, currency: "CNY",
+                              per: "second")]
+let iPriced = Pricing.estimate(images: 0, videos: 0, avgSeconds: 6,
+                               audioSeconds: 20, channel: iChannel)
+check("I audio per-second priced",
+      iPriced.amount != nil && approx(iPriced.amount!, 10)
+      && iPriced.unknown.isEmpty)
+var iNoPrice = iChannel; iNoPrice.prices = []
+let iUnpriced = Pricing.estimate(images: 0, videos: 0, avgSeconds: 6,
+                                 audioSeconds: 20, channel: iNoPrice)
+check("I audio unpriced listed not zero",
+      iUnpriced.amount == nil
+      && iUnpriced.unknown.contains { $0.contains("音频") })
+check("I pricing summary carries audio",
+      Pricing.summary(images: 0, videos: 0, avgSeconds: 6,
+                      audioSeconds: 20, channel: iChannel)
+          .contains("tts"))
+
+// I5. Agent path: locked subject card blocks update_node sync and
+// survives delete_node of its subject node.
+var iCard = SubjectCard(name: "少年", kind: "角色", desc: "定稿设定",
+                        version: 2, locked: true)
+var iSubjectNode = CanvasNode(kind: .subject, title: "少年",
+                              prompt: "定稿设定", x: 0, y: 0)
+iSubjectNode.subjectID = iCard.id
+var iProj = Project(name: "锁定片", nodes: [iSubjectNode],
+                    subjects: [iCard])
+var iWS = AgentWorkspace(projects: [iProj],
+                         currentProjectID: iProj.id)
+let iBlocked = iWS.execute(toolCall(
+    "update_node", #"{"node":"少年","prompt":"改掉设定"}"#))
+check("I agent locked subject update blocked",
+      !iBlocked.ok
+      && iWS.projects[0].subjects[0].desc == "定稿设定")
+let iDeleted = iWS.execute(toolCall(
+    "delete_node", #"{"node":"少年"}"#))
+check("I agent delete keeps locked card",
+      iDeleted.ok && iWS.projects[0].nodes.isEmpty
+      && iWS.projects[0].subjects.count == 1
+      && iWS.projects[0].subjects[0].locked)
+_ = iCard; _ = iProj
+
 if failures > 0 {
     print("SELF-TESTS FAILED: \(failures)")
     exit(1)

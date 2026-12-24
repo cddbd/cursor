@@ -170,8 +170,46 @@ enum MediaMath {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
+    /// Source segments for one viewing direction. Unlike
+    /// panoramaRect (single clamped rect), a window crossing the
+    /// ±180 seam returns two segments — right edge first, then the
+    /// wrapped left edge — so yaw 180 is really centred on the
+    /// seam instead of clamped to ~135. Stitch horizontally.
+    static func panoramaSegments(size: CGSize, yaw: Double,
+                                 pitch: Double, fov: Double = 75)
+        -> [CGRect] {
+        guard size.width > 0, size.height > 0 else { return [] }
+        let w = size.width * CGFloat(clampFOV(fov) / 360)
+        let h = min(size.height, w * 0.75)
+        let centerX = size.width * CGFloat((clampYaw(yaw) + 180) / 360)
+        let centerY = size.height * CGFloat((90 - clampPitch(pitch)) / 180)
+        let y = min(max(centerY - h / 2, 0), size.height - h)
+        var x = centerX - w / 2
+        if x < 0 { x += size.width }
+        if x + w <= size.width {
+            return [CGRect(x: x, y: y, width: w, height: h)]
+        }
+        let firstWidth = size.width - x
+        return [
+            CGRect(x: x, y: y, width: firstWidth, height: h),
+            CGRect(x: 0, y: y, width: w - firstWidth, height: h),
+        ]
+    }
+
     /// Four-direction export windows （前/右/后/左）, quarter-width
-    /// slices centered at yaw 0/90/180/-90, clamped inside.
+    /// slices centered at yaw 0/90/180/-90. 后 crosses the seam and
+    /// therefore has two segments.
+    static func panoramaDirectionSegments(size: CGSize)
+        -> [(label: String, segments: [CGRect])] {
+        [("前", 0.0), ("右", 90.0), ("后", 180.0), ("左", -90.0)].map {
+            (label: $0.0,
+             segments: panoramaSegments(size: size, yaw: $0.1,
+                                        pitch: 0, fov: 90))
+        }
+    }
+
+    /// Legacy single-rect form (clamped, seam-inaccurate); kept for
+    /// callers that cannot stitch. Prefer panoramaSegments.
     static func panoramaDirectionRects(size: CGSize)
         -> [(label: String, rect: CGRect)] {
         [("前", 0.0), ("右", 90.0), ("后", 180.0), ("左", -90.0)].map {
@@ -788,5 +826,79 @@ enum DesktopMapping {
         return ImportedCanvas(
             title: str(dict, ["title", "name"]),
             nodes: nodes, connections: connections, subjects: subjects)
+    }
+}
+
+
+// MARK: - Asset result deletion (pure, shared by AssetsView)
+
+enum AssetLogic {
+    /// Remove one asset result from a node copy.
+    /// resultKey: "local" / "audio" / "history-<index>" / result index.
+    /// Returns the mutated node, whether anything was removed, and a
+    /// local filename the caller may delete from refs when no other
+    /// node/subject still references it.
+    static func deletingResult(from node: CanvasNode, resultKey: String)
+        -> (node: CanvasNode, removed: Bool, orphanFile: String?) {
+        var node = node
+        var removed = false
+        var orphan: String? = nil
+        if resultKey == "local" {
+            orphan = node.localResultFile
+            removed = node.localResultFile != nil
+            node.localResultFile = nil
+        } else if resultKey == "audio" {
+            orphan = node.audioFile
+            removed = node.audioFile != nil
+            node.audioFile = nil
+        } else if resultKey.hasPrefix("history-"),
+                  let index = Int(resultKey.dropFirst("history-".count)),
+                  node.historyURLs.indices.contains(index) {
+            node.historyURLs.remove(at: index)
+            removed = true
+        } else if let index = Int(resultKey) {
+            let urls = node.allResultURLs
+            if urls.indices.contains(index) {
+                let url = urls[index]
+                if node.resultURL == url {
+                    node.resultURL = node.resultURLs.first
+                    if !node.resultURLs.isEmpty {
+                        node.resultURLs.removeFirst()
+                    }
+                } else {
+                    node.resultURLs.removeAll { $0 == url }
+                }
+                removed = true
+            }
+        }
+        if removed, !node.hasResult {
+            // History may remain viewable in assets, but the node
+            // itself has no current result and must not claim 已完成.
+            node.status = .idle
+            node.progress = 0
+        }
+        return (node, removed, orphan)
+    }
+
+    /// True when `file` is still referenced by any node field or
+    /// subject card in the given projects (so it must not be
+    /// deleted from refs).
+    static func fileStillReferenced(_ file: String,
+                                    projects: [Project]) -> Bool {
+        for project in projects {
+            for node in project.nodes {
+                if node.localResultFile == file
+                    || node.audioFile == file
+                    || node.referenceFile == file
+                    || node.lastFrameFile == file {
+                    return true
+                }
+            }
+            for card in project.subjects
+            where card.refFiles.contains(file) {
+                return true
+            }
+        }
+        return false
     }
 }

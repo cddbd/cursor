@@ -72,6 +72,7 @@ struct MediaToolsView: View {
                     .padding(.bottom, pendingImage != nil
                              || !pendingMany.isEmpty ? 110 : 24)
                 }
+                .scrollDismissesKeyboard(.immediately)
                 if pendingImage != nil || !pendingMany.isEmpty {
                     applyBar
                 }
@@ -95,6 +96,10 @@ struct MediaToolsView: View {
                 ForEach(node?.kind == .video ? videoTools : imageTools,
                         id: \.id) { item in
                     Button {
+                        if tool != item.id,
+                           pendingImage != nil || !pendingMany.isEmpty {
+                            notice = "已放弃上一个工具未保存的处理结果"
+                        }
                         tool = item.id
                         pendingImage = nil
                         pendingMany = []
@@ -464,7 +469,8 @@ struct MediaToolsView: View {
     // MARK: Actions
 
     private func load() async {
-        await store.refreshBackendCapabilities()
+        // Backend probing must not block showing the media itself.
+        Task { await store.refreshBackendCapabilities() }
         guard let node else { loading = false; return }
         if node.kind == .video {
             tool = "frame"
@@ -499,10 +505,10 @@ struct MediaToolsView: View {
                                     nodeID: nodeID, file: file)
             sourceImage = pendingImage
             notice = "已替换节点结果（原结果在生成历史里）"
+            self.pendingImage = nil
         } else {
-            notice = "保存失败，存储空间可能不足"
+            notice = "保存失败，存储空间可能不足。处理结果还保留着，腾出空间再点一次"
         }
-        self.pendingImage = nil
         busy = false
     }
 
@@ -518,45 +524,56 @@ struct MediaToolsView: View {
                 prompt: node.prompt, file: file, near: node,
                 connectFrom: nodeID)
             notice = "已存为新节点（连在原节点后面）"
+            self.pendingImage = nil
         } else {
-            notice = "保存失败，存储空间可能不足"
+            notice = "保存失败，存储空间可能不足。处理结果还保留着，腾出空间再点一次"
         }
-        self.pendingImage = nil
         busy = false
     }
 
     private func applyMany() {
         guard let node, !pendingMany.isEmpty else { return }
         busy = true
-        var files: [String] = []
-        for image in pendingMany {
+        // Pair file with its title at save time: enumerating only
+        // the successes afterwards mislabels every tile after a
+        // failed save.
+        var saved: [(index: Int, file: String, title: String)] = []
+        for (index, image) in pendingMany.enumerated() {
             if let file = MediaProcessing.saveImage(
                 image, refsDir: store.refsDir, prefix: "tile") {
-                files.append(file)
+                saved.append((index, file,
+                              pendingManyTitles.indices.contains(index)
+                                ? pendingManyTitles[index]
+                                : "切分 \(index + 1)"))
             }
         }
-        let titles = pendingManyTitles
         let cols = max(1, pendingManyCols)
         let originX = node.x + 300
         let originY = node.y
         store.mutateProject(id: projectID) { project in
-            for (index, file) in files.enumerated() {
+            for entry in saved {
+                let index = entry.index
                 let tile = CanvasNode(
                     kind: .image,
-                    title: titles.indices.contains(index)
-                        ? titles[index] : "切分 \(index + 1)",
+                    title: entry.title,
                     prompt: node.prompt,
                     x: originX + Double(index % cols) * 250,
                     y: originY + Double(index / cols) * 290,
                     status: .done, progress: 100,
-                    localResultFile: file)
+                    localResultFile: entry.file)
                 project.nodes.append(tile)
                 project.connections.append(
                     Connection(from: nodeID, to: tile.id))
             }
         }
-        notice = "已生成 \(files.count) 个新节点（画布上网格排布）"
-        pendingMany = []
+        if saved.count == pendingMany.count {
+            notice = "已生成 \(saved.count) 个新节点（画布上网格排布）"
+            pendingMany = []
+        } else {
+            notice = "只保存成功 \(saved.count)/\(pendingMany.count) 个"
+                + "（存储空间可能不足），其余处理结果还保留着；"
+                + "注意再点一次会把已成功的也再存一份"
+        }
         busy = false
     }
 
@@ -976,6 +993,8 @@ struct CompareTool: View {
     @State private var otherLabel = ""
     @State private var fraction: CGFloat = 0.5
     @State private var loadingOther = false
+    @State private var otherError: String? = nil
+    @State private var loadToken = 0
 
     private var candidates: [(label: String, url: String)] {
         guard let node else { return [] }
@@ -1036,6 +1055,11 @@ struct CompareTool: View {
                 }
                 if loadingOther {
                     ProgressView().tint(Theme.accent)
+                } else if let otherError {
+                    Text(otherError).font(.subheadline)
+                        .foregroundColor(.red)
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .cornerRadius(12)
                 } else if let other {
                     GeometryReader { geo in
                         ZStack(alignment: .topLeading) {
@@ -1099,9 +1123,18 @@ struct CompareTool: View {
     }
 
     private func loadOther(label: String, url: String) async {
+        loadToken += 1
+        let token = loadToken
         loadingOther = true
+        otherError = nil
         otherLabel = label
-        other = await MediaProcessing.loadImage(urlString: url)
+        let loaded = await MediaProcessing.loadImage(urlString: url)
+        // A slower earlier tap must not overwrite the newer pick.
+        guard token == loadToken else { return }
+        other = loaded
+        if loaded == nil {
+            otherError = "「\(label)」加载失败，链接可能已过期"
+        }
         loadingOther = false
     }
 }
@@ -1118,9 +1151,10 @@ struct PanoramaTool: View {
 
     private var preview: UIImage? {
         let small = MediaProcessing.downscaled(image, maxSide: 1200)
-        let rect = MediaMath.panoramaRect(
-            size: small.size, yaw: yaw, pitch: pitch, fov: fov)
-        return MediaProcessing.crop(small, rect: rect)
+        return MediaProcessing.cropSegments(
+            small,
+            segments: MediaMath.panoramaSegments(
+                size: small.size, yaw: yaw, pitch: pitch, fov: fov))
     }
 
     var body: some View {
@@ -1152,13 +1186,13 @@ struct PanoramaTool: View {
                 .font(.caption).foregroundColor(Theme.muted)
             PrimaryButton(title: "四向导出（前/右/后/左）",
                           icon: "globe") {
-                let parts = MediaMath.panoramaDirectionRects(
+                let parts = MediaMath.panoramaDirectionSegments(
                     size: image.size)
                 var images: [UIImage] = []
                 var titles: [String] = []
                 for part in parts {
-                    if let cropped = MediaProcessing.crop(
-                        image, rect: part.rect) {
+                    if let cropped = MediaProcessing.cropSegments(
+                        image, segments: part.segments) {
                         images.append(cropped)
                         titles.append("全景 \(part.label)")
                     }
@@ -1196,7 +1230,7 @@ struct ReversePromptTool: View {
                 Text(result).font(.subheadline).foregroundColor(.white)
                     .padding(12).background(Theme.card).cornerRadius(12)
                 HStack(spacing: 10) {
-                    PrimaryButton(title: "填入节点提示词",
+                    PrimaryButton(title: "填入节点提示词（覆盖原提示词）",
                                   icon: "text.badge.plus") {
                         onFill(result)
                     }
@@ -1272,6 +1306,7 @@ struct InpaintTool: View {
                 Slider(value: $width, in: 8...80).tint(Theme.accent)
             }
             TextField("涂抹区域要变成什么（如：一把红伞）", text: $prompt)
+                .submitLabel(.done)
                 .padding(12).background(Theme.card).cornerRadius(12)
                 .foregroundColor(.white)
             Text("蒙版随图发给渠道的 images/edits 接口；渠道不支持蒙版时会报错或整图重绘，结果先预览再决定替换。")
@@ -1334,6 +1369,7 @@ struct CutoutTool: View {
     var onStage: (UIImage) -> Void
     @State private var tolerance: Double = 0.35
     @State private var preview: UIImage? = nil
+    @State private var cutoutError: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1343,8 +1379,26 @@ struct CutoutTool: View {
                     .scaledToFit()
             }
             .cornerRadius(12).clipped()
-            Text("智能抠图（Vision 前景蒙版）需要 iOS 17，本机系统暂不支持。下面是纯色背景去除：按四角颜色抠掉接近的背景，适合纯色/近纯色背景图，复杂背景效果有限。")
+            Text(MediaProcessing.smartCutoutAvailable
+                 ? "智能抠图用系统 Vision 前景蒙版（iOS 17+）。下面还有纯色背景去除：按四角颜色抠掉接近的背景，适合纯色/近纯色背景图。"
+                 : "智能抠图（Vision 前景蒙版）需要 iOS 17，本机系统暂不支持。下面是纯色背景去除：按四角颜色抠掉接近的背景，适合纯色/近纯色背景图，复杂背景效果有限。")
                 .font(.caption).foregroundColor(Theme.muted)
+            if MediaProcessing.smartCutoutAvailable {
+                PrimaryButton(title: "智能抠图（透明 PNG）",
+                              icon: "person.crop.rectangle.badge.xmark") {
+                    if let cut = MediaProcessing.smartCutout(image) {
+                        cutoutError = nil
+                        preview = cut
+                        onStage(cut)
+                    } else {
+                        cutoutError = "智能抠图没识别到前景主体，试试下面的纯色背景去除"
+                    }
+                }
+            }
+            if let cutoutError {
+                Text(cutoutError).font(.subheadline)
+                    .foregroundColor(.red)
+            }
             HStack {
                 Text("容差").font(.subheadline).foregroundColor(Theme.muted)
                 Slider(value: $tolerance, in: 0.05...0.9)
@@ -1495,8 +1549,12 @@ struct VideoFrameTool: View {
     private func extract(at seconds: Double, label: String) async {
         busy = true
         error = nil
+        // Extracting at exactly the duration has no frame.
+        let clamped = info.duration > 0
+            ? min(max(0, seconds), max(0, info.duration - 0.05))
+            : max(0, seconds)
         if let frame = await MediaProcessing.extractFrame(
-            asset: asset, at: seconds) {
+            asset: asset, at: clamped) {
             onStage(frame, label)
         } else {
             error = "抽帧失败：视频可能还没下载完整"
@@ -1546,8 +1604,11 @@ struct VideoTrimTool: View {
                 }
                 .tint(Theme.accent)
             }
-            Text("截取 \(String(format: "%.1f", max(0, end - start))) 秒，重新编码为 mp4 存为新视频节点。")
-                .font(.caption).foregroundColor(Theme.muted)
+            Text(info.duration > 0
+                 ? "截取 \(String(format: "%.1f", max(0, end - start))) 秒，重新编码为 mp4 存为新视频节点。"
+                 : "读不到这条视频的时长（链接可能已过期或还没下载完整），截取不可用。")
+                .font(.caption)
+                .foregroundColor(info.duration > 0 ? Theme.muted : .red)
             PrimaryButton(title: "截取片段", icon: "scissors") {
                 onTrim(start, end)
             }

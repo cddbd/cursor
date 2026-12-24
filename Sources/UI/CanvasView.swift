@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import PhotosUI
 import AVKit
 import UniformTypeIdentifiers
@@ -31,6 +32,12 @@ struct CanvasView: View {
     @State private var showSkills = false
     @State private var showReview = false
     @State private var templateSave: TemplateSaveRequest? = nil
+    @State private var pinchActive = false
+    @State private var pendingDeleteIDs: Set<UUID>? = nil
+    @State private var uncertainRetryNodeID: UUID? = nil
+    @State private var deletedSnapshot: (nodes: [CanvasNode],
+                                        connections: [Connection],
+                                        memberGroupIDs: [UUID: UUID])? = nil
 
     private struct TemplateSaveRequest: Identifiable {
         var id = UUID()
@@ -59,13 +66,112 @@ struct CanvasView: View {
             .map { $0.id })
     }
 
+    /// World rects of nodes the user can actually see (collapsed-group
+    /// members excluded, real sizes) — fit/visibility must use these,
+    /// not every node at card size.
+    private func visibleRects(_ project: Project) -> [CGRect] {
+        let hidden = hiddenIDs(project)
+        return project.nodes
+            .filter { !hidden.contains($0.id) }
+            .map { node in
+                let size = nodeSize(node)
+                return CGRect(x: node.x, y: node.y,
+                              width: Double(size.width),
+                              height: Double(size.height))
+            }
+    }
+
+    /// Selection must only count nodes that still exist.
+    private func pruneSelection() {
+        guard let project else { selectedIDs = []; return }
+        let existing = Set(project.nodes.map { $0.id })
+        selectedIDs.formIntersection(existing)
+        if let connectFromID, !existing.contains(connectFromID) {
+            self.connectFromID = nil
+        }
+    }
+
+    /// Delete with an undo snapshot (desktop has undo/redo; the phone
+    /// approximation is undo-delete, which covers the destructive
+    /// case without reverting generation results).
+    private func deleteWithUndo(ids: Set<UUID>) {
+        guard let project, !ids.isEmpty else { return }
+        let nodes = project.nodes.filter { ids.contains($0.id) }
+        guard !nodes.isEmpty else { return }
+        let conns = project.connections.filter {
+            ids.contains($0.from) || ids.contains($0.to)
+        }
+        // Surviving members of a deleted group get groupID cleared by
+        // deleteNodes; remember it so undo can put them back.
+        var memberGroupIDs: [UUID: UUID] = [:]
+        for node in project.nodes where !ids.contains(node.id) {
+            if let gid = node.groupID, ids.contains(gid) {
+                memberGroupIDs[node.id] = gid
+            }
+        }
+        deletedSnapshot = (nodes, conns, memberGroupIDs)
+        store.deleteNodes(projectID: projectID, ids: ids)
+        selectedIDs.subtract(ids)
+        if multiSelect && selectedIDs.isEmpty { multiSelect = false }
+        pruneSelection()
+    }
+
+    @ViewBuilder
+    private var undoDeleteBar: some View {
+        if let snapshot = deletedSnapshot {
+            HStack(spacing: 10) {
+                Image(systemName: "trash").foregroundColor(Theme.muted)
+                Text("已删除 \(snapshot.nodes.count) 个节点")
+                    .font(.subheadline).foregroundColor(.white)
+                Spacer()
+                Button("撤销") {
+                    store.mutateProject(id: projectID) { p in
+                        let existing = Set(p.nodes.map { $0.id })
+                        for node in snapshot.nodes
+                        where !existing.contains(node.id) {
+                            p.nodes.append(node)
+                        }
+                        let connIDs = Set(p.connections.map { $0.id })
+                        let nodeIDs = Set(p.nodes.map { $0.id })
+                        for conn in snapshot.connections
+                        where !connIDs.contains(conn.id)
+                            && nodeIDs.contains(conn.from)
+                            && nodeIDs.contains(conn.to) {
+                            p.connections.append(conn)
+                        }
+                        // Members whose group was deleted had groupID
+                        // cleared; restore it when the group is back.
+                        for (memberID, gid) in snapshot.memberGroupIDs {
+                            if let ni = p.nodes.firstIndex(
+                                where: { $0.id == memberID }),
+                               p.nodes.contains(where: { $0.id == gid }) {
+                                p.nodes[ni].groupID = gid
+                            }
+                        }
+                    }
+                    deletedSnapshot = nil
+                    canvasNotice = "已恢复删除的节点"
+                }
+                .font(.subheadline).fontWeight(.semibold)
+                .foregroundColor(Theme.accent)
+                Button { deletedSnapshot = nil } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .foregroundColor(Theme.muted)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 11)
+            .background(Theme.card).cornerRadius(14)
+            .overlay(RoundedRectangle(cornerRadius: 14)
+                .stroke(Theme.cardBorder, lineWidth: 1))
+        }
+    }
+
     var body: some View {
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
                     Theme.bg.ignoresSafeArea()
                         .contentShape(Rectangle())
                         .gesture(panGesture)
-                        .simultaneousGesture(zoomGesture)
                     grid(size: geo.size)
                     if let project {
                         let hidden = hiddenIDs(project)
@@ -103,19 +209,26 @@ struct CanvasView: View {
                         }
                         .frame(width: geo.size.width, height: geo.size.height)
                     }
-                    if connectFromID != nil {
+                    if let connectFromID {
                         HStack {
                             Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
-                            Text("点另一个节点完成连线").font(.subheadline)
+                            Text("从「\(project?.nodes.first(where: { $0.id == connectFromID })?.title ?? "节点")」连到…点目标节点完成，点自己取消")
+                                .font(.subheadline).lineLimit(2)
                             Spacer()
-                            Button("取消") { connectFromID = nil }
+                            Button("取消") { self.connectFromID = nil }
                         }
                         .padding(12).background(Theme.accent).foregroundColor(.white)
                         .cornerRadius(14).padding(14)
                     }
                 }
+                // Pinch must work wherever the fingers land — zoom was
+                // attached to the background only, so pinching over a
+                // node (most of the screen when zoomed in) did nothing.
+                // Pan/node-drag check pinchActive and stand down.
+                .simultaneousGesture(zoomGesture)
                 .overlay(alignment: .bottom) {
                     VStack(spacing: 10) {
+                        undoDeleteBar
                         workflowBar
                         batchBar
                         if multiSelect { multiSelectBar }
@@ -124,9 +237,7 @@ struct CanvasView: View {
                     .padding(.bottom, multiSelect ? 18 : 28)
                 }
                 .overlay(alignment: .bottomTrailing) {
-                    if let project, !project.nodes.isEmpty, !multiSelect,
-                       store.batchSummary?.isActive != true,
-                       store.workflowRun?.running != true {
+                    if let project, !project.nodes.isEmpty, !multiSelect {
                         Button { fit(size: viewportSize) } label: {
                             Label("回到节点", systemImage: "scope")
                                 .font(.subheadline).fontWeight(.semibold)
@@ -136,17 +247,26 @@ struct CanvasView: View {
                                 .overlay(RoundedRectangle(cornerRadius: 13)
                                     .stroke(Theme.cardBorder, lineWidth: 1))
                         }
-                        .padding(.trailing, 16).padding(.bottom, 28)
+                        .padding(.trailing, 16)
+                        // Sit above the batch/workflow bars instead of
+                        // vanishing exactly while they are on screen.
+                        .padding(.bottom, (store.batchSummary?.isActive == true
+                                           || store.workflowRun?.running == true)
+                                 ? 92 : 28)
                     }
                 }
                 .onAppear {
                     viewportSize = geo.size
                     store.currentProjectID = projectID
-                    // 镜头保证：每次打开画布都对准节点，绝不出现空白画布
-                    if !applyPendingFocus(size: geo.size) {
+                    // 镜头保证：首次打开对准节点；之后保留用户自己的
+                    // 平移/缩放（桌面版保留 viewport），只在镜头里
+                    // 一个节点都看不到时才强制重新对准。
+                    if !applyPendingFocus(size: geo.size),
+                       fittedProjectID != projectID {
                         fit(size: geo.size)
                     }
                     ensureNodesVisible(size: geo.size)
+                    pruneSelection()
                 }
                 .onChange(of: geo.size) { newSize in
                     viewportSize = newSize
@@ -288,6 +408,34 @@ struct CanvasView: View {
             } message: {
                 Text("节点标题、提示词、相对位置和连线会存成模板，可套用到其他项目。")
             }
+            .confirmationDialog(
+                "上次提交结果不确定，可能已经计费。重新生成会再次提交，可能重复扣费。先去渠道后台核对任务再决定。",
+                isPresented: Binding(
+                    get: { uncertainRetryNodeID != nil },
+                    set: { if !$0 { uncertainRetryNodeID = nil } }),
+                titleVisibility: .visible) {
+                Button("仍要重新生成", role: .destructive) {
+                    if let id = uncertainRetryNodeID {
+                        store.generate(projectID: projectID, nodeID: id)
+                    }
+                    uncertainRetryNodeID = nil
+                }
+                Button("取消", role: .cancel) {
+                    uncertainRetryNodeID = nil
+                }
+            }
+            .confirmationDialog(
+                "删除选中的节点？相关连线会一起删掉。",
+                isPresented: Binding(
+                    get: { pendingDeleteIDs != nil },
+                    set: { if !$0 { pendingDeleteIDs = nil } }),
+                titleVisibility: .visible) {
+                Button("删除", role: .destructive) {
+                    if let ids = pendingDeleteIDs { deleteWithUndo(ids: ids) }
+                    pendingDeleteIDs = nil
+                }
+                Button("取消", role: .cancel) { pendingDeleteIDs = nil }
+            }
             .sheet(item: Binding(
                 get: { mediaToolsNodeID.map { IdentifiedID(id: $0) } },
                 set: { mediaToolsNodeID = $0?.id })) { item in
@@ -411,8 +559,15 @@ struct CanvasView: View {
             canvasNotice = "画布里还没有可生成的节点"
             return
         }
+        let emptyCount = project.nodes.filter {
+            $0.kind.isGeneratable
+                && $0.prompt.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty
+        }.count
         store.startWorkflowRun(projectID: projectID, nodeIDs: ids)
-        canvasNotice = "工作流运行中：按连线分批生成，上游失败跳过下游"
+        canvasNotice = emptyCount > 0
+            ? "工作流运行中；\(emptyCount) 个节点提示词为空会失败"
+            : "工作流运行中：按连线分批生成，上游失败跳过下游"
     }
 
     private func runGroup(_ group: CanvasNode) {
@@ -430,23 +585,24 @@ struct CanvasView: View {
     private var batchBar: some View {
         if let summary = store.batchSummary, summary.total > 0,
            summary.projectID == projectID,
-           summary.isActive || summary.failed > 0 {
+           summary.isActive || summary.failed > 0 || summary.cancelled > 0 {
             HStack(spacing: 10) {
-                ProgressView(value: Double(summary.done + summary.failed),
+                ProgressView(value: Double(summary.settled),
                              total: Double(max(1, summary.total)))
                     .frame(width: 90).tint(Theme.accent)
-                Text(summary.failed > 0
-                     ? "批量 \(summary.done)/\(summary.total) · 失败 \(summary.failed)"
-                     : "批量生成 \(summary.done)/\(summary.total)")
+                Text(batchBarText(summary))
                     .font(.subheadline).foregroundColor(.white)
+                    .lineLimit(2)
                 Spacer()
                 if summary.isActive {
                     Button("取消批量") { store.cancelBatch() }
                         .font(.subheadline).foregroundColor(Theme.accent)
-                } else if summary.failed > 0 {
-                    Button("重试失败") { store.retryFailedBatch() }
-                        .font(.subheadline).fontWeight(.semibold)
-                        .foregroundColor(Theme.accent)
+                } else {
+                    if summary.failed > 0 {
+                        Button("重试失败") { store.retryFailedBatch() }
+                            .font(.subheadline).fontWeight(.semibold)
+                            .foregroundColor(Theme.accent)
+                    }
                     Button { store.batchSummary = nil } label: {
                         Image(systemName: "xmark.circle.fill")
                     }
@@ -460,10 +616,25 @@ struct CanvasView: View {
         }
     }
 
+    /// Counts must add up: done + failed + cancelled + running +
+    /// queued == total, and every part the user caused is named.
+    private func batchBarText(_ summary: BatchSummary) -> String {
+        var parts = ["批量 \(summary.done)/\(summary.total)"]
+        if summary.running > 0 { parts.append("生成中 \(summary.running)") }
+        if summary.queued > 0 { parts.append("排队 \(summary.queued)") }
+        if summary.failed > 0 { parts.append("失败 \(summary.failed)") }
+        if summary.cancelled > 0 { parts.append("已取消 \(summary.cancelled)") }
+        if summary.isActive && summary.cancelled > 0 {
+            parts.append("运行中的会跑完")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private var multiSelectBar: some View {
         let selected = (project?.nodes ?? []).filter { selectedIDs.contains($0.id) }
         let images = selected.filter { $0.kind == .image }.map { $0.id }
         let videos = selected.filter { $0.kind == .video }.map { $0.id }
+        let audios = selected.filter { $0.kind == .audio }.map { $0.id }
         let groupable = selected.filter { $0.kind != .group }
         let expanded = project.map {
             store.expandedMemberIDs(project: $0, nodeIDs: selectedIDs)
@@ -473,7 +644,7 @@ struct CanvasView: View {
         }
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 14) {
-                Text("已选 \(selectedIDs.count)")
+                Text("已选 \(selected.count)")
                     .font(.subheadline).fontWeight(.semibold)
                     .foregroundColor(.white)
                 Button("运行工作流") {
@@ -483,10 +654,12 @@ struct CanvasView: View {
                     selectedIDs = []; multiSelect = false
                 }
                 .disabled(!hasGeneratable)
-                Button("批量图片") { batchSelected(ids: images) }
+                Button("批量图片（\(images.count)）") { batchSelected(ids: images) }
                     .disabled(images.isEmpty)
-                Button("批量视频") { batchSelected(ids: videos) }
+                Button("批量视频（\(videos.count)）") { batchSelected(ids: videos) }
                     .disabled(videos.isEmpty)
+                Button("批量音频（\(audios.count)）") { batchSelected(ids: audios) }
+                    .disabled(audios.isEmpty)
                 Button("打组") { makeGroup(members: groupable) }
                     .disabled(groupable.count < 2)
                 Button("导出分组") { exportSelectedGroup() }
@@ -497,10 +670,9 @@ struct CanvasView: View {
                 }
                 .disabled(groupable.isEmpty && selected.isEmpty)
                 Button("删除", role: .destructive) {
-                    store.deleteNodes(projectID: projectID, ids: selectedIDs)
-                    selectedIDs = []; multiSelect = false
+                    pendingDeleteIDs = Set(selected.map { $0.id })
                 }
-                .disabled(selectedIDs.isEmpty)
+                .disabled(selected.isEmpty)
                 Button("取消") { selectedIDs = []; multiSelect = false }
             }
             .font(.subheadline).foregroundColor(Theme.accent)
@@ -512,13 +684,34 @@ struct CanvasView: View {
     }
 
     private func batchSelected(ids: [UUID]) {
-        guard !ids.isEmpty else { return }
-        store.batchGenerate(projectID: projectID, nodeIDs: ids)
+        guard !ids.isEmpty, let project else { return }
+        // Empty-prompt nodes are guaranteed failures; queueing them
+        // inflates the batch total with work that cannot succeed.
+        let eligible = ids.filter { id in
+            guard let node = project.nodes.first(where: { $0.id == id })
+            else { return false }
+            return !node.prompt
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && node.status != .queued && node.status != .running
+        }
+        let skipped = ids.count - eligible.count
+        if eligible.isEmpty {
+            canvasNotice = "选中的节点提示词为空或正在生成，没有可批量生成的"
+            return
+        }
+        store.batchGenerate(projectID: projectID, nodeIDs: eligible)
+        canvasNotice = skipped > 0
+            ? "已排队 \(eligible.count) 个，跳过 \(skipped) 个（提示词为空或生成中）"
+            : "已排队 \(eligible.count) 个，并发上限 3"
         selectedIDs = []; multiSelect = false
     }
 
     private func makeGroup(members: [CanvasNode]) {
         guard members.count >= 2 else { return }
+        let selectedGroups = (project?.nodes ?? []).filter {
+            selectedIDs.contains($0.id) && $0.kind == .group
+        }
+        let stolen = members.filter { $0.groupID != nil }.count
         let minX = members.map { $0.x }.min() ?? 0
         let minY = members.map { $0.y }.min() ?? 0
         let maxX = (members.map { $0.x }.max() ?? 0) + Double(nodeW)
@@ -537,6 +730,11 @@ struct CanvasView: View {
             }
         }
         selectedIDs = []; multiSelect = false
+        if !selectedGroups.isEmpty {
+            canvasNotice = "已打组 \(members.count) 个节点；选中的分组本身不能再打组，未包含"
+        } else if stolen > 0 {
+            canvasNotice = "已打组 \(members.count) 个节点，其中 \(stolen) 个已从原分组移入"
+        }
     }
 
     private func exportSelectedGroup() {
@@ -603,11 +801,21 @@ struct CanvasView: View {
         let members = project.nodes.filter { $0.groupID == node.id }
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: node.kind.icon).foregroundColor(Theme.accent)
-                Text(node.title).font(.subheadline).fontWeight(.semibold)
-                    .foregroundColor(.white).lineLimit(1)
-                Text("\(members.count) 个节点").font(.caption2)
-                    .foregroundColor(Theme.muted)
+                // Tap target is the title only, so the collapse
+                // button beside it cannot also fire the tap.
+                HStack(spacing: 6) {
+                    Image(systemName: node.kind.icon).foregroundColor(Theme.accent)
+                    Text(node.title).font(.subheadline).fontWeight(.semibold)
+                        .foregroundColor(.white).lineLimit(1)
+                    if node.locked {
+                        Image(systemName: "lock.fill").font(.caption2)
+                            .foregroundColor(Theme.accent)
+                    }
+                    Text("\(members.count) 个节点").font(.caption2)
+                        .foregroundColor(Theme.muted)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { handleTap(node) }
                 Spacer()
                 if multiSelect { selectionMark(node.id) }
                 Button {
@@ -622,6 +830,13 @@ struct CanvasView: View {
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
+            // Only the header is the group's handle (desktop frame
+            // behaviour). The frame body must not swallow touches:
+            // panning the canvas from inside a group, or tapping a
+            // member, was intercepted by the whole-frame drag/tap.
+            .contentShape(Rectangle())
+            .contextMenu { nodeMenu(node) }
+            .highPriorityGesture(dragGesture(for: node, project: project))
             Spacer()
         }
         .background(Theme.accent.opacity(0.06))
@@ -631,10 +846,7 @@ struct CanvasView: View {
                         : Theme.accent.opacity(0.55),
                     style: StrokeStyle(lineWidth: selectedIDs.contains(node.id) ? 2.4 : 1.6,
                                        dash: [8, 6])))
-        .contentShape(Rectangle())
-        .onTapGesture { handleTap(node) }
-        .contextMenu { nodeMenu(node) }
-        .highPriorityGesture(dragGesture(for: node, project: project))
+        .allowsHitTesting(true)
     }
 
     private func selectionMark(_ id: UUID) -> some View {
@@ -650,6 +862,10 @@ struct CanvasView: View {
             HStack(spacing: 6) {
                 Image(systemName: node.kind.icon).foregroundColor(Theme.accent)
                 Text(node.title).font(.subheadline).fontWeight(.semibold).lineLimit(1)
+                if node.locked {
+                    Image(systemName: "lock.fill").font(.caption2)
+                        .foregroundColor(Theme.accent)
+                }
                 if node.favorite {
                     Image(systemName: "star.fill").font(.caption2)
                         .foregroundColor(.yellow)
@@ -669,7 +885,8 @@ struct CanvasView: View {
                     Color.black.opacity(0.35)
                     VStack(spacing: 8) {
                         ProgressView().tint(.white)
-                        Text(node.progress > 0 ? "生成中 \(node.progress)%" : node.status.label)
+                        Text(node.status == .queued ? "排队中"
+                             : (node.progress > 0 ? "生成中 \(node.progress)%" : "生成中"))
                             .font(.caption).foregroundColor(.white)
                     }
                 }
@@ -693,16 +910,26 @@ struct CanvasView: View {
                 Spacer()
                 if node.kind.isGeneratable && !multiSelect {
                     Button {
-                        store.generate(projectID: projectID, nodeID: node.id)
+                        requestGenerate(node)
                     } label: {
                         Label(node.status == .failed ? "重试"
+                              : node.status == .queued ? "排队中"
+                              : node.status == .running ? "生成中"
+                              : node.hasResult ? "重新生成"
                               : (node.kind == .audio ? "生成配音" : "生成"),
                               systemImage: "wand.and.stars")
                             .font(.caption).fontWeight(.semibold)
                             .padding(.horizontal, 10).padding(.vertical, 6)
                             .background(Theme.accent).foregroundColor(.white).cornerRadius(9)
                     }
-                    .disabled(store.generatingNodeIDs.contains(node.id))
+                    // A queued batch node is not in generatingNodeIDs
+                    // yet; tapping 生成 used to start it immediately,
+                    // bypassing the batch concurrency limit.
+                    .disabled(store.generatingNodeIDs.contains(node.id)
+                              || node.status == .queued
+                              || node.status == .running)
+                    .opacity(node.status == .queued
+                             || node.status == .running ? 0.55 : 1)
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
@@ -730,10 +957,17 @@ struct CanvasView: View {
     private func cardBody(_ node: CanvasNode, project: Project) -> some View {
         switch node.kind {
         case .image:
-            if let urlStr = node.resultURL, let url = URL(string: urlStr) {
+            if let url = node.resultDisplayURL(refsDir: store.refsDir) {
                 AsyncImage(url: url) { phase in
                     if let image = phase.image { image.resizable().scaledToFill() }
-                    else { ProgressView() }
+                    else if phase.error != nil {
+                        VStack(spacing: 4) {
+                            Image(systemName: "photo.badge.exclamationmark")
+                                .foregroundColor(Theme.muted)
+                            Text("图片加载失败").font(.caption2)
+                                .foregroundColor(Theme.muted)
+                        }
+                    } else { ProgressView() }
                 }
             } else {
                 promptPreview(node, placeholder: "点开编辑提示词")
@@ -876,10 +1110,23 @@ struct CanvasView: View {
         }
     }
 
+    /// Desktop shows a 费用预估徽标 on the node; the card footer is
+    /// the phone equivalent. Unpriced says so instead of hiding it.
+    private func feeShort(_ node: CanvasNode) -> String {
+        let est = Pricing.estimate(
+            images: node.kind == .image ? max(1, node.count) : 0,
+            videos: node.kind == .video ? 1 : 0,
+            avgSeconds: node.duration, channel: store.activeChannel)
+        if let amount = est.amount {
+            return "预计 \(Pricing.formatMoney(amount, currency: est.currency))"
+        }
+        return "未设单价"
+    }
+
     private func footerText(_ node: CanvasNode, project: Project) -> String {
         switch node.kind {
         case .video:
-            var parts = ["\(node.aspectRatio)", "\(node.duration)秒"]
+            var parts = ["\(node.aspectRatio)", "\(node.duration)秒", feeShort(node)]
             if !node.cameraMove.isEmpty { parts.append(node.cameraMove) }
             if node.referenceMode != "reference" {
                 parts.append(ParamCompat.referenceModeLabel(node.referenceMode))
@@ -888,6 +1135,7 @@ struct CanvasView: View {
         case .image:
             var parts = [node.aspectRatio, node.imageSize]
             if node.count > 1 { parts.append("×\(node.count)") }
+            parts.append(feeShort(node))
             return parts.joined(separator: " · ")
         case .storyboard:
             return node.shots.isEmpty ? "分镜脚本"
@@ -915,33 +1163,110 @@ struct CanvasView: View {
             else { selectedIDs.insert(node.id) }
             return
         }
-        if let from = connectFromID, from != node.id {
+        if let from = connectFromID {
+            if from == node.id {
+                // Tapping the source again cancels; it used to open
+                // the editor with connect mode still armed behind it.
+                connectFromID = nil
+                return
+            }
+            guard let project,
+                  let source = project.nodes.first(where: { $0.id == from })
+            else { connectFromID = nil; return }
+            if source.kind == .group || node.kind == .group {
+                canvasNotice = "分组是容器，不能连线；连分组里的成员节点"
+                return
+            }
+            if project.connections.contains(where: {
+                $0.from == from && $0.to == node.id
+            }) {
+                canvasNotice = "这两个节点已经连过了"
+                connectFromID = nil
+                return
+            }
+            if project.connections.contains(where: {
+                $0.from == node.id && $0.to == from
+            }) {
+                canvasNotice = "反向已经有一条连线，再连会成环"
+                connectFromID = nil
+                return
+            }
             store.mutateProject(id: projectID) { p in
-                if !p.connections.contains(where: { $0.from == from && $0.to == node.id }) {
-                    p.connections.append(Connection(from: from, to: node.id))
-                }
+                p.connections.append(Connection(from: from, to: node.id))
             }
             connectFromID = nil
+            canvasNotice = "已连线「\(source.title)」→「\(node.title)」"
         } else {
             editingNodeID = node.id
         }
     }
 
     @ViewBuilder
+    /// Single-node generate entry: an uncertain failed submit may
+    /// already be charged, so retry goes through a billing confirm
+    /// instead of resubmitting on a bare tap.
+    private func requestGenerate(_ node: CanvasNode) {
+        if node.status == .failed,
+           PollLogic.isUncertain(errorMessage: node.errorMessage) {
+            uncertainRetryNodeID = node.id
+        } else {
+            store.generate(projectID: projectID, nodeID: node.id)
+        }
+    }
+
     private func nodeMenu(_ node: CanvasNode) -> some View {
         Button { editingNodeID = node.id } label: {
             Label("编辑", systemImage: "pencil")
         }
         if node.kind.isGeneratable {
-            Button { store.generate(projectID: projectID, nodeID: node.id) } label: {
-                Label(node.kind == .audio ? "生成配音" : "生成",
+            Button { requestGenerate(node) } label: {
+                Label(node.status == .failed ? "重试"
+                      : node.hasResult ? "重新生成"
+                      : (node.kind == .audio ? "生成配音" : "生成"),
                       systemImage: "wand.and.stars")
+            }
+            .disabled(node.status == .queued || node.status == .running
+                      || store.generatingNodeIDs.contains(node.id))
+        }
+        if let url = node.resultDisplayURL(refsDir: store.refsDir) {
+            ShareLink(item: url) {
+                Label(url.isFileURL ? "下载 / 分享结果" : "分享结果链接",
+                      systemImage: "square.and.arrow.down")
+            }
+        }
+        if node.kind == .image || node.kind == .video {
+            Button {
+                let variant = NodeOps.variant(node)
+                store.mutateProject(id: projectID) { $0.nodes.append(variant) }
+                canvasNotice = "已建参数变体（种子 \(variant.seed ?? 0)），点生成出图"
+            } label: {
+                Label("参数变体（换种子）", systemImage: "shuffle")
+            }
+        }
+        if node.kind == .subject, let sid = node.subjectID,
+           let card = project?.subjects.first(where: { $0.id == sid }) {
+            Button {
+                UIPasteboard.general.string = "@\(card.name) "
+                canvasNotice = "已复制 @\(card.name)，粘到提示词里引用"
+            } label: {
+                Label("复制 @引用", systemImage: "at")
             }
         }
         if node.kind == .image || node.kind == .video {
             Button { mediaToolsNodeID = node.id } label: {
                 Label("媒体工具", systemImage: "wand.and.rays")
             }
+        }
+        Button {
+            store.updateNode(projectID: projectID, nodeID: node.id) {
+                $0.locked.toggle()
+            }
+            canvasNotice = node.locked
+                ? "已解锁「\(node.title)」，可以拖动和改标题了"
+                : "已锁定「\(node.title)」位置，拖动和改标题先解锁"
+        } label: {
+            Label(node.locked ? "解锁位置" : "锁定位置",
+                  systemImage: node.locked ? "lock.open" : "lock")
         }
         Button {
             store.updateNode(projectID: projectID, nodeID: node.id) {
@@ -1004,18 +1329,24 @@ struct CanvasView: View {
         if [.video, .image, .audio, .storyboard, .text, .markdown]
             .contains(node.kind) {
             Button {
-                store.addNodeToTimeline(projectID: projectID, nodeID: node.id)
-                showTimeline = true
+                if store.addNodeToTimeline(projectID: projectID, nodeID: node.id) {
+                    showTimeline = true
+                } else {
+                    canvasNotice = node.hasResult || node.kind == .storyboard
+                        ? "没能加入时间线（可能还没有可用的结果）"
+                        : "先生成结果，再加入时间线"
+                }
             } label: {
                 Label("加入时间线", systemImage: "timeline.selection")
             }
         }
-        Button { connectFromID = node.id } label: {
-            Label("连线到…", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+        if node.kind != .group {
+            Button { connectFromID = node.id } label: {
+                Label("连线到…", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+            }
         }
         Button(role: .destructive) {
-            store.deleteNodes(projectID: projectID, ids: [node.id])
-            selectedIDs.remove(node.id)
+            pendingDeleteIDs = [node.id]
         } label: {
             Label(node.kind == .group ? "删除分组（保留成员）" : "删除",
                   systemImage: "trash")
@@ -1023,60 +1354,73 @@ struct CanvasView: View {
     }
 
     private func duplicateNode(_ node: CanvasNode) {
-        var copy = node
-        copy.id = UUID()
-        copy.title = node.title + " 副本"
-        copy.x += 36; copy.y += 36
-        copy.groupID = nil
-        copy.createdAt = Date()
-        if copy.status == .running || copy.status == .queued { copy.status = .idle }
-        copy.shots = node.shots.map { shot in
-            var m = shot
-            m.id = UUID(); m.imageNodeID = nil; m.videoNodeID = nil
-            m.status = "idle"
-            return m
-        }
+        let copy = NodeOps.duplicate(node)
         store.mutateProject(id: projectID) { $0.nodes.append(copy) }
+        canvasNotice = "已复制「\(node.title)」"
     }
 
     private func dragGesture(for node: CanvasNode, project: Project) -> some Gesture {
         DragGesture(minimumDistance: 6, coordinateSpace: .global)
             .onChanged { value in
+                // Two-finger pinch also produces drag translations;
+                // the node must not chase the pinch.
+                if pinchActive { return }
+                // 锁定位置: a locked node cannot be dragged (desktop
+                // lock position/size). Unlock via long-press menu.
+                if node.locked { return }
                 if dragStart[node.id] == nil {
-                    dragStart[node.id] = CGPoint(x: node.x, y: node.y)
-                    // Dragging a group carries its members along.
+                    // Who moves with this drag: a group carries its
+                    // whole subtree; in multi-select, dragging a
+                    // selected node moves the whole selection (and
+                    // any selected group's subtree).
+                    var moving: Set<UUID> = [node.id]
                     if node.kind == .group {
-                        for member in project.nodes where member.groupID == node.id {
-                            dragStart[member.id] = CGPoint(x: member.x, y: member.y)
+                        moving.formUnion(GroupLogic.descendantIDs(
+                            of: node.id,
+                            nodes: project.nodes.map { ($0.id, $0.groupID) }))
+                    }
+                    if multiSelect && selectedIDs.contains(node.id) {
+                        moving.formUnion(selectedIDs)
+                        for id in selectedIDs {
+                            moving.formUnion(GroupLogic.descendantIDs(
+                                of: id,
+                                nodes: project.nodes.map { ($0.id, $0.groupID) }))
                         }
+                    }
+                    for member in project.nodes
+                    where moving.contains(member.id) && !member.locked {
+                        dragStart[member.id] = CGPoint(x: member.x, y: member.y)
                     }
                 }
                 guard let start = dragStart[node.id] else { return }
                 let pos = CanvasMath.draggedPosition(
                     start: start, translation: value.translation, scale: Double(scale))
-                if node.kind == .group {
-                    let dx = Double(pos.x - start.x), dy = Double(pos.y - start.y)
-                    let starts = dragStart
-                    store.mutateProject(id: projectID) { p in
-                        for ni in p.nodes.indices {
-                            guard let s = starts[p.nodes[ni].id] else { continue }
-                            p.nodes[ni].x = Double(s.x) + dx
-                            p.nodes[ni].y = Double(s.y) + dy
-                        }
-                    }
-                } else {
-                    store.updateNode(projectID: projectID, nodeID: node.id) {
-                        $0.x = Double(pos.x); $0.y = Double(pos.y)
+                let dx = Double(pos.x - start.x), dy = Double(pos.y - start.y)
+                let starts = dragStart
+                store.mutateProject(id: projectID) { p in
+                    for ni in p.nodes.indices {
+                        guard let s = starts[p.nodes[ni].id] else { continue }
+                        p.nodes[ni].x = Double(s.x) + dx
+                        p.nodes[ni].y = Double(s.y) + dy
                     }
                 }
             }
             .onEnded { _ in
-                let wasGroup = node.kind == .group
-                if wasGroup {
-                    dragStart = [:]
-                } else {
-                    dragStart[node.id] = nil
-                    updateGroupMembership(nodeID: node.id)
+                dragStart = [:]
+                // Membership follows the drop only for nodes the user
+                // dragged directly. Members carried by their group
+                // keep membership even if the frame now overlaps
+                // another group.
+                var direct: Set<UUID> = []
+                if node.kind != .group { direct.insert(node.id) }
+                if multiSelect && selectedIDs.contains(node.id) {
+                    direct.formUnion(selectedIDs)
+                }
+                for id in direct {
+                    if let moved = project.nodes.first(where: { $0.id == id }),
+                       moved.kind != .group {
+                        updateGroupMembership(nodeID: id)
+                    }
                 }
             }
     }
@@ -1090,10 +1434,13 @@ struct CanvasView: View {
         let target = project.nodes
             .filter { $0.kind == .group }
             .last(where: { group in
+                // Expanded size even when collapsed: dropping onto a
+                // collapsed frame joins it (its display height is
+                // just the header, the frame still owns that area).
                 GroupLogic.containsCenter(
                     groupX: group.x, groupY: group.y,
-                    groupW: Double(nodeSize(group).width),
-                    groupH: Double(nodeSize(group).height),
+                    groupW: max(240, group.groupW),
+                    groupH: max(160, group.groupH),
                     nodeX: node.x, nodeY: node.y,
                     nodeW: Double(nodeW), nodeH: Double(nodeH))
             })
@@ -1108,6 +1455,7 @@ struct CanvasView: View {
     private var panGesture: some Gesture {
         DragGesture(minimumDistance: 8, coordinateSpace: .global)
             .onChanged { value in
+                if pinchActive { return }
                 if panStart == nil { panStart = offset }
                 guard let start = panStart else { return }
                 offset = CGSize(width: start.width + value.translation.width,
@@ -1118,6 +1466,7 @@ struct CanvasView: View {
     private var zoomGesture: some Gesture {
         MagnificationGesture()
             .onChanged { value in
+                pinchActive = true
                 if zoomStart == nil { zoomStart = (scale, offset) }
                 guard let start = zoomStart else { return }
                 let cam = CanvasMath.zoomedCamera(
@@ -1127,25 +1476,36 @@ struct CanvasView: View {
             }
             .onEnded { _ in
                 zoomStart = nil; lastScale = scale; lastOffset = offset
+                pinchActive = false
+                dragStart = [:]; panStart = nil
             }
     }
 
     private func addNode(_ kind: NodeKind) {
-        // 新节点落在当前镜头中心，建完就能看见，不按计数排到屏幕外
-        let count = project?.nodes.count ?? 0
-        let cascade = Double(count % 5) * 28
+        // 新节点落在当前镜头中心附近的空位，建完就能看见，也不叠在
+        // 已有节点上（旧的按计数 cascade 删过节点后会重用同一位置）。
         let size = kind == .group ? CGSize(width: 520, height: 420)
                                   : CGSize(width: nodeW, height: nodeH)
-        let cx = Double((viewportSize.width / 2 - offset.width) / scale)
-            - Double(size.width) / 2 + cascade
-        let cy = Double((viewportSize.height / 2 - offset.height) / scale)
-            - Double(size.height) / 2 + cascade
+        let center = CGPoint(
+            x: (viewportSize.width / 2 - offset.width) / scale,
+            y: (viewportSize.height / 2 - offset.height) / scale)
+        let existing = (project?.nodes ?? []).map { node -> CGRect in
+            let s = nodeSize(node)
+            return CGRect(x: node.x, y: node.y,
+                          width: Double(s.width), height: Double(s.height))
+        }
+        let spawn = CanvasMath.freeSpawnPosition(
+            center: center, size: size, existing: existing)
+        let cx = Double(spawn.x - size.width / 2)
+        let cy = Double(spawn.y - size.height / 2)
         let title: String
         switch kind {
         case .storyboard: title = "分镜脚本"
         case .director: title = "导演台"
         case .group: title = "新分组"
-        case .subject: title = "新主体"
+        case .subject: title = SubjectRef.uniqueName(
+            base: "新主体",
+            existing: (project?.subjects ?? []).map { $0.name })
         default: title = "新\(kind.label)节点"
         }
         var node = CanvasNode(kind: kind, title: title, x: cx, y: cy,
@@ -1157,8 +1517,9 @@ struct CanvasView: View {
             node.prompt = DirectorExport.shotListText(scene: scene)
         }
         if kind == .subject {
-            // 主体节点背后必须有一张主体卡，建节点时一起建。
-            let card = SubjectCard(name: "新主体", kind: "角色", desc: "")
+            // 主体节点背后必须有一张主体卡，建节点时一起建。名字唯一，
+            // 否则 @新主体 注入时只能命中第一张卡。
+            let card = SubjectCard(name: title, kind: "角色", desc: "")
             node.subjectID = card.id
             store.mutateProject(id: projectID) { p in
                 p.subjects.append(card)
@@ -1167,6 +1528,7 @@ struct CanvasView: View {
         } else {
             store.mutateProject(id: projectID) { $0.nodes.append(node) }
         }
+        connectFromID = nil
         editingNodeID = node.id
     }
 
@@ -1184,14 +1546,18 @@ struct CanvasView: View {
     /// 若当前镜头里一个节点都看不到，强制重新对准全部节点。
     private func ensureNodesVisible(size: CGSize) {
         guard let project, !project.nodes.isEmpty, size.width > 10, size.height > 10 else { return }
-        let visible = CanvasMath.anyNodeVisible(
-            nodes: project.nodes.map { (x: $0.x, y: $0.y) },
+        let visible = CanvasMath.anyRectVisible(
+            rects: visibleRects(project),
             offset: offset, scale: Double(scale), viewport: size)
         if !visible { fit(size: size) }
     }
     private func fitTo(nodes: [CanvasNode], size: CGSize) {
         let cam = CanvasMath.focusTransform(
-            nodes: nodes.map { (x: $0.x, y: $0.y) }, viewport: size)
+            rects: nodes.map { node in
+                let s = nodeSize(node)
+                return CGRect(x: node.x, y: node.y,
+                              width: Double(s.width), height: Double(s.height))
+            }, viewport: size)
         scale = CGFloat(cam.scale); lastScale = scale
         offset = cam.offset; lastOffset = offset
     }
@@ -1204,7 +1570,7 @@ struct CanvasView: View {
             return
         }
         let cam = CanvasMath.fitTransform(
-            nodes: project.nodes.map { (x: $0.x, y: $0.y) }, viewport: size)
+            rects: visibleRects(project), viewport: size)
         scale = CGFloat(cam.scale); lastScale = scale
         offset = cam.offset; lastOffset = offset
     }

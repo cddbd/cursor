@@ -56,28 +56,52 @@ final class TimelineExporter {
     }
 
     private func cacheName(for urlString: String) -> String {
-        // Stable djb2 hash (String.hashValue is per-process random).
-        var hash: UInt64 = 5381
-        for byte in urlString.utf8 { hash = hash &* 33 &+ UInt64(byte) }
-        let ext = (urlString as NSString).pathExtension
-        let cleanExt = ext.isEmpty || ext.count > 5 ? "bin" : ext
-        return "src-\(String(hash, radix: 16)).\(cleanExt)"
+        // Stable dual hash + length (String.hashValue is random
+        // per process; a single 64-bit hash collision would serve
+        // the wrong media forever).
+        var h1: UInt64 = 5381
+        var h2: UInt64 = 1469598103934665603
+        for byte in urlString.utf8 {
+            h1 = h1 &* 33 &+ UInt64(byte)
+            h2 = (h2 ^ UInt64(byte)) &* 1099511628211
+        }
+        let path = URL(string: urlString)?.path ?? urlString
+        let ext = (path as NSString).pathExtension.lowercased()
+        let cleanExt = ext.isEmpty || ext.count > 5
+            || !ext.allSatisfy({ $0.isLetter || $0.isNumber })
+            ? "bin" : ext
+        return "src-\(String(h1, radix: 16))-\(String(h2, radix: 16))"
+            + "-\(urlString.utf8.count).\(cleanExt)"
     }
 
     /// Resolve a clip source to a local file, downloading remote
     /// media into the cache first. Throws with a readable message.
     private func localFile(for clip: TimelineClip) async throws -> URL {
         if let file = clip.sourceFile {
-            let url = refsDir.appendingPathComponent(file)
-            if FileManager.default.fileExists(atPath: url.path) { return url }
+            // Basename only — never escape refsDir via "../".
+            let base = (file as NSString).lastPathComponent
+            if !base.isEmpty, base != ".", base != ".." {
+                let url = refsDir.appendingPathComponent(base)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    return url
+                }
+            }
         }
-        if let urlString = clip.sourceURL, let remote = URL(string: urlString) {
-            if remote.isFileURL { return remote }
-            let dest = cacheDir.appendingPathComponent(cacheName(for: urlString))
-            if FileManager.default.fileExists(atPath: dest.path) { return dest }
-            let (tmp, response) = try await URLSession.shared.download(from: remote)
+        if let urlString = clip.sourceURL,
+           let remote = URL(string: urlString),
+           remote.scheme == "http" || remote.scheme == "https" {
+            let dest = cacheDir.appendingPathComponent(
+                cacheName(for: urlString))
+            if let attrs = try? FileManager.default
+                .attributesOfItem(atPath: dest.path),
+               (attrs[.size] as? NSNumber)?.intValue ?? 0 > 0 {
+                return dest
+            }
+            let (tmp, response) = try await URLSession.shared
+                .download(from: remote)
             if let http = response as? HTTPURLResponse,
                !(200...299).contains(http.statusCode) {
+                try? FileManager.default.removeItem(at: tmp)
                 throw APIError(message: "下载失败 HTTP \(http.statusCode)")
             }
             try? FileManager.default.removeItem(at: dest)
@@ -125,6 +149,10 @@ final class TimelineExporter {
         func addAudio(clip: TimelineClip, asset: AVURLAsset,
                       effectiveDuration: Double) async {
             guard clip.volume > 0.001 else { return }
+            if clip.volume > 1.001 {
+                warnings.append(
+                    "「\(clip.title)」音量超过 100%，导出按 100% 处理")
+            }
             do {
                 let srcTracks = try await asset.loadTracks(withMediaType: .audio)
                 guard let src = srcTracks.first else { return }
@@ -161,14 +189,35 @@ final class TimelineExporter {
         // Video / image tracks (one composition track per clip so
         // overlaps and gaps never throw; gaps render black).
         for track in doc.tracks where track.kind == .video || track.kind == .image {
-            if track.muted { continue }
-            for clip in track.sortedClips {
+            // Desktop separates visible vs muted: the speaker toggle
+            // on a video track mutes its audio, picture stays. A
+            // muted image track is hidden.
+            if track.muted && track.kind == .image { continue }
+            let sortedClips = track.sortedClips
+            for (clipIndex, clip) in sortedClips.enumerated() {
+                if cancelled { throw APIError(message: "已取消导出") }
+                // Adjacent next clip with an entering transition:
+                // extend this clip into the fade window (desktop
+                // crossfade uses the outgoing tail; without this the
+                // incoming clip fades in from black instead).
+                var transitionExtra = 0.0
+                if clipIndex + 1 < sortedClips.count {
+                    let next = sortedClips[clipIndex + 1]
+                    if next.transition != "none",
+                       abs(next.start - clip.end) < 0.05 {
+                        transitionExtra = Self.fadeWindow(next)
+                    }
+                }
                 do {
                     let file = try await localFile(for: clip)
                     let asset: AVURLAsset
                     if isImageClip(clip, track: track, project: project) {
+                        // Generate the full source span so speed>1
+                        // does not shorten the still on the timeline.
                         asset = try await stillSegment(
-                            imageFile: file, duration: clip.duration,
+                            imageFile: file,
+                            duration: (clip.duration + transitionExtra)
+                                * clip.speed,
                             size: renderSize, fps: min(doc.fps, 10))
                     } else {
                         asset = AVURLAsset(url: file)
@@ -182,7 +231,9 @@ final class TimelineExporter {
                     let trim = isImageClip(clip, track: track, project: project)
                         ? 0 : clip.trimStart
                     let available = max(0, assetDuration - trim)
-                    let sourceSpan = min(clip.duration * clip.speed, available)
+                    let sourceSpan = min(
+                        (clip.duration + transitionExtra) * clip.speed,
+                        available)
                     guard sourceSpan > 0.01 else {
                         warnings.append("「\(clip.title)」源素材太短，已跳过")
                         continue
@@ -218,9 +269,13 @@ final class TimelineExporter {
                         transform: Self.aspectFillTransform(
                             naturalSize: natural, preferred: preferred,
                             renderSize: renderSize)))
-                    // The clip's own audio rides along (volume/fades).
-                    await addAudio(clip: clip, asset: asset,
-                                   effectiveDuration: placed)
+                    // The clip's own audio rides along (volume/fades),
+                    // unless the track is muted.
+                    if !track.muted {
+                        await addAudio(clip: clip, asset: asset,
+                                       effectiveDuration: min(
+                                           placed, clip.duration))
+                    }
                 } catch {
                     warnings.append("「\(clip.title)」已跳过：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
                 }
@@ -242,7 +297,7 @@ final class TimelineExporter {
                             "「\(clip.title)」音频只有 \(String(format: "%.1f", placed)) 秒")
                     }
                     await addAudio(clip: clip, asset: asset,
-                                   effectiveDuration: clip.duration)
+                                   effectiveDuration: placed)
                 } catch {
                     warnings.append("「\(clip.title)」已跳过：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
                 }
@@ -256,7 +311,11 @@ final class TimelineExporter {
             throw APIError(message: "没有可导出的视频：\(detail)")
         }
 
-        let total = max(doc.duration, videoEntries.map { $0.end }.max() ?? 0)
+        let audibleDuration = doc.tracks
+            .filter { !$0.muted }
+            .map { $0.end }.max() ?? 0
+        let total = max(audibleDuration,
+                        videoEntries.map { $0.end }.max() ?? 0)
         // Extend the first video track with empty range so trailing
         // audio/subtitle time is not cut off by the composition end.
         if let first = videoEntries.first,
@@ -288,7 +347,8 @@ final class TimelineExporter {
 
     private func applyVolume(_ params: AVMutableAudioMixInputParameters,
                              clip: TimelineClip, placedDuration: Double) {
-        let vol = Float(max(0, min(2, clip.volume)))
+        // AVMutableAudioMix volume range is 0...1.
+        let vol = Float(max(0, min(1, clip.volume)))
         let start = CMTime(seconds: clip.start, preferredTimescale: 600)
         let fadeIn = min(clip.fadeIn, placedDuration)
         let fadeOut = min(clip.fadeOut, placedDuration)
@@ -420,7 +480,7 @@ final class TimelineExporter {
         comp.instructions = instructions
 
         if burnSubtitles {
-            let subs = TimelineOps.burnInClips(doc)
+            let subs = TimelineOps.burnInClipsWithKind(doc)
             if !subs.isEmpty {
                 comp.animationTool = Self.subtitleOverlayTool(
                     clips: subs, renderSize: renderSize)
@@ -436,8 +496,9 @@ final class TimelineExporter {
     /// Burned-in subtitles: one CATextLayer per clip, opacity
     /// keyframed to its timeline window. Layer space origin is
     /// bottom-left, so a small y sits at the bottom of the frame.
-    private static func subtitleOverlayTool(clips: [TimelineClip],
-                                            renderSize: CGSize)
+    private static func subtitleOverlayTool(
+        clips: [(clip: TimelineClip, kind: TrackKind)],
+        renderSize: CGSize)
         -> AVVideoCompositionCoreAnimationTool {
         let parent = CALayer()
         parent.frame = CGRect(origin: .zero, size: renderSize)
@@ -446,8 +507,9 @@ final class TimelineExporter {
         parent.addSublayer(videoLayer)
 
         let fontSize = max(20, renderSize.width * 0.045)
-        for clip in clips {
-            let isTextTrack = clip.title.hasPrefix("文本")
+        for (index, entry) in clips.enumerated() {
+            let clip = entry.clip
+            let isTextTrack = entry.kind == .text
             let layer = CATextLayer()
             layer.string = clip.text
             layer.font = UIFont.boldSystemFont(ofSize: fontSize)
@@ -461,10 +523,23 @@ final class TimelineExporter {
             layer.shadowRadius = 3
             layer.shadowOffset = CGSize(width: 0, height: -1)
             let width = renderSize.width * 0.88
-            let height = fontSize * 3.2
-            let y = isTextTrack
+            // Height grows with line count so long cues are not
+            // clipped to a fixed 3-line box.
+            let charsPerLine = max(8, Int(width / fontSize))
+            let lineCount = max(1, Int(ceil(
+                Double(clip.text.count) / Double(charsPerLine))))
+            let height = fontSize * 1.35 * Double(min(lineCount, 6))
+            // Overlapping cues stack instead of painting over
+            // each other at the same y.
+            let overlapIndex = clips[..<index].filter {
+                $0.kind == entry.kind
+                    && $0.clip.start < clip.end
+                    && clip.start < $0.clip.end
+            }.count
+            let baseY = isTextTrack
                 ? renderSize.height * 0.72
                 : renderSize.height * 0.06
+            let y = baseY + CGFloat(overlapIndex) * (height + 6)
             layer.frame = CGRect(x: (renderSize.width - width) / 2, y: y,
                                  width: width, height: height)
             layer.opacity = 0
@@ -492,7 +567,14 @@ final class TimelineExporter {
     /// duration + size) so it can join the composition like video.
     private func stillSegment(imageFile: URL, duration: Double,
                               size: CGSize, fps: Int) async throws -> AVURLAsset {
-        let key = "\(imageFile.lastPathComponent)-\(Int(duration * 10))-\(Int(size.width))x\(Int(size.height))"
+        let attrs = try? FileManager.default
+            .attributesOfItem(atPath: imageFile.path)
+        let stamp = Int((attrs?[.modificationDate] as? Date)?
+            .timeIntervalSince1970 ?? 0)
+        let bytes = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        let key = "\(imageFile.lastPathComponent)-\(stamp)-\(bytes)"
+            + "-\(Int((duration * 1000).rounded()))"
+            + "-\(Int(size.width))x\(Int(size.height))"
         let dest = cacheDir.appendingPathComponent("still-\(key).mp4")
         if FileManager.default.fileExists(atPath: dest.path) {
             return AVURLAsset(url: dest)
@@ -600,12 +682,11 @@ final class TimelineExporter {
         let built = try await build(project: project, doc: doc,
                                     burnSubtitles: true)
         if cancelled { throw APIError(message: "已取消导出") }
-        let safeName = project.name
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
+        let safeName = ProjectPackage.safeFilename(project.name)
         let stamp = Int(Date().timeIntervalSince1970)
+        let unique = UUID().uuidString.prefix(6).lowercased()
         let outURL = exportsDir.appendingPathComponent(
-            "\(safeName.isEmpty ? "BeefTV" : safeName)-\(stamp).mp4")
+            "\(safeName)-\(stamp)-\(unique).mp4")
         guard let exportSession = AVAssetExportSession(
             asset: built.composition,
             presetName: AVAssetExportPresetHighestQuality)
@@ -647,20 +728,27 @@ final class TimelineExporter {
     /// SRT / VTT / FCPXML sidecar files in Documents/exports.
     func writeSidecar(project: Project, doc: TimelineDoc,
                       kind: String) throws -> URL {
-        let safeName = project.name
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        let base = safeName.isEmpty ? "BeefTV" : safeName
+        let base = ProjectPackage.safeFilename(project.name)
+        let doc = TimelineOps.sanitized(doc)
         let text: String
         let ext: String
         switch kind {
-        case "vtt":
-            text = TimelineOps.vttString(doc); ext = "vtt"
+        case "vtt", "srt":
+            guard !TimelineOps.subtitleClips(doc).isEmpty else {
+                throw APIError(
+                    message: "字幕轨是空的（或已静音），没有可导出的字幕")
+            }
+            text = kind == "vtt" ? TimelineOps.vttString(doc)
+                                 : TimelineOps.srtString(doc)
+            ext = kind
         case "fcpxml":
+            guard doc.clipCount > 0 else {
+                throw APIError(message: "时间线是空的，没有可导出的工程")
+            }
             text = TimelineOps.fcpxmlString(doc, projectName: project.name)
             ext = "fcpxml"
         default:
-            text = TimelineOps.srtString(doc); ext = "srt"
+            throw APIError(message: "不支持的导出格式：\(kind)")
         }
         let url = exportsDir.appendingPathComponent("\(base).\(ext)")
         try text.write(to: url, atomically: true, encoding: .utf8)
@@ -685,7 +773,10 @@ extension AppStore {
             do {
                 let result = try await exporter.export(
                     project: project, doc: doc) { value in
-                    self?.exportState = .running(progress: value)
+                    guard let self, self.exportProjectID == projectID,
+                          self.exportState.isRunning else { return }
+                    self.exportState = .running(
+                        progress: min(1, max(0, value)))
                 }
                 self?.exportState = .done(url: result.url,
                                           warnings: result.warnings)
@@ -700,13 +791,16 @@ extension AppStore {
 
     func cancelExport() {
         activeExporter?.cancel()
+        exportTask?.cancel()
     }
 
     /// Write an SRT/VTT/FCPXML sidecar; returns its URL for sharing.
-    func exportSidecar(projectID: UUID, kind: String) -> URL? {
-        guard let project = project(id: projectID) else { return nil }
+    func exportSidecar(projectID: UUID, kind: String) throws -> URL {
+        guard let project = project(id: projectID) else {
+            throw APIError(message: "项目不存在")
+        }
         let exporter = TimelineExporter(refsDir: refsDir)
-        return try? exporter.writeSidecar(
+        return try exporter.writeSidecar(
             project: project, doc: project.timeline, kind: kind)
     }
 }

@@ -133,6 +133,15 @@ struct WorkflowTemplate: Identifiable, Codable, Equatable {
         builtin = (try? c.decodeIfPresent(Bool.self, forKey: .builtin)) ?? nil ?? false
     }
 
+    /// Nodes instantiation will actually create (group frames and
+    /// duplicate keys are skipped) — counts shown to the user/model
+    /// must use this, not nodes.count.
+    var effectiveNodeCount: Int {
+        var keys: Set<String> = []
+        for tn in nodes where tn.kind != .group { keys.insert(tn.key) }
+        return keys.count
+    }
+
     /// Pure instantiation at an offset: fresh node IDs, template
     /// connections rewired by key, and a group frame around the
     /// members （分组即工作流： the group is what later runs / saves).
@@ -186,6 +195,15 @@ struct CaseTemplate: Identifiable, Equatable {
     var style: String
     /// Builtin workflow instantiated by 导入同款画布.
     var workflowID: String
+
+    /// Ratio named in the style line （横屏16:9 / 竖屏9:16）, so
+    /// 照着做 / 导入同款 set the composer ratio instead of silently
+    /// building at whatever ratio was previously selected.
+    var suggestedAspect: String? {
+        for ratio in ParamCompat.aspectOptions
+        where style.contains(ratio) { return ratio }
+        return nil
+    }
 }
 
 // MARK: - Workflow run progress (published by AppStore)
@@ -584,9 +602,50 @@ enum SkillStore {
     static func find(_ ref: String, in skills: [SkillDef]) -> SkillDef? {
         let r = ref.trimmingCharacters(in: .whitespacesAndNewlines)
         if let hit = skills.first(where: { $0.id == r }) { return hit }
+        // A custom skill with a builtin's name is the user's private
+        // copy / imported update: it wins over the builtin.
+        if let hit = skills.first(where: { $0.name == r && !$0.builtin }) {
+            return hit
+        }
         if let hit = skills.first(where: { $0.name == r }) { return hit }
         let hits = skills.filter { $0.name.contains(r) || $0.id.contains(r) }
         return hits.count == 1 ? hits[0] : nil
+    }
+
+    /// "爆款复刻" → "爆款复刻 2" when the canvas already has that
+    /// title, so group/node references stay unambiguous.
+    static func uniqueTitle(_ title: String,
+                            existing: [String]) -> String {
+        let taken = Set(existing.map { $0.lowercased() })
+        guard taken.contains(title.lowercased()) else { return title }
+        var n = 2
+        while taken.contains("\(title) \(n)".lowercased()) { n += 1 }
+        return "\(title) \(n)"
+    }
+
+    /// True when connections among the given nodes form a cycle
+    /// (workflow waves then run the cycle as one parallel batch).
+    static func hasCycle(nodes: [CanvasNode],
+                         connections: [Connection]) -> Bool {
+        let ids = Set(nodes.map { $0.id })
+        var downstream: [UUID: [UUID]] = [:]
+        var indegree: [UUID: Int] = [:]
+        for conn in connections
+        where ids.contains(conn.from) && ids.contains(conn.to) {
+            downstream[conn.from, default: []].append(conn.to)
+            indegree[conn.to, default: 0] += 1
+        }
+        var queue = nodes.map { $0.id }
+            .filter { (indegree[$0] ?? 0) == 0 }
+        var placed = 0
+        while let cur = queue.popLast() {
+            placed += 1
+            for next in downstream[cur] ?? [] {
+                indegree[next, default: 0] -= 1
+                if indegree[next] == 0 { queue.append(next) }
+            }
+        }
+        return placed < nodes.count
     }
 
     static func findWorkflow(_ ref: String,
@@ -594,6 +653,8 @@ enum SkillStore {
         -> WorkflowTemplate? {
         let r = ref.trimmingCharacters(in: .whitespacesAndNewlines)
         if let hit = workflows.first(where: { $0.id == r }) { return hit }
+        if let hit = workflows.first(where: {
+            $0.name == r && !$0.builtin }) { return hit }
         if let hit = workflows.first(where: { $0.name == r }) { return hit }
         let hits = workflows.filter { $0.name.contains(r) || $0.id.contains(r) }
         return hits.count == 1 ? hits[0] : nil
@@ -644,7 +705,8 @@ enum SkillStore {
                         .trimmingCharacters(in: .whitespaces).lowercased()
                     var value = line[line.index(after: colon)...]
                         .trimmingCharacters(in: .whitespaces)
-                    if value.hasPrefix("\"") && value.hasSuffix("\"")
+                    if (value.hasPrefix("\"") && value.hasSuffix("\"")
+                        || value.hasPrefix("'") && value.hasSuffix("'"))
                         && value.count >= 2 {
                         value = String(value.dropFirst().dropLast())
                     }
@@ -689,6 +751,10 @@ enum SkillStore {
                 .trimmingCharacters(in: .whitespaces) ?? ""
             desc = String(desc.prefix(80))
         }
+        // Desktop SKILL.md rules: name ≤80 chars, description
+        // truncated at 1024 (docs/plugins/skills.mdx).
+        name = String(name.prefix(80))
+        desc = String(desc.prefix(1024))
         let id = slug(name).isEmpty ? "custom-skill" : slug(name)
         return SkillDef(id: id, name: name, category: category, desc: desc,
                         systemPrompt: body, tags: tags, builtin: false)

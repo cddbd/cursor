@@ -2,14 +2,15 @@ import Foundation
 import UIKit
 import AVFoundation
 import CoreImage
+import Vision
 
 /// Phase 5 pixel/AV work behind the media tools. Not in the CI
 /// self-test compile list (UIKit/AVFoundation); the geometry it
 /// relies on is pure and tested in MediaMath.swift.
 ///
 /// Honest limits (iOS 16 target):
-///  - 智能抠图 (VNGenerateForegroundInstanceMaskRequest) needs
-///    iOS 17; on iOS 16 the UI says so and offers 纯色背景去除
+///  - 智能抠图 (VNGenerateForegroundInstanceMaskRequest) runs on
+///    iOS 17+; on iOS 16 the UI says so and offers 纯色背景去除
 ///    (corner-color keying below) instead of faking it.
 ///  - 去字幕 / 超分 / 拆镜 need the Phase 7 backend; no local fake.
 
@@ -42,10 +43,8 @@ enum MediaProcessing {
             return normalized(image)
         }
         if let urlString = node.resultURL,
-           let url = URL(string: urlString),
-           let (data, _) = try? await URLSession.shared.data(from: url),
-           let image = UIImage(data: data) {
-            return normalized(image)
+           let image = await loadImage(urlString: urlString) {
+            return image
         }
         if let file = node.referenceFile,
            let image = UIImage(contentsOfFile:
@@ -56,8 +55,18 @@ enum MediaProcessing {
     }
 
     static func loadImage(urlString: String) async -> UIImage? {
-        guard let url = URL(string: urlString),
-              let (data, _) = try? await URLSession.shared.data(from: url),
+        guard let url = URL(string: urlString) else { return nil }
+        if url.isFileURL {
+            guard let image = UIImage(contentsOfFile: url.path)
+            else { return nil }
+            return normalized(image)
+        }
+        // Expired result URLs return an error page with HTTP 4xx;
+        // never hand that to UIImage and call it a load failure
+        // indistinguishable from a network drop.
+        guard let (data, resp) = try? await URLSession.shared.data(from: url),
+              (200..<300).contains(
+                (resp as? HTTPURLResponse)?.statusCode ?? 0),
               let image = UIImage(data: data) else { return nil }
         return normalized(image)
     }
@@ -116,6 +125,31 @@ enum MediaProcessing {
         -> [UIImage] {
         MediaMath.gridSplitRects(cols: cols, rows: rows, size: image.size)
             .compactMap { crop(image, rect: $0) }
+    }
+
+    /// Crop 1-2 panorama segments and stitch horizontally, so a
+    /// window crossing the ±180 seam （后） is centred correctly.
+    static func cropSegments(_ image: UIImage,
+                             segments: [CGRect]) -> UIImage? {
+        let parts = segments.compactMap { crop(image, rect: $0) }
+        guard let first = parts.first else { return nil }
+        if parts.count == 1 { return first }
+        let size = CGSize(
+            width: parts.reduce(0) { $0 + $1.size.width },
+            height: first.size.height)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: format)
+            .image { _ in
+                var x: CGFloat = 0
+                for part in parts {
+                    part.draw(in: CGRect(x: x, y: 0,
+                                         width: part.size.width,
+                                         height: size.height))
+                    x += part.size.width
+                }
+            }
     }
 
     static func applyColor(_ image: UIImage,
@@ -278,6 +312,43 @@ enum MediaProcessing {
         }
         guard let out = ctx.makeImage() else { return nil }
         return UIImage(cgImage: out).pngData()
+    }
+
+    static var smartCutoutAvailable: Bool {
+        if #available(iOS 17.0, *) { return true }
+        return false
+    }
+
+    /// 智能抠图 via Vision foreground instance mask (iOS 17+).
+    /// Returns transparent-background PNG-ready image, nil on
+    /// iOS 16 or when Vision finds no foreground.
+    static func smartCutout(_ image: UIImage) -> UIImage? {
+        guard #available(iOS 17.0, *),
+              let cg = image.cgImage else { return nil }
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+        do {
+            try handler.perform([request])
+            guard let observation = request.results?.first,
+                  !observation.allInstances.isEmpty else { return nil }
+            let buffer = try observation.generateScaledMaskForImage(
+                forInstances: observation.allInstances, from: handler)
+            let input = CIImage(cgImage: cg)
+            let mask = CIImage(cvPixelBuffer: buffer)
+            guard let filter = CIFilter(name: "CIBlendWithMask")
+            else { return nil }
+            filter.setValue(input, forKey: kCIInputImageKey)
+            filter.setValue(
+                CIImage(color: .clear).cropped(to: input.extent),
+                forKey: kCIInputBackgroundImageKey)
+            filter.setValue(mask, forKey: kCIInputMaskImageKey)
+            guard let output = filter.outputImage,
+                  let outCG = ciContext.createCGImage(
+                    output, from: input.extent) else { return nil }
+            return UIImage(cgImage: outCG)
+        } catch {
+            return nil
+        }
     }
 
     static func downscaled(_ image: UIImage,

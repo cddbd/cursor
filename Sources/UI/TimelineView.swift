@@ -27,6 +27,8 @@ struct TimelineView: View {
     @State private var shareURL: URL? = nil
     @State private var savingToPhotos = false
     @State private var transcribing = false
+    @State private var rebuildGeneration = 0
+    @State private var exportNotice: String? = nil
 
     private var project: Project? { store.project(id: projectID) }
     private var doc: TimelineDoc { project?.timeline ?? .default }
@@ -43,14 +45,35 @@ struct TimelineView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if project == nil {
+                    VStack(spacing: 10) {
+                        Image(systemName: "trash")
+                            .font(.largeTitle).foregroundColor(Theme.muted)
+                        Text("这个项目已被删除").font(.headline)
+                            .foregroundColor(.white)
+                        Button("关闭") { dismiss() }
+                            .foregroundColor(Theme.accent)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
                 preview
                 transport
                 Divider().background(Theme.cardBorder)
                 editBar
+                let issues = TimelineOps.validate(doc)
+                if !issues.isEmpty {
+                    Text("⚠ " + issues.joined(separator: "；")
+                         + "（重叠片段导出时后开始的盖住先开始的）")
+                        .font(.caption).foregroundColor(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14).padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.12))
+                }
                 tracksArea
                 if let clip = selectedClip {
                     Divider().background(Theme.cardBorder)
                     inspector(clip)
+                }
                 }
             }
             .background(Theme.bg)
@@ -73,6 +96,7 @@ struct TimelineView: View {
             .onAppear { scheduleRebuild(immediate: true) }
             .onDisappear {
                 box.player.pause()
+                box.isPlaying = false
                 rebuildTask?.cancel()
             }
             .onChange(of: doc) { _ in scheduleRebuild() }
@@ -106,10 +130,10 @@ struct TimelineView: View {
 
     // MARK: Preview + transport
 
-    private var currentSubtitle: String? {
+    private var currentSubtitles: [String] {
         TimelineOps.burnInClips(doc)
-            .first(where: { box.playhead >= $0.start && box.playhead < $0.end })?
-            .text
+            .filter { box.playhead >= $0.start && box.playhead < $0.end }
+            .map { $0.text }
     }
 
     private var preview: some View {
@@ -134,8 +158,8 @@ struct TimelineView: View {
                 .padding()
             } else {
                 VideoPlayer(player: box.player)
-                if let sub = currentSubtitle, !sub.isEmpty {
-                    Text(sub)
+                if !currentSubtitles.isEmpty {
+                    Text(currentSubtitles.joined(separator: "\n"))
                         .font(.subheadline).fontWeight(.semibold)
                         .foregroundColor(.white)
                         .multilineTextAlignment(.center)
@@ -145,7 +169,7 @@ struct TimelineView: View {
                         .padding(.horizontal, 24).padding(.bottom, 14)
                         .allowsHitTesting(false)
                 }
-                if let previewWarning, currentSubtitle == nil {
+                if let previewWarning, currentSubtitles.isEmpty {
                     Text(previewWarning)
                         .font(.caption).foregroundColor(.orange)
                         .multilineTextAlignment(.center)
@@ -210,10 +234,19 @@ struct TimelineView: View {
                     Label("一键粗剪", systemImage: "scissors")
                 }
                 Button {
-                    store.subtitlesFromDialogue(projectID: projectID)
-                    notice = TimelineOps.subtitleClips(doc).isEmpty
-                        ? "分镜里还没有台词，先在分镜表里写台词"
-                        : "已从台词生成字幕"
+                    let hasDialogue = (project?.nodes ?? [])
+                        .filter { $0.kind == .storyboard }
+                        .flatMap { $0.shots }
+                        .contains {
+                            !$0.dialogue.trimmingCharacters(
+                                in: .whitespacesAndNewlines).isEmpty
+                        }
+                    if hasDialogue {
+                        store.subtitlesFromDialogue(projectID: projectID)
+                        notice = "已从台词生成 \(TimelineOps.subtitleClips(doc).count) 条字幕"
+                    } else {
+                        notice = "分镜里还没有台词，先在分镜表里写台词（现有字幕未改动）"
+                    }
                 } label: {
                     Label("从台词生成字幕", systemImage: "captions.bubble")
                 }
@@ -315,10 +348,16 @@ struct TimelineView: View {
                     kind: kind, name: kind == .text ? "文本" : "字幕"))
             }
             guard let track = out.firstTrack(kind: kind) else { return out }
+            // Land at the playhead, sliding right past overlaps.
+            var start = max(0, box.playhead)
+            for existing in track.sortedClips
+            where start < existing.end && existing.start < start + 3 {
+                start = existing.end
+            }
             let clip = TimelineClip(
                 trackID: track.id,
                 title: kind == .text ? "文本" : "字幕",
-                start: box.playhead, duration: 3,
+                start: start, duration: 3,
                 text: kind == .text ? "输入文本" : "输入字幕")
             newID = clip.id
             return TimelineOps.addClip(out, clip: clip)
@@ -350,9 +389,20 @@ struct TimelineView: View {
         store.roughCutTimeline(projectID: projectID)
         selectedClipID = nil
         box.seek(to: 0)
-        notice = doc.clipCount == 0
-            ? "没有可粗剪的素材：先建分镜脚本或视频节点"
-            : "粗剪完成：\(doc.clipCount) 个片段，总时长 \(Self.fmt(doc.duration))"
+        if doc.clipCount == 0 {
+            notice = "没有可粗剪的素材：先建分镜脚本或视频节点"
+        } else {
+            let placeholders = doc.tracks
+                .filter { $0.kind == .video || $0.kind == .audio }
+                .flatMap { $0.clips }
+                .filter { $0.sourceURL == nil && $0.sourceFile == nil }
+                .count
+            notice = "粗剪完成：\(doc.clipCount) 个片段，总时长 "
+                + "\(Self.fmt(doc.duration))"
+                + (placeholders > 0
+                   ? "；其中 \(placeholders) 个还没有素材，导出时会跳过"
+                   : "")
+        }
     }
 
     // MARK: Tracks
@@ -413,8 +463,9 @@ struct TimelineView: View {
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { value in
-                box.seek(to: max(0, Double(value.location.x)
-                                 / pixelsPerSecond))
+                box.seek(to: min(max(doc.duration, 0),
+                                 max(0, Double(value.location.x)
+                                     / pixelsPerSecond)))
             })
     }
 
@@ -639,6 +690,8 @@ struct TimelineView: View {
                 .font(.subheadline).foregroundColor(Theme.accent)
 
                 HStack(spacing: 16) {
+                    if track?.kind == .video || track?.kind == .audio
+                        || track?.kind == .image {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("倍速").font(.caption).foregroundColor(Theme.muted)
                         Picker("倍速", selection: Binding(
@@ -656,6 +709,7 @@ struct TimelineView: View {
                             }
                         }
                         .pickerStyle(.menu).tint(Theme.accent)
+                    }
                     }
                     if track?.kind == .video || track?.kind == .image {
                         VStack(alignment: .leading, spacing: 4) {
@@ -692,7 +746,7 @@ struct TimelineView: View {
                                         $0.volume = value
                                     }
                                 }
-                            }), in: 0...1.5)
+                            }), in: 0...1)
                             .tint(Theme.accent)
                         Text(String(format: "%.0f%%", clip.volume * 100))
                             .font(.caption).monospacedDigit()
@@ -707,7 +761,8 @@ struct TimelineView: View {
                                         $0.fadeIn = value
                                     }
                                 }
-                            }), in: 0...2, step: 0.1) {
+                            }), in: 0...max(0.1, min(2, clip.duration)),
+                            step: 0.1) {
                             Text("淡入 \(String(format: "%.1f", clip.fadeIn))s")
                                 .font(.caption).foregroundColor(.white)
                         }
@@ -719,7 +774,8 @@ struct TimelineView: View {
                                         $0.fadeOut = value
                                     }
                                 }
-                            }), in: 0...2, step: 0.1) {
+                            }), in: 0...max(0.1, min(2, clip.duration)),
+                            step: 0.1) {
                             Text("淡出 \(String(format: "%.1f", clip.fadeOut))s")
                                 .font(.caption).foregroundColor(.white)
                         }
@@ -814,7 +870,12 @@ struct TimelineView: View {
                             .foregroundColor(.orange)
                     }
 
-                    switch store.exportState {
+                    if let exportNotice {
+                        Text(exportNotice).font(.subheadline)
+                            .foregroundColor(.orange)
+                    }
+                    switch store.exportProjectID == projectID
+                        ? store.exportState : .idle {
                     case .idle:
                         PrimaryButton(title: "导出 MP4", icon: "film.stack") {
                             store.exportTimeline(projectID: projectID)
@@ -878,7 +939,7 @@ struct TimelineView: View {
                         sidecarButton("VTT 字幕", kind: "vtt")
                         sidecarButton("FCPXML", kind: "fcpxml")
                     }
-                    Text("FCPXML 可导入达芬奇 / Final Cut / Premiere 继续精剪")
+                    Text("FCPXML 可导入达芬奇 / Final Cut / Premiere 继续精剪（倍速/淡入淡出/转场不进 FCPXML，本地素材按 media/ 相对路径引用）")
                         .font(.caption).foregroundColor(Theme.muted)
                     Spacer()
                 }
@@ -898,10 +959,18 @@ struct TimelineView: View {
 
     private func sidecarButton(_ title: String, kind: String) -> some View {
         Button {
-            if let url = store.exportSidecar(projectID: projectID, kind: kind) {
-                shareURL = url
-            } else {
-                notice = "\(title) 生成失败"
+            do {
+                let url = try store.exportSidecar(
+                    projectID: projectID, kind: kind)
+                // Two sheets cannot stack: close export first.
+                showExport = false
+                Task {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    shareURL = url
+                }
+            } catch {
+                exportNotice = (error as? LocalizedError)?
+                    .errorDescription ?? error.localizedDescription
             }
         } label: {
             Text(title).font(.subheadline).fontWeight(.semibold)
@@ -921,9 +990,9 @@ struct TimelineView: View {
                     PHAssetChangeRequest.creationRequestForAssetFromVideo(
                         atFileURL: url)
                 }
-                notice = "已保存到相册"
+                exportNotice = "已保存到相册"
             } catch {
-                notice = "保存失败：\(error.localizedDescription)"
+                exportNotice = "保存失败：\(error.localizedDescription)"
             }
             savingToPhotos = false
         }
@@ -933,10 +1002,18 @@ struct TimelineView: View {
 
     private func scheduleRebuild(immediate: Bool = false) {
         rebuildTask?.cancel()
+        rebuildGeneration += 1
+        let generation = rebuildGeneration
         guard let project, project.timeline.clipCount > 0 else {
             box.player.replaceCurrentItem(with: nil)
+            box.isPlaying = false
             previewWarning = nil
+            buildingPreview = false
             return
+        }
+        // Playhead must stay inside the (possibly shrunk) timeline.
+        if box.playhead > project.timeline.duration {
+            box.seek(to: project.timeline.duration)
         }
         let snapshot = project
         rebuildTask = Task {
@@ -950,7 +1027,10 @@ struct TimelineView: View {
                 let built = try await exporter.build(
                     project: snapshot, doc: snapshot.timeline,
                     burnSubtitles: false)
-                if Task.isCancelled { buildingPreview = false; return }
+                // A newer edit superseded this build: never replace
+                // the player with a stale composition.
+                guard generation == rebuildGeneration,
+                      !Task.isCancelled else { return }
                 let item = AVPlayerItem(asset: built.composition)
                 item.videoComposition = built.videoComposition
                 item.audioMix = built.audioMix
@@ -961,12 +1041,15 @@ struct TimelineView: View {
                 previewWarning = built.warnings.isEmpty
                     ? nil : built.warnings.joined(separator: "；")
             } catch {
-                if !Task.isCancelled {
+                if generation == rebuildGeneration,
+                   !Task.isCancelled {
                     previewWarning = (error as? LocalizedError)?
                         .errorDescription ?? error.localizedDescription
                 }
             }
-            buildingPreview = false
+            if generation == rebuildGeneration {
+                buildingPreview = false
+            }
         }
     }
 }

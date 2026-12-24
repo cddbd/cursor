@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ProjectsView: View {
@@ -13,9 +14,41 @@ struct ProjectsView: View {
     @State private var showImporter = false
     @State private var notice: String? = nil
     @State private var showSkills = false
-    @State private var syncingID: UUID? = nil
-    @State private var conflictProject: Project? = nil
-    @State private var pullTarget: Project? = nil
+    @State private var syncingIDs: Set<UUID> = []
+    @State private var conflictProjectID: UUID? = nil
+    @State private var pullTargetID: UUID? = nil
+    @State private var searchText = ""
+    @State private var sortMode = "updated"
+    @State private var noticeTask: Task<Void, Never>? = nil
+
+    private var visibleProjects: [Project] {
+        let query = searchText.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let filtered = query.isEmpty ? store.projects
+            : store.projects.filter {
+                $0.name.localizedCaseInsensitiveContains(query)
+            }
+        switch sortMode {
+        case "name":
+            return filtered.sorted {
+                $0.name.localizedStandardCompare($1.name)
+                    == .orderedAscending
+            }
+        case "nodes":
+            return filtered.sorted { $0.nodes.count > $1.nodes.count }
+        default:
+            return filtered.sorted { $0.updatedAt > $1.updatedAt }
+        }
+    }
+
+    private func showNotice(_ text: String) {
+        notice = text
+        noticeTask?.cancel()
+        noticeTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if !Task.isCancelled { notice = nil }
+        }
+    }
 
     private let cols = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
 
@@ -38,9 +71,18 @@ struct ProjectsView: View {
                 }
                 .padding(.top, 120)
                 .frame(maxWidth: .infinity)
+            } else if visibleProjects.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.largeTitle).foregroundColor(Theme.muted)
+                    Text("没有匹配「\(searchText)」的项目")
+                        .foregroundColor(Theme.muted)
+                }
+                .padding(.top, 120)
+                .frame(maxWidth: .infinity)
             } else {
                 LazyVGrid(columns: cols, spacing: 14) {
-                    ForEach(store.projects) { project in
+                    ForEach(visibleProjects) { project in
                         card(project)
                     }
                 }
@@ -49,10 +91,22 @@ struct ProjectsView: View {
             }
         }
         .scrollDismissesKeyboard(.interactively)
+        .keyboardDoneToolbar()
+        .searchable(text: $searchText, prompt: "搜索项目")
         .background(Theme.bg)
         .navigationTitle("项目")
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Menu {
+                    Picker("排序", selection: $sortMode) {
+                        Text("最近更新").tag("updated")
+                        Text("名称").tag("name")
+                        Text("节点最多").tag("nodes")
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+                .foregroundColor(Theme.accent)
                 Button { showSkills = true } label: {
                     Label("技能", systemImage: "graduationcap")
                         .font(.subheadline).fontWeight(.semibold)
@@ -93,17 +147,20 @@ struct ProjectsView: View {
                 guard let url = urls.first else { return }
                 do {
                     let imported = try store.importProjectFile(url: url)
-                    notice = "已导入\(imported.kind)「\(imported.project.name)」"
+                    showNotice("已导入\(imported.kind)「\(imported.project.name)」"
                         + "（\(imported.project.nodes.count) 个节点"
                         + (imported.restoredFiles > 0
                            ? "，恢复 \(imported.restoredFiles) 个素材" : "")
                         + "）"
+                        + (imported.warnings.isEmpty ? ""
+                           : "；" + imported.warnings
+                               .joined(separator: "；")))
                     openProject(imported.project.id)
                 } catch {
-                    notice = "导入失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+                    showNotice("导入失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
                 }
             case .failure(let error):
-                notice = "导入失败：\(error.localizedDescription)"
+                showNotice("导入失败：\(error.localizedDescription)")
             }
         }
         .alert("新建项目", isPresented: $showNew) {
@@ -123,43 +180,48 @@ struct ProjectsView: View {
                 if let t = renameTarget { store.renameProject(id: t.id, name: renameText) }
                 renameTarget = nil
             }
+            .disabled(renameText.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty)
         }
         .confirmationDialog(
             "同步冲突：本机和云端都改过，保留哪边？",
             isPresented: Binding(
-                get: { conflictProject != nil },
-                set: { if !$0 { conflictProject = nil } }),
+                get: { conflictProjectID != nil },
+                set: { if !$0 { conflictProjectID = nil } }),
             titleVisibility: .visible) {
             Button("保留本机（覆盖云端）") {
-                if let target = conflictProject {
+                if let id = conflictProjectID,
+                   let target = store.project(id: id) {
                     resolve(target, keepLocal: true)
                 }
-                conflictProject = nil
+                conflictProjectID = nil
             }
             Button("保留云端（覆盖本机）", role: .destructive) {
-                if let target = conflictProject {
+                if let id = conflictProjectID,
+                   let target = store.project(id: id) {
                     resolve(target, keepLocal: false)
                 }
-                conflictProject = nil
+                conflictProjectID = nil
             }
-            Button("先不处理", role: .cancel) { conflictProject = nil }
+            Button("先不处理", role: .cancel) { conflictProjectID = nil }
         } message: {
-            Text("「\(conflictProject?.name ?? "")」两边都有新修改，"
+            Text("「\(conflictProjectID.flatMap { store.project(id: $0)?.name } ?? "")」两边都有新修改，"
                  + "选一边保留，另一边会被覆盖。")
         }
         .confirmationDialog(
             "从云端拉取会覆盖本机这个项目，继续？",
             isPresented: Binding(
-                get: { pullTarget != nil },
-                set: { if !$0 { pullTarget = nil } }),
+                get: { pullTargetID != nil },
+                set: { if !$0 { pullTargetID = nil } }),
             titleVisibility: .visible) {
             Button("拉取并覆盖本机", role: .destructive) {
-                if let target = pullTarget {
+                if let id = pullTargetID,
+                   let target = store.project(id: id) {
                     resolve(target, keepLocal: false)
                 }
-                pullTarget = nil
+                pullTargetID = nil
             }
-            Button("取消", role: .cancel) { pullTarget = nil }
+            Button("取消", role: .cancel) { pullTargetID = nil }
         }
         .confirmationDialog("删除这个项目？节点和连线会一起删掉，已生成的素材链接也会失去。",
                             isPresented: Binding(
@@ -175,33 +237,33 @@ struct ProjectsView: View {
     }
 
     private func sync(_ project: Project) {
-        syncingID = project.id
+        syncingIDs.insert(project.id)
         Task {
             do {
                 let outcome = try await store.syncProject(id: project.id)
                 if case .conflict = outcome {
-                    conflictProject = project
+                    conflictProjectID = project.id
                 } else {
-                    notice = "「\(project.name)」\(outcome.summary)"
+                    showNotice("「\(project.name)」\(outcome.summary)")
                 }
             } catch {
-                notice = "同步失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+                showNotice("同步失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
             }
-            syncingID = nil
+            syncingIDs.remove(project.id)
         }
     }
 
     private func resolve(_ project: Project, keepLocal: Bool) {
-        syncingID = project.id
+        syncingIDs.insert(project.id)
         Task {
             do {
                 let outcome = try await store.resolveSyncConflict(
                     id: project.id, keepLocal: keepLocal)
-                notice = "「\(project.name)」\(outcome.summary)"
+                showNotice("「\(project.name)」\(outcome.summary)")
             } catch {
-                notice = "同步失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+                showNotice("同步失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
             }
-            syncingID = nil
+            syncingIDs.remove(project.id)
         }
     }
 
@@ -210,7 +272,7 @@ struct ProjectsView: View {
             store.pendingShareURL = try store.exportProjectToFile(
                 projectID: project.id, format: format)
         } catch {
-            notice = "导出失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+            showNotice("导出失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
         }
     }
 
@@ -218,7 +280,9 @@ struct ProjectsView: View {
         let f = RelativeDateTimeFormatter()
         f.locale = Locale(identifier: "zh_CN")
         f.unitsStyle = .short
-        return f.localizedString(for: date, relativeTo: Date())
+        // Future timestamps (clock skew / imported) read as just now.
+        return f.localizedString(for: min(date, Date()),
+                                 relativeTo: Date())
     }
 
     private func card(_ project: Project) -> some View {
@@ -230,10 +294,18 @@ struct ProjectsView: View {
                     AsyncImage(url: url) { phase in
                         if let image = phase.image {
                             image.resizable().scaledToFill()
+                        } else if phase.error != nil {
+                            Image(systemName: "photo.badge.exclamationmark")
+                                .foregroundColor(Theme.muted)
                         } else {
-                            Image(systemName: "photo").foregroundColor(Theme.muted)
+                            ProgressView().tint(Theme.muted)
                         }
                     }
+                } else if let file = project.coverFile,
+                          let image = UIImage(contentsOfFile:
+                              store.refsDir.appendingPathComponent(
+                                  (file as NSString).lastPathComponent).path) {
+                    Image(uiImage: image).resizable().scaledToFill()
                 } else {
                     Image(systemName: "clapperboard")
                         .font(.title).foregroundColor(Theme.accent.opacity(0.8))
@@ -243,12 +315,12 @@ struct ProjectsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(project.name).font(.subheadline).fontWeight(.semibold)
                     .lineLimit(1).foregroundColor(.white)
-                Text("\(project.nodes.count) 个节点 · \(project.nodes.filter { $0.status == .done }.count) 已生成")
+                Text("\(project.nodes.count) 个节点 · \(project.nodes.filter { $0.hasResult }.count) 已生成")
                     .font(.caption).foregroundColor(Theme.muted).lineLimit(1)
                 Text(updatedText(project.updatedAt) + "更新")
                     .font(.caption2).foregroundColor(Theme.muted).lineLimit(1)
                 if store.backendConfigured {
-                    Text(syncingID == project.id
+                    Text(syncingIDs.contains(project.id)
                          ? "同步中…"
                          : store.syncStatusText(for: project))
                         .font(.caption2).foregroundColor(Theme.muted)
@@ -272,7 +344,10 @@ struct ProjectsView: View {
             Button { renameTarget = project; renameText = project.name } label: {
                 Label("重命名", systemImage: "pencil")
             }
-            Button { store.duplicateProject(id: project.id) } label: {
+            Button {
+                store.duplicateProject(id: project.id)
+                showNotice("已复制「\(project.name)」")
+            } label: {
                 Label("复制项目", systemImage: "plus.square.on.square")
             }
             Menu {
@@ -298,7 +373,7 @@ struct ProjectsView: View {
                         Label("推送到云端（覆盖云端）",
                               systemImage: "icloud.and.arrow.up")
                     }
-                    Button { pullTarget = project } label: {
+                    Button { pullTargetID = project.id } label: {
                         Label("从云端拉取（覆盖本机）",
                               systemImage: "icloud.and.arrow.down")
                     }

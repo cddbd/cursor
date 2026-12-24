@@ -79,9 +79,13 @@ enum AssistantFlow {
     /// structure the system prompt asks for. Plain chat answers don't.
     static func looksLikePlan(_ text: String) -> Bool {
         if text.contains("【方案】") { return true }
-        let hasPlanWord = text.contains("方案")
-        let hasShots = text.contains("镜头") || text.contains("分镜")
-        return hasPlanWord && hasShots && text.count >= 80
+        // Without the marker, require the plan structure the system
+        // prompt asks for — a chat answer that merely mentions 方案
+        // and 镜头 must not become a confirmable (buildable) plan.
+        let markers = ["概念", "镜头大纲", "人物/世界", "时长/画幅",
+                       "这个方向行吗"]
+        let hits = markers.filter { text.contains($0) }.count
+        return hits >= 3 && text.count >= 80
     }
 
     /// Index of the latest plan message — the only one that can be
@@ -99,28 +103,45 @@ enum AssistantFlow {
         let patterns = [
             "看看画布", "查看画布", "画布里有", "画布上有什么", "有哪些节点",
             "删掉", "删除节点", "删了", "移除节点",
-            "改成", "修改节点", "改一下节点", "把提示词改", "提示词改成",
+            "修改节点", "改一下节点", "把提示词改", "提示词改成",
+            "节点改成", "标题改成", "画幅改成", "时长改成",
             "连接节点", "连起来", "连到",
             "新建节点", "加一个节点", "添加节点", "加个节点",
             "生成镜头", "生成首帧", "生成图片", "生成视频", "生成这张",
             "生成这个", "生成节点", "开始生成", "全部生成", "批量生成",
             "估价", "报价", "要多少token", "要多少 token", "成本估算",
-            "多少钱", "价格多少", "单价", "渠道", "换个模型", "换模型",
+            "多少钱", "价格多少", "单价", "什么渠道", "用的渠道",
+            "换个模型", "换模型",
             "用什么模型", "哪个模型", "模型价格",
-            "分镜表", "主体卡", "主体库", "批量", "拆镜", "加镜头",
+            "分镜表", "主体卡", "主体库", "批量生成", "拆镜", "加镜头",
             "改镜头", "生成配音", "配音节点",
             "时间线", "粗剪", "导出成片", "拼片", "拼成片", "剪成片",
             "加字幕", "生成字幕", "导出视频", "合成视频",
             "导出项目", "导出工程", "工程包", "打包项目", "备份项目",
-            "导入项目", "导入工程", "资产库", "素材库", "收藏",
-            "存为主体", "存成主体", "主体卡",
-            "技能", "工作流", "案例库", "案例", "照着做",
-            "运行分组", "跑工作流", "套用模板", "应用模板", "用模板",
-            "导演风格技能", "当前技能",
+            "导入项目", "导入工程", "资产库", "素材库", "收藏节点",
+            "收藏这个", "收藏这张", "收藏镜头",
+            "存为主体", "存成主体",
+            "有什么技能", "哪些技能", "技能列表", "用技能", "当前技能",
+            "取消技能", "换个技能", "套用工作流", "应用工作流",
+            "有什么工作流", "哪些工作流", "工作流列表",
+            "案例库", "照着做", "照着这个案例", "同款画布",
+            "运行分组", "运行这个分组", "跑这个分组", "跑一下分组",
+            "跑工作流", "运行工作流", "套用模板", "应用模板", "用模板",
+            "新建项目", "建个项目", "创建项目", "生成配音节点",
+            "导演风格技能",
             "导演台", "3d导演", "3D导演", "摆站位", "定站位", "机位",
             "外部mcp", "外部MCP", "mcp工具", "MCP工具",
         ]
         if patterns.contains(where: { t.contains($0) }) { return true }
+        // "套用爆款复刻工作流" / "用电影感技能": verb + object with a
+        // name in between, without hijacking bare 技能/工作流 mentions
+        // inside a creative idea.
+        if t.contains("工作流")
+            && (t.contains("套用") || t.contains("应用")
+                || t.contains("运行") || t.contains("跑")) { return true }
+        if t.contains("技能")
+            && (t.hasPrefix("用") || t.contains("使用")
+                || t.contains("设为") || t.contains("应用")) { return true }
         // "生成「镜头1 首帧」" style with an explicit quoted node title.
         if t.hasPrefix("生成") && (t.contains("「") || t.contains("节点")) {
             return true
@@ -138,12 +159,13 @@ enum AssistantFlow {
     4. 节点位置由 App 自动排版，不要给坐标。引用节点用短 id 或准确标题。
     5. 工具报错时看错误信息修正后重试一次；还不行就如实告诉用户。
     6. 用户只是闲聊或聊创意时正常回答，不要乱动工具。
-    7. 分镜表用 create_storyboard/add_shot/update_shot；角色/场景/道具设定用 create_subject 建主体卡，提示词里 @主体名 引用；一次生成多个节点用 batch_generate（会弹确认）。
-    8. 时间线/剪辑：inspect_timeline 看轨道片段，add_to_timeline 把节点或全部镜头（all_shots）加入时间线，timeline_rough_cut 一键粗剪（台词自动变字幕），export_timeline 导出 MP4 成片（会弹确认，异步导出，进度在时间线页面）。用户说粗剪/拼片/导出成片时用这些工具真的执行。
+    7. 分镜表用 create_storyboard/add_shot/update_shot；角色/场景/道具设定用 create_subject 建主体卡，提示词里 @主体名 引用；单个配音节点用 generate_audio，一次生成多个节点用 batch_generate（都会弹确认；已生成的节点不会被批量重复生成）。
+    8. 时间线/剪辑：inspect_timeline 看轨道片段，add_to_timeline 把节点或全部镜头（all_shots）加入时间线，timeline_rough_cut 一键粗剪（台词自动变字幕，会替换现有时间线、弹确认），export_timeline 导出 MP4 成片（会弹确认，异步导出，进度在时间线页面）。用户说粗剪/拼片/导出成片时用这些工具真的执行。
     9. 导出/资产/收藏：用户要导出/打包/备份项目时用 export_project（弹分享面板）；收藏节点用 set_favorite；把图片节点存为主体卡用 save_to_subject。导入工程包需要用户在「项目」页点导入选文件，引导他去那里，不要声称你能代选文件。资产在「资产」页可搜索/筛选/批量保存。
     10. 价格/渠道/模型：用户问多少钱、报价、渠道或模型时，用 quote_estimate 按当前渠道价格表报价（未设单价的项会单列，不要自己编价格）；当前渠道和模型名看 inspect_canvas 的 channel 字段。切换渠道、填 Key、改单价在「我的 → 渠道」里，引导用户去那里，不要声称你能改。
     11. 导演台/MCP：用户要定站位、摆构图、加机位时用 create_director 建 3D 导演台（选模板+角色名），摆位调机位和导出首帧在节点里完成；只有用户明确要求且已配置外部 MCP 时才用 mcp_call（会弹确认），没配置就引导去「我的 → MCP」添加，不要编造服务器。
-    12. 技能/工作流/案例：用户问有什么技能、模板、案例时用 list_skills 查（不要编名字）；「用电影感技能」「套用爆款复刻工作流」分别用 apply_skill / apply_workflow 真的执行；「运行这个分组/跑工作流」用 run_workflow（会弹确认，按连线分批生成）。案例的「照着做/导入同款画布」在助手页案例库里点，引导用户去那里。技能从下一条消息起生效，apply_skill 后如实说明。
+    12. 如实汇报：工具返回 ok=false、部分失败或被用户取消时，必须明说哪步没成、还剩什么，绝不能声称全部完成；节点/镜头数量以工具返回和 inspect_canvas 为准，不要凭记忆报数。生成类工具只是触发异步生成，不能说已生成好。
+    13. 技能/工作流/案例：用户问有什么技能、模板、案例时用 list_skills 查（不要编名字）；「用电影感技能」「套用爆款复刻工作流」分别用 apply_skill / apply_workflow 真的执行；「运行这个分组/跑工作流」用 run_workflow（会弹确认，按连线分批生成）。案例的「照着做/导入同款画布」在助手页案例库里点，引导用户去那里。技能从下一条消息起生效，apply_skill 后如实说明。
     """
 
     /// System prompt for executing a user-confirmed plan via tools.
@@ -159,7 +181,7 @@ enum AssistantFlow {
     4. connect_nodes：每个镜头的首帧→视频；上一镜视频→下一镜首帧，串成一条链。
     5. quote_estimate：按当前渠道单价估算全部生成的费用与耗时（未设单价会单列）。
     6. plan_update 更新 completed 到全部完成，然后用自然语言总结：项目名、几个镜头、怎么生成。不要再调用工具。
-    铁律：节点位置由 App 自动排版，不要给坐标；引用节点用准确标题；除非方案或用户明确要求立即生成，否则不要调用 generate_image/generate_video/batch_generate/run_workflow——建好节点等用户在画布上生成。方案里有明确人物/场景设定时，可先 create_subject 建主体卡并在提示词里 @主体名 引用；也可以用 create_storyboard 建分镜表节点。若本提示末尾附有【当前技能】，节点提示词按它的方法写。工具报错就看错误修正重试，不要放弃。
+    铁律：节点位置由 App 自动排版，不要给坐标；引用节点用准确标题；除非方案或用户明确要求立即生成，否则不要调用 generate_image/generate_video/generate_audio/batch_generate/run_workflow/timeline_rough_cut（这些都会弹确认卡，用户确认方案建项目不等于授权生成）——建好节点等用户在画布上生成。方案里有明确人物/场景设定时，可先 create_subject 建主体卡并在提示词里 @主体名 引用；也可以用 create_storyboard 建分镜表节点。若本提示末尾附有【当前技能】，节点提示词按它的方法写。工具报错就看错误修正重试，不要放弃。
     """
 
     /// User prompt for the tool-execution turn after plan confirmation
@@ -211,6 +233,18 @@ struct AttachmentState: Equatable {
 }
 
 extension AssistantFlow {
+    /// Conversation-level reference images are capped like the
+    /// composer/subject card (8): newest wins, so the count shown on
+    /// the confirm button is the count actually injected at build.
+    static func cappedConversationAttachments(
+        existing: [String], adding newFiles: [String]) -> [String] {
+        var out = existing
+        for f in newFiles where !f.isEmpty && !out.contains(f) {
+            out.append(f)
+        }
+        return Array(out.suffix(AttachmentState.maxCount))
+    }
+
     /// OpenAI-compatible vision content parts: text first, then one
     /// image_url part per attached image (data URLs built by caller).
     /// Verified against muse-spark via the muse proxy 2026-12-22.

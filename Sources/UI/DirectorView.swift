@@ -204,9 +204,9 @@ struct DirectorView: View {
                         }
                     }
                     sliderRow("左右", value: charBinding(char.id, \.x),
-                              range: -6...6)
+                              range: -10...10)
                     sliderRow("前后", value: charBinding(char.id, \.z),
-                              range: -5...5)
+                              range: -8...8)
                     sliderRow("朝向", value: charBinding(char.id, \.rotation),
                               range: -180...180)
                 }
@@ -345,7 +345,7 @@ struct DirectorView: View {
                     sliderRow("前后", value: camBinding(camera.id, \.z),
                               range: -4...10)
                     sliderRow("摇镜", value: camBinding(camera.id, \.yaw),
-                              range: -90...90)
+                              range: -180...180)
                     sliderRow("俯仰", value: camBinding(camera.id, \.pitch),
                               range: -40...60)
                     sliderRow("视角", value: camBinding(camera.id, \.fov),
@@ -514,17 +514,50 @@ struct DirectorView: View {
         let shotList = DirectorExport.shotListText(scene: scene)
         store.updateNode(projectID: projectID, nodeID: nodeID) {
             $0.directorJSON = json
-            $0.prompt = shotList
+            // Only seed an empty prompt; never overwrite the
+            // user's own node prompt on every slider tick.
+            if $0.prompt.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty {
+                $0.prompt = shotList
+            }
         }
     }
 
     // MARK: Exports
 
+    private var projectAspect: String {
+        store.project(id: projectID)?.aspectRatio ?? node?.aspectRatio
+            ?? "9:16"
+    }
+
+    /// Center-crop a stage snapshot to the project画幅 so the
+    /// first-frame reference matches the generation aspect.
+    private func croppedToAspect(_ image: UIImage) -> UIImage {
+        let parts = projectAspect.split(separator: ":")
+            .compactMap { Double($0) }
+        guard parts.count == 2, parts[0] > 0, parts[1] > 0,
+              let cg = image.cgImage else { return image }
+        let target = parts[0] / parts[1]
+        let w = Double(cg.width), h = Double(cg.height)
+        let cropW = min(w, h * target)
+        let cropH = min(h, w / target)
+        let rect = CGRect(x: (w - cropW) / 2, y: (h - cropH) / 2,
+                          width: cropW, height: cropH)
+        guard let cropped = cg.cropping(to: rect) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale,
+                       orientation: image.imageOrientation)
+    }
+
     private func exportSnapshot(camera: DirectorCamera?) {
-        guard let camera, let node else { return }
-        guard let image = renderer.snapshot(cameraID: camera.id),
+        guard let camera else { return }
+        guard let node else {
+            notice = "导演台节点已被删除，导出不了"
+            return
+        }
+        guard let raw = renderer.snapshot(cameraID: camera.id),
               let file = MediaProcessing.saveImage(
-                  image, refsDir: store.refsDir, prefix: "director")
+                  croppedToAspect(raw), refsDir: store.refsDir,
+                  prefix: "director")
         else {
             notice = "截图失败：等片场渲染出来再试"
             return
@@ -533,18 +566,24 @@ struct DirectorView: View {
             projectID: projectID, kind: .image,
             title: "\(camera.name) 首帧参考",
             prompt: DirectorExport.firstFramePrompt(
-                scene: scene, camera: camera),
+                scene: scene, camera: camera,
+                aspectRatio: projectAspect),
             file: file, near: node, connectFrom: nodeID)
         notice = "已导出「\(camera.name)」首帧参考图节点（连在导演台后面）"
     }
 
     private func exportPromptNode(camera: DirectorCamera?) {
-        guard let camera, let node else { return }
+        guard let camera else { return }
+        guard let node else {
+            notice = "导演台节点已被删除，导出不了"
+            return
+        }
         let prompt = DirectorExport.firstFramePrompt(
-            scene: scene, camera: camera)
+            scene: scene, camera: camera, aspectRatio: projectAspect)
         let imageNode = CanvasNode(
             kind: .image, title: "\(camera.name) 首帧",
-            prompt: prompt, x: node.x + 280, y: node.y)
+            prompt: prompt, x: node.x + 280, y: node.y,
+            aspectRatio: projectAspect)
         store.mutateProject(id: projectID) { project in
             project.nodes.append(imageNode)
             project.connections.append(
@@ -554,18 +593,23 @@ struct DirectorView: View {
     }
 
     private func exportAllCameras() {
-        guard let node else { return }
+        guard let node else {
+            notice = "导演台节点已被删除，导出不了"
+            return
+        }
         var made = 0
         for (index, camera) in scene.cameras.enumerated() {
-            guard let image = renderer.snapshot(cameraID: camera.id),
+            guard let raw = renderer.snapshot(cameraID: camera.id),
                   let file = MediaProcessing.saveImage(
-                      image, refsDir: store.refsDir, prefix: "director")
+                      croppedToAspect(raw), refsDir: store.refsDir,
+                      prefix: "director")
             else { continue }
             store.addMediaNode(
                 projectID: projectID, kind: .image,
                 title: "\(camera.name) 首帧参考",
                 prompt: DirectorExport.firstFramePrompt(
-                    scene: scene, camera: camera),
+                    scene: scene, camera: camera,
+                    aspectRatio: projectAspect),
                 file: file, near: node, connectFrom: nodeID,
                 offsetIndex: index)
             made += 1

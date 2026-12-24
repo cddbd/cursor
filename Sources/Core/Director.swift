@@ -23,8 +23,24 @@ struct DirectorChar: Identifiable, Codable, Equatable {
     var pose: String = "站立"        // 站立 / 坐 / 走 / 挥手
 
     static let poses = ["站立", "坐", "走", "挥手"]
+    private enum CodingKeys: String, CodingKey {
+        case id, name, x, z, rotation, color, pose
+    }
     /// Standing height used by framing + SceneKit capsule.
     var height: Double { pose == "坐" ? 1.15 : 1.7 }
+}
+
+extension DirectorChar {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil ?? UUID()
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil ?? ""
+        x = (try? c.decodeIfPresent(Double.self, forKey: .x)) ?? nil ?? 0
+        z = (try? c.decodeIfPresent(Double.self, forKey: .z)) ?? nil ?? 0
+        rotation = (try? c.decodeIfPresent(Double.self, forKey: .rotation)) ?? nil ?? 0
+        color = (try? c.decodeIfPresent(String.self, forKey: .color)) ?? nil ?? "orange"
+        pose = (try? c.decodeIfPresent(String.self, forKey: .pose)) ?? nil ?? "站立"
+    }
 }
 
 struct DirectorProp: Identifiable, Codable, Equatable {
@@ -36,6 +52,9 @@ struct DirectorProp: Identifiable, Codable, Equatable {
     var scale: Double = 1
 
     static let kinds = ["桌子", "椅子", "沙发", "柜子", "灯", "树", "车", "柱子"]
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, x, z, rotation, scale
+    }
     /// (width, height, depth) metres at scale 1 — shared by the
     /// SceneKit builder and framing so they never disagree.
     var size: (w: Double, h: Double, d: Double) {
@@ -56,6 +75,18 @@ struct DirectorProp: Identifiable, Codable, Equatable {
     }
 }
 
+extension DirectorProp {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil ?? UUID()
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? nil ?? "桌子"
+        x = (try? c.decodeIfPresent(Double.self, forKey: .x)) ?? nil ?? 0
+        z = (try? c.decodeIfPresent(Double.self, forKey: .z)) ?? nil ?? 0
+        rotation = (try? c.decodeIfPresent(Double.self, forKey: .rotation)) ?? nil ?? 0
+        scale = (try? c.decodeIfPresent(Double.self, forKey: .scale)) ?? nil ?? 1
+    }
+}
+
 struct DirectorCamera: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var name: String
@@ -68,6 +99,9 @@ struct DirectorCamera: Identifiable, Codable, Equatable {
     var shotType: String = "全景"    // 全景 / 中景 / 近景 / 特写
 
     static let shotTypes = ["全景", "中景", "近景", "特写"]
+    private enum CodingKeys: String, CodingKey {
+        case id, name, x, y, z, yaw, pitch, fov, shotType
+    }
     /// Suggested distance (m) + height for a shot type, used when the
     /// user switches 景别 so the framing actually changes.
     static func preset(for shotType: String) -> (distance: Double,
@@ -82,6 +116,21 @@ struct DirectorCamera: Identifiable, Codable, Equatable {
     }
 }
 
+extension DirectorCamera {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil ?? UUID()
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil ?? ""
+        x = (try? c.decodeIfPresent(Double.self, forKey: .x)) ?? nil ?? 0
+        y = (try? c.decodeIfPresent(Double.self, forKey: .y)) ?? nil ?? 1.6
+        z = (try? c.decodeIfPresent(Double.self, forKey: .z)) ?? nil ?? 6
+        yaw = (try? c.decodeIfPresent(Double.self, forKey: .yaw)) ?? nil ?? 0
+        pitch = (try? c.decodeIfPresent(Double.self, forKey: .pitch)) ?? nil ?? 0
+        fov = (try? c.decodeIfPresent(Double.self, forKey: .fov)) ?? nil ?? 55
+        shotType = (try? c.decodeIfPresent(String.self, forKey: .shotType)) ?? nil ?? "全景"
+    }
+}
+
 struct DirectorScene: Codable, Equatable {
     var template: String = "客厅"
     var characters: [DirectorChar] = []
@@ -91,6 +140,9 @@ struct DirectorScene: Codable, Equatable {
 
     static let templates = ["客厅", "办公室", "街道", "教室",
                             "咖啡馆", "舞台", "空场"]
+    private enum CodingKeys: String, CodingKey {
+        case template, characters, props, cameras, duration
+    }
 
     /// Starter set dressing per template (props + floor/wall colors
     /// are derived in DirectorPalette). Characters/cameras survive a
@@ -163,7 +215,7 @@ struct DirectorScene: Codable, Equatable {
     func jsonString() -> String {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
-        guard let data = try? enc.encode(self),
+        guard let data = try? enc.encode(sanitized()),
               let text = String(data: data, encoding: .utf8)
         else { return "" }
         return text
@@ -185,6 +237,40 @@ struct DirectorScene: Codable, Equatable {
     /// model-written JSON must not put a camera at x=1e9).
     func sanitized() -> DirectorScene {
         var out = self
+        // Caps: a hand-edited scene with thousands of nodes would
+        // hang SceneKit rebuilds on every slider tick.
+        out.characters = Array(out.characters.prefix(24))
+        out.props = Array(out.props.prefix(60))
+        out.cameras = Array(out.cameras.prefix(12))
+        var seenIDs = Set<UUID>()
+        for i in out.characters.indices {
+            if seenIDs.contains(out.characters[i].id) {
+                out.characters[i].id = UUID()
+            }
+            seenIDs.insert(out.characters[i].id)
+            if DirectorPalette.characterHex[out.characters[i].color] == nil {
+                out.characters[i].color = "orange"
+            }
+            out.characters[i].name = out.characters[i].name
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        for i in out.props.indices {
+            if seenIDs.contains(out.props[i].id) {
+                out.props[i].id = UUID()
+            }
+            seenIDs.insert(out.props[i].id)
+            if !DirectorProp.kinds.contains(out.props[i].kind) {
+                out.props[i].kind = "桌子"
+            }
+        }
+        for i in out.cameras.indices {
+            if seenIDs.contains(out.cameras[i].id) {
+                out.cameras[i].id = UUID()
+            }
+            seenIDs.insert(out.cameras[i].id)
+            out.cameras[i].name = out.cameras[i].name
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if !Self.templates.contains(out.template) { out.template = "客厅" }
         out.duration = min(45, max(1, out.duration.isFinite
                                    ? out.duration : 6))
@@ -242,6 +328,17 @@ struct DirectorScene: Codable, Equatable {
     }
 }
 
+extension DirectorScene {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        template = (try? c.decodeIfPresent(String.self, forKey: .template)) ?? nil ?? "客厅"
+        characters = (try? c.decodeIfPresent([DirectorChar].self, forKey: .characters)) ?? nil ?? []
+        props = (try? c.decodeIfPresent([DirectorProp].self, forKey: .props)) ?? nil ?? []
+        cameras = (try? c.decodeIfPresent([DirectorCamera].self, forKey: .cameras)) ?? nil ?? []
+        duration = (try? c.decodeIfPresent(Double.self, forKey: .duration)) ?? nil ?? 6
+    }
+}
+
 /// Colors as hex strings so the pure model carries no UIKit.
 /// DirectorView converts; tests just check the keys exist.
 enum DirectorPalette {
@@ -293,9 +390,11 @@ enum DirectorOps {
 
     static func applyingTemplate(_ scene: DirectorScene,
                                  template: String) -> DirectorScene {
+        guard DirectorScene.templates.contains(template) else {
+            return scene.sanitized()
+        }
         var out = scene
-        out.template = DirectorScene.templates.contains(template)
-            ? template : out.template
+        out.template = template
         out.props = DirectorScene.defaultProps(for: out.template)
         return out.sanitized()
     }
@@ -370,11 +469,13 @@ enum DirectorOps {
     static func addingCamera(_ scene: DirectorScene,
                              shotType: String) -> DirectorScene {
         var out = scene
-        let preset = DirectorCamera.preset(for: shotType)
+        let type = DirectorCamera.shotTypes.contains(shotType)
+            ? shotType : "全景"
+        let preset = DirectorCamera.preset(for: type)
         out.cameras.append(DirectorCamera(
-            name: "机位\(out.cameras.count + 1) \(shotType)",
+            name: "机位\(out.cameras.count + 1) \(type)",
             x: 0, y: preset.height, z: preset.distance - 0.5,
-            fov: preset.fov, shotType: shotType))
+            fov: preset.fov, shotType: type))
         return out.sanitized()
     }
 
@@ -392,8 +493,9 @@ enum DirectorOps {
     static func applyingShotType(_ scene: DirectorScene, cameraID: UUID,
                                  shotType: String) -> DirectorScene {
         var out = scene
-        guard let i = out.cameras.firstIndex(where: { $0.id == cameraID })
-        else { return out }
+        guard DirectorCamera.shotTypes.contains(shotType),
+              let i = out.cameras.firstIndex(where: { $0.id == cameraID })
+        else { return out.sanitized() }
         let preset = DirectorCamera.preset(for: shotType)
         let cam = out.cameras[i]
         let length = max(0.001, (cam.x * cam.x + cam.z * cam.z).squareRoot())
@@ -522,7 +624,8 @@ enum DirectorExport {
     /// This is the 两步法精修首帧 input: snapshot for layout, prompt
     /// for the actual generation.
     static func firstFramePrompt(scene: DirectorScene,
-                                 camera: DirectorCamera) -> String {
+                                 camera: DirectorCamera,
+                                 aspectRatio: String = "9:16") -> String {
         let visible = DirectorFramingMath.visible(
             scene: scene, camera: camera)
         var parts: [String] = []
@@ -543,7 +646,16 @@ enum DirectorExport {
         if !propNames.isEmpty {
             parts.append("场景陈设：\(propNames.joined(separator: "、"))")
         }
-        parts.append("电影感布光，人物站位与参考图一致，竖版构图")
+        let orientation: String
+        switch aspectRatio {
+        case "16:9", "21:9", "3:2", "4:3", "5:4":
+            orientation = "横版构图"
+        case "1:1":
+            orientation = "方形构图"
+        default:
+            orientation = "竖版构图"
+        }
+        parts.append("电影感布光，人物站位与参考图一致，\(orientation)（\(aspectRatio)）")
         return parts.joined(separator: "，")
     }
 }

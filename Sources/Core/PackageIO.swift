@@ -29,12 +29,25 @@ extension AppStore {
         case "desktop":
             data = try ProjectPackage.exportDesktopJSON(project: project)
             filename = "\(base)-桌面画布.json"
-        default:
+        case "zip":
             data = try ProjectPackage.exportZip(project: project,
                                                 refsDir: refsDir)
             filename = "\(base).zip"
+        default:
+            throw PackageError(message: "不支持的导出格式：\(format)")
         }
-        let url = exportDirectory().appendingPathComponent(filename)
+        // Never overwrite a file a share sheet may still be reading.
+        var url = exportDirectory().appendingPathComponent(filename)
+        if FileManager.default.fileExists(atPath: url.path) {
+            let stem = (filename as NSString).deletingPathExtension
+            let ext = (filename as NSString).pathExtension
+            var n = 2
+            while FileManager.default.fileExists(atPath: url.path) {
+                url = exportDirectory().appendingPathComponent(
+                    ext.isEmpty ? "\(stem)-\(n)" : "\(stem)-\(n).\(ext)")
+                n += 1
+            }
+        }
         try data.write(to: url, options: [.atomic])
         return url
     }
@@ -104,6 +117,11 @@ extension AppStore {
         -> ProjectPackage.ImportResult {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if let size = (try? FileManager.default
+            .attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
+           size.intValue > 512 * 1024 * 1024 {
+            throw PackageError(message: "文件超过 512MB，导入不了")
+        }
         let data = try Data(contentsOf: url)
         let result = try ProjectPackage.importProject(
             data: data, refsDir: refsDir)

@@ -44,17 +44,19 @@ struct AssistantView: View {
     @EnvironmentObject var store: AppStore
     var openProject: (UUID) -> Void
     private static let greeting = "先聊聊你的想法，我出方案，你点头我再建项目拆分镜。点下面的灵感起点，或者直接说你想拍什么。"
-    @State private var messages: [ChatMessage] = [
-        ChatMessage(role: "assistant", text: AssistantView.greeting)
-    ]
+    @State private var messages: [ChatMessage] =
+        AssistantView.loadPersistedMessages()
+    @State private var attachmentNotice: String? = nil
     @State private var input = ""
     @State private var busy = false          // discussing / streaming a reply
     @State private var building = false      // confirmed: building project
-    @State private var confirmedPlanIDs: Set<UUID> = []
+    @State private var confirmedPlanIDs: Set<UUID> =
+        AssistantView.loadPersistedConfirmed()
     @State private var selectedStyles: Set<String> = []
     @State private var attachments = AttachmentState()
     /// All reference images sent in this conversation (for build).
-    @State private var conversationAttachments: [String] = []
+    @State private var conversationAttachments: [String] =
+        AssistantView.loadPersistedAttachments()
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
     @State private var showNewProject = false
@@ -103,6 +105,7 @@ struct AssistantView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: messages.count) { _ in
+                    persistSession()
                     withAnimation { proxy.scrollTo(messages.last?.id, anchor: .bottom) }
                 }
                 .onChange(of: busy) { _ in
@@ -164,6 +167,22 @@ struct AssistantView: View {
                     .foregroundColor(Theme.accent)
                 }
                 ratioRow
+                if let attachmentNotice {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.circle")
+                            .font(.caption)
+                        Text(attachmentNotice).font(.caption)
+                        Spacer()
+                        Button {
+                            self.attachmentNotice = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .foregroundColor(Theme.accent)
+                }
                 if attachments.count > 0 { attachmentStrip }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -220,6 +239,10 @@ struct AssistantView: View {
                     Label("新建项目", systemImage: "folder.badge.plus")
                 }
                 Button {
+                    // Never reset under a running reply/build: the
+                    // in-flight turn would land in the new session
+                    // and its tools would keep executing.
+                    guard !busy, !building else { return }
                     resolveConfirmation(false)
                     messages = [ChatMessage(role: "assistant", text: AssistantView.greeting)]
                     confirmedPlanIDs = []
@@ -228,7 +251,9 @@ struct AssistantView: View {
                     attachments.clear()
                     conversationAttachments = []
                     store.agentReferenceFiles = []
+                    persistSession()
                 } label: { Image(systemName: "square.and.pencil") }
+                .disabled(busy || building)
             }
         }
         .photosPicker(isPresented: $showPhotoPicker,
@@ -249,7 +274,14 @@ struct AssistantView: View {
                     .environmentObject(store)
             }
         }
-        .onAppear { consumePendingInput() }
+        .onAppear {
+            consumePendingInput()
+            if store.agentReferenceFiles.isEmpty {
+                store.agentReferenceFiles = conversationAttachments
+            }
+        }
+        .onChange(of: busy) { if !$0 { persistSession() } }
+        .onChange(of: building) { if !$0 { persistSession() } }
         .onChange(of: store.pendingAssistantInput) { _ in
             consumePendingInput()
         }
@@ -267,13 +299,78 @@ struct AssistantView: View {
         }
     }
 
+    // MARK: Session persistence
+    // Desktop keeps persistent assistant sessions; the phone keeps
+    // the current conversation (text turns only — tool/plan/confirm
+    // cards are transient) across tab switches and relaunches.
+    private static let sessionKey = "assistantSessionV1"
+
+    private static func loadPersisted() -> [String: Any] {
+        guard let data = UserDefaults.standard.data(forKey: sessionKey),
+              let obj = (try? JSONSerialization.jsonObject(with: data))
+                  as? [String: Any] else { return [:] }
+        return obj
+    }
+    private static func loadPersistedMessages() -> [ChatMessage] {
+        let raw = loadPersisted()["messages"] as? [[String: Any]] ?? []
+        let msgs: [ChatMessage] = raw.compactMap { d in
+            guard let role = d["role"] as? String,
+                  let text = d["text"] as? String,
+                  role == "user" || role == "assistant" else { return nil }
+            return ChatMessage(
+                id: (d["id"] as? String).flatMap(UUID.init(uuidString:))
+                    ?? UUID(),
+                role: role, text: text,
+                isStoryboardResult: d["result"] as? Bool ?? false,
+                isPlan: d["plan"] as? Bool ?? false,
+                projectID: (d["project"] as? String)
+                    .flatMap(UUID.init(uuidString:)),
+                attachmentFiles: d["files"] as? [String] ?? [])
+        }
+        return msgs.isEmpty
+            ? [ChatMessage(role: "assistant", text: greeting)] : msgs
+    }
+    private static func loadPersistedAttachments() -> [String] {
+        Array((loadPersisted()["attachments"] as? [String] ?? [])
+            .suffix(AttachmentState.maxCount))
+    }
+    private static func loadPersistedConfirmed() -> Set<UUID> {
+        Set((loadPersisted()["confirmed"] as? [String] ?? [])
+            .compactMap(UUID.init(uuidString:)))
+    }
+    private func persistSession() {
+        let stored: [[String: Any]] = messages
+            .filter { $0.role == "user" || $0.role == "assistant" }
+            .suffix(100)
+            .map { msg in
+                var d: [String: Any] = [
+                    "id": msg.id.uuidString, "role": msg.role,
+                    "text": msg.text, "plan": msg.isPlan,
+                    "result": msg.isStoryboardResult,
+                    "files": msg.attachmentFiles]
+                if let pid = msg.projectID {
+                    d["project"] = pid.uuidString
+                }
+                return d
+            }
+        let obj: [String: Any] = [
+            "messages": stored,
+            "attachments": conversationAttachments,
+            "confirmed": confirmedPlanIDs.map { $0.uuidString }]
+        if let data = try? JSONSerialization.data(withJSONObject: obj) {
+            UserDefaults.standard.set(data, forKey: Self.sessionKey)
+        }
+    }
+
     /// 案例「让 Agent 照着做」: adopt the pending idea into the
     /// composer (never auto-send — discuss first).
     private func consumePendingInput() {
         guard let pending = store.pendingAssistantInput,
               !pending.isEmpty else { return }
         store.pendingAssistantInput = nil
-        input = pending
+        let draft = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        input = draft.isEmpty || draft == pending
+            ? pending : draft + "\n" + pending
         inputFocused = true
     }
 
@@ -321,8 +418,12 @@ struct AssistantView: View {
                                 GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 ForEach(AssistantPresets.all) { preset in
                     Button {
-                        // Fill the composer only — never auto-send or build.
-                        input = preset.prompt
+                        // Fill the composer only — never auto-send or
+                        // build, and never clobber a typed draft.
+                        let draft = input.trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        input = draft.isEmpty ? preset.prompt
+                            : draft + "\n" + preset.prompt
                         inputFocused = true
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
@@ -388,7 +489,10 @@ struct AssistantView: View {
                         attachmentThumb(file, size: 56)
                         Button {
                             attachments.remove(file)
-                            store.agentReferenceFiles = attachments.files
+                            store.agentReferenceFiles =
+                                AssistantFlow.cappedConversationAttachments(
+                                    existing: conversationAttachments,
+                                    adding: attachments.files)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption).foregroundColor(.white)
@@ -423,10 +527,14 @@ struct AssistantView: View {
     /// Load picked photos, downscale to <=1280 long edge JPEG, save
     /// into refs, append to composer attachments (cap 8).
     private func addAttachments(_ items: [PhotosPickerItem]) async {
+        var failed = 0
+        var overflow = 0
         for item in items {
-            if attachments.isFull { break }
+            if attachments.isFull { overflow += 1; continue }
             guard let data = try? await item.loadTransferable(type: Data.self),
-                  let image = UIImage(data: data) else { continue }
+                  let image = UIImage(data: data) else {
+                failed += 1; continue
+            }
             let maxEdge: CGFloat = 1280
             let scale = min(1, maxEdge / max(image.size.width,
                                              image.size.height))
@@ -436,10 +544,24 @@ struct AssistantView: View {
                 image.draw(in: CGRect(origin: .zero, size: target))
             }
             guard let jpeg = resized.jpegData(compressionQuality: 0.85),
-                  let file = store.saveAttachment(jpeg) else { continue }
-            attachments.add([file])
+                  let file = store.saveAttachment(jpeg) else {
+                failed += 1; continue
+            }
+            if attachments.add([file]) == 0 { overflow += 1 }
         }
-        store.agentReferenceFiles = attachments.files
+        // Union with references already sent in this conversation —
+        // picking more photos must not drop the earlier ones.
+        store.agentReferenceFiles =
+            AssistantFlow.cappedConversationAttachments(
+                existing: conversationAttachments,
+                adding: attachments.files)
+        var notes: [String] = []
+        if failed > 0 { notes.append("\(failed) 张图片没读进来") }
+        if overflow > 0 {
+            notes.append("参考图最多 \(AttachmentState.maxCount) 张，\(overflow) 张没加上")
+        }
+        attachmentNotice = notes.isEmpty ? nil
+            : notes.joined(separator: "；") + "，现在共 \(attachments.count) 张"
     }
 
     private func styleChip(_ style: String) -> some View {
@@ -630,9 +752,9 @@ struct AssistantView: View {
         statusText = "正在想方案…"
         inputFocused = false
         attachments.clear()
-        for f in sentFiles where !conversationAttachments.contains(f) {
-            conversationAttachments.append(f)
-        }
+        conversationAttachments =
+            AssistantFlow.cappedConversationAttachments(
+                existing: conversationAttachments, adding: sentFiles)
         store.agentReferenceFiles = conversationAttachments
         messages.append(ChatMessage(role: "user", text: text,
                                     attachmentFiles: sentFiles))
@@ -683,6 +805,9 @@ struct AssistantView: View {
                     messages.append(ChatMessage(
                         id: replyID, role: "assistant", text: full,
                         isPlan: AssistantFlow.looksLikePlan(full)))
+                } else {
+                    messages.append(ChatMessage(role: "assistant",
+                        text: "模型没返回内容，方案没出成。再发一次试试，或者换个说法。"))
                 }
             } catch {
                 messages.append(ChatMessage(role: "assistant",
@@ -724,18 +849,41 @@ struct AssistantView: View {
     /// Inline confirm card for gated tools in ad-hoc chat. The agent
     /// loop suspends here until the user taps 确认执行 / 取消.
     private func requestConfirmation(_ calls: [ToolCallRequest]) async -> Bool {
-        let gated = calls.filter { AgentTools.isGated($0.name) }
-        let lines = gated.map { call -> String in
+        // List the whole batch: approval executes every call in it,
+        // not just the gated ones that triggered the card.
+        let lines = calls.map { call -> String in
             let args = (try? AgentTools.parseArguments(call.argumentsJSON)) ?? [:]
-            let target = AgentTools.optString(args, "node")
+            var target = AgentTools.optString(args, "node")
                 ?? AgentTools.optString(args, "group")
-                ?? AgentTools.optString(args, "workflow") ?? ""
-            return "· \(AgentTools.label(for: call.name))「\(target)」"
+                ?? AgentTools.optString(args, "workflow")
+                ?? AgentTools.optString(args, "title") ?? ""
+            if call.name == "batch_generate" {
+                target = "全部未生成节点（"
+                    + (AgentTools.optString(args, "kind") ?? "all") + "）"
+            }
+            if call.name == "run_workflow", target.isEmpty {
+                if let nodes = args["nodes"] as? [Any], !nodes.isEmpty {
+                    target = "\(nodes.count) 个节点"
+                } else {
+                    target = "当前项目全部可生成节点"
+                }
+            }
+            if call.name == "mcp_call" {
+                target = (AgentTools.optString(args, "server") ?? "")
+                    + " / " + (AgentTools.optString(args, "tool") ?? "")
+            }
+            if call.name == "timeline_rough_cut" {
+                target = "替换现有时间线"
+            }
+            let mark = AgentTools.isGated(call.name) ? "⚠ " : ""
+            return "· " + mark + AgentTools.label(for: call.name)
+                + (target.isEmpty ? "" : "「\(target)」")
         }
         let msg = ChatMessage(
             role: "confirm",
-            text: "助手想执行：\n" + lines.joined(separator: "\n")
-                + "\n生成会消耗额度，删除不可恢复。")
+            text: "助手想执行这一批（共 \(calls.count) 步，⚠ 为需确认项）：\n"
+                + lines.joined(separator: "\n")
+                + "\n生成会消耗额度，删除/粗剪替换不可恢复。取消则整批都不执行。")
         pendingConfirmID = msg.id
         messages.append(msg)
         statusText = "等你确认…"
@@ -759,14 +907,14 @@ struct AssistantView: View {
         inputFocused = false
         planMessageID = nil
         attachments.clear()
-        for f in sentFiles where !conversationAttachments.contains(f) {
-            conversationAttachments.append(f)
-        }
+        conversationAttachments =
+            AssistantFlow.cappedConversationAttachments(
+                existing: conversationAttachments, adding: sentFiles)
         store.agentReferenceFiles = conversationAttachments
         messages.append(ChatMessage(
             role: "user",
             text: AssistantFlow.outgoingText(
-                raw, styles: [], ratio: store.composerAspect,
+                raw, styles: styles, ratio: store.composerAspect,
                 attachmentCount: sentFiles.count),
             attachmentFiles: sentFiles))
         var history: [[String: Any]] = [
@@ -775,7 +923,26 @@ struct AssistantView: View {
         history += messages
             .filter { $0.role == "user" || $0.role == "assistant" }
             .suffix(10)
-            .map { ["role": $0.role, "content": $0.text] as [String: Any] }
+            .map { msg -> [String: Any] in
+                // Latest turn carries the actual images (vision),
+                // same as the discussion path — the text says
+                // 参考图已附，so the model must really see them.
+                if msg.id == messages.last?.id,
+                   !msg.attachmentFiles.isEmpty {
+                    let urls = msg.attachmentFiles.compactMap { file in
+                        store.attachmentData(file).map {
+                            "data:image/jpeg;base64,"
+                                + $0.base64EncodedString()
+                        }
+                    }
+                    if !urls.isEmpty {
+                        return ["role": msg.role,
+                                "content": AssistantFlow.visionContent(
+                                    text: msg.text, imageDataURLs: urls)]
+                    }
+                }
+                return ["role": msg.role, "content": msg.text]
+            }
         Task {
             do {
                 let outcome = try await store.runAgent(
@@ -784,9 +951,10 @@ struct AssistantView: View {
                     confirmHandler: { calls in
                         await requestConfirmation(calls)
                     })
-                let text = outcome.text.isEmpty
-                    ? "执行完了（\(outcome.executedCount) 步），画布上能看到结果。"
-                    : outcome.text
+                var text = outcome.text
+                if outcome.failedCount > 0, !outcome.cancelled {
+                    text += "\n（其中 \(outcome.failedCount) 步失败，原因在上面的工具卡里）"
+                }
                 messages.append(ChatMessage(
                     role: "assistant", text: text,
                     isStoryboardResult: outcome.createdProjectID != nil,
@@ -819,10 +987,15 @@ struct AssistantView: View {
                 ratio: ratio, attachmentCount: referenceFiles.count)],
         ]
         do {
+            // Confirming the plan authorizes BUILDING nodes, not
+            // spending generation quota: gated tools still get a
+            // real confirm card if the model calls them.
             let outcome = try await store.runAgent(
                 messages: history, authorized: true,
                 onEvent: { event in handleAgentEvent(event) },
-                confirmHandler: { _ in true })
+                confirmHandler: { calls in
+                    await requestConfirmation(calls)
+                })
             if let pid = outcome.createdProjectID {
                 store.applyComposerContext(
                     projectID: pid, ratio: ratio,
@@ -830,21 +1003,32 @@ struct AssistantView: View {
             }
             if let pid = outcome.createdProjectID,
                let project = store.project(id: pid), !project.nodes.isEmpty {
+                // Factual counts from the store, whatever the model
+                // claimed in its summary.
+                let facts = "项目「\(project.name)」现在有 \(project.nodes.count) 个节点、\(project.connections.count) 条连线"
+                    + (outcome.failedCount > 0
+                       ? "，\(outcome.failedCount) 步工具失败（看上面的工具卡）" : "")
+                    + "。打开画布点节点就能逐个生成。"
                 let summary = outcome.text.isEmpty
-                    ? "按方案建好了：项目「\(project.name)」，\(project.nodes.count) 个节点竖排在画布里。打开画布点节点就能逐个生成。"
-                    : outcome.text
+                    ? "按方案建好了：" + facts
+                    : outcome.text + "\n" + facts
                 messages.append(ChatMessage(
                     role: "assistant", text: summary,
                     isStoryboardResult: true, projectID: pid))
                 return true
             }
             if let pid = outcome.createdProjectID {
-                // Project exists but no nodes: report honestly, no dup.
+                // Project exists but no nodes: report honestly and
+                // mark the plan consumed — re-confirming would
+                // create a duplicate project.
                 messages.append(ChatMessage(
                     role: "assistant",
-                    text: "项目建了但节点没建完（工具执行 \(outcome.executedCount) 步）。打开画布看看，或者再点一次确认重试。",
+                    text: "项目建了但节点没建完（工具执行 \(outcome.executedCount) 步"
+                        + (outcome.failedCount > 0
+                           ? "，\(outcome.failedCount) 步失败" : "")
+                        + "）。打开画布看看，或者直接跟我说「把分镜节点补上」，不要重复确认方案（会再建一个项目）。",
                     isStoryboardResult: true, projectID: pid))
-                return false
+                return true
             }
             // No project at all: model didn't use tools — JSON fallback.
             statusText = "工具没建起来，换分镜拆解补建…"
@@ -897,15 +1081,16 @@ struct AssistantView: View {
         input = ""; building = true
         inputFocused = false
         attachments.clear()
-        for f in sentFiles where !conversationAttachments.contains(f) {
-            conversationAttachments.append(f)
-        }
+        conversationAttachments =
+            AssistantFlow.cappedConversationAttachments(
+                existing: conversationAttachments, adding: sentFiles)
         store.agentReferenceFiles = conversationAttachments
         messages.append(ChatMessage(role: "user", text: text,
                                     attachmentFiles: sentFiles))
+        let planStyles = styles
         Task {
             _ = await executePlanWithTools(plan: text, conversation: [],
-                                           planStyles: styles)
+                                           planStyles: planStyles)
             building = false
         }
     }

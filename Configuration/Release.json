@@ -1,6 +1,6 @@
 {
-  "version": "2.0.2",
-  "build": 8,
+  "version": "2.1.0",
+  "build": 9,
   "repository": "cddbd/beeftv-mobile",
   "minimumOSVersion": "16.0",
   "minimumBuildSDK": "17.0"

@@ -47,14 +47,23 @@ enum CrashReporter {
             .appendingPathComponent("last-crash.txt")
     }
     static func install() {
+        // Chain any previous handler instead of replacing it.
+        // Note: this catches NSExceptions only; Swift fatal errors
+        // and signals do not produce a report (UI says so honestly).
+        let previous = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler { ex in
             let text = "\(Date())\n\(ex.name.rawValue)\n\(ex.reason ?? "")\n" +
                 ex.callStackSymbols.joined(separator: "\n")
             try? text.write(to: CrashReporter.fileURL, atomically: true, encoding: .utf8)
+            previous?(ex)
         }
     }
     static var lastCrash: String? {
-        try? String(contentsOf: fileURL, encoding: .utf8)
+        guard let text = try? String(contentsOf: fileURL, encoding: .utf8),
+              !text.trimmingCharacters(
+                  in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return text
     }
     static func clear() { try? FileManager.default.removeItem(at: fileURL) }
 }
@@ -77,7 +86,21 @@ enum ExportState: Equatable {
 @MainActor
 final class AppStore: ObservableObject {
     @Published var projects: [Project] = []
-    @Published var currentProjectID: UUID?
+    @Published var currentProjectID: UUID? {
+        didSet {
+            if let currentProjectID {
+                UserDefaults.standard.set(
+                    currentProjectID.uuidString,
+                    forKey: "currentProjectID")
+            } else {
+                UserDefaults.standard.removeObject(
+                    forKey: "currentProjectID")
+            }
+        }
+    }
+    /// Last persistence failure, surfaced in Settings instead of
+    /// silently losing every save.
+    @Published var lastSaveError: String? = nil
     /// Phase 4 channels. baseURL/textModel/.../apiKey below are the
     /// ACTIVE channel's mirror: existing call sites keep working, edits
     /// sync back into the channel, switchChannel reloads the mirror.
@@ -183,11 +206,23 @@ final class AppStore: ObservableObject {
     /// capabilities cached from the last /health. Glue in
     /// BackendRuntime.swift.
     @Published var backendURL: String = "https://beeftv.7myz.cn" {
-        didSet { UserDefaults.standard.set(backendURL,
-                                           forKey: "backendURL") }
+        didSet {
+            UserDefaults.standard.set(backendURL, forKey: "backendURL")
+            // Capabilities/status belong to the old endpoint.
+            if oldValue != backendURL {
+                backendCapabilities = nil
+                backendStatus = nil
+            }
+        }
     }
     @Published var backendToken: String = "" {
-        didSet { Keychain.save(backendToken, account: "backend-token") }
+        didSet {
+            Keychain.save(backendToken, account: "backend-token")
+            if oldValue != backendToken {
+                backendCapabilities = nil
+                backendStatus = nil
+            }
+        }
     }
     @Published var backendCapabilities: BackendCapabilities? = nil
     @Published var backendStatus: String? = nil
@@ -263,11 +298,28 @@ final class AppStore: ObservableObject {
             }
             loadedChannels = [migrated]
         }
+        // Repair duplicate ids / empty key refs from corrupt JSON:
+        // two channels sharing an id or keychain account would
+        // overwrite each other's key.
+        var seenChannelIDs = Set<UUID>()
+        for i in loadedChannels.indices {
+            if seenChannelIDs.contains(loadedChannels[i].id) {
+                loadedChannels[i].id = UUID()
+            }
+            seenChannelIDs.insert(loadedChannels[i].id)
+            if loadedChannels[i].apiKeyRef.isEmpty {
+                loadedChannels[i].apiKeyRef =
+                    "channel-\(loadedChannels[i].id.uuidString)"
+            }
+        }
         channels = loadedChannels
         let savedActive = d.string(forKey: "activeChannelID")
             .flatMap { UUID(uuidString: $0) }
-        let active = loadedChannels.first(where: { $0.id == savedActive })
+        let active = loadedChannels.first(where: {
+                $0.id == savedActive && $0.enabled
+            })
             ?? loadedChannels.first(where: { $0.enabled })
+            ?? loadedChannels.first(where: { $0.id == savedActive })
             ?? loadedChannels[0]
         activeChannelID = active.id
         baseURL = active.baseURL
@@ -296,9 +348,18 @@ final class AppStore: ObservableObject {
             enabledSkillIDs = Set(SkillCatalog.builtin.map { $0.id })
         }
         // Phase 7: backend service + sync bookkeeping + MCP servers.
+        // 2.0.1 migration: installs that never had a backend URL
+        // get the default once. After that, clearing the field is
+        // a deliberate "no backend" and must stick across launches.
         let savedBackendURL = d.string(forKey: "backendURL") ?? ""
-        backendURL = savedBackendURL.isEmpty
-            ? "https://beeftv.7myz.cn" : savedBackendURL
+        if savedBackendURL.isEmpty
+            && !d.bool(forKey: "backendDefaultMigrated") {
+            backendURL = "https://beeftv.7myz.cn"
+            d.set(backendURL, forKey: "backendURL")
+        } else {
+            backendURL = savedBackendURL
+        }
+        d.set(true, forKey: "backendDefaultMigrated")
         backendToken = Keychain.load(account: "backend-token")
         if let saved = d.dictionary(forKey: "syncRevisions")
             as? [String: Int] {
@@ -322,6 +383,9 @@ final class AppStore: ObservableObject {
         composerAspect = ParamCompat.sanitizeAspect(
             d.string(forKey: "composerAspect") ?? "9:16")
         load()
+        // Nodes killed mid-generation with a persisted task id
+        // resume polling instead of staying failed-interrupted.
+        resumeInterruptedGenerations()
     }
 
     var currentProject: Project? {
@@ -346,84 +410,91 @@ final class AppStore: ObservableObject {
 
     private func load() {
         let fm = FileManager.default
-        if let data = try? Data(contentsOf: fileURL) {
+        if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
             let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-            if let decoded = try? dec.decode([Project].self, from: data), !decoded.isEmpty {
-                projects = decoded
-                // A node left mid-generation by a previous session is not still running.
-                for pi in projects.indices {
-                    for ni in projects[pi].nodes.indices
-                    where projects[pi].nodes[ni].status == .running || projects[pi].nodes[ni].status == .queued {
-                        projects[pi].nodes[ni].status = .failed
-                        projects[pi].nodes[ni].errorMessage = "上次生成被中断，可重试"
+            var decoded = try? dec.decode([Project].self, from: data)
+            if decoded == nil {
+                // Salvage per project: one corrupt element must not
+                // nuke the whole library.
+                if let array = (try? JSONSerialization.jsonObject(
+                    with: data)) as? [Any] {
+                    var salvaged: [Project] = []
+                    for element in array {
+                        guard let elementData = try? JSONSerialization
+                            .data(withJSONObject: element),
+                              let project = try? dec.decode(
+                                  Project.self, from: elementData)
+                        else { continue }
+                        salvaged.append(project)
                     }
+                    if !salvaged.isEmpty { decoded = salvaged }
                 }
-                // 坏坐标（NaN/无穷/天文数字）会让节点渲染到屏幕外，载入时修复
-                for pi in projects.indices {
-                    for ni in projects[pi].nodes.indices {
-                        let n = projects[pi].nodes[ni]
-                        if !n.x.isFinite || !n.y.isFinite || abs(n.x) > 100000 || abs(n.y) > 100000 {
-                            projects[pi].nodes[ni].x = 40 + Double(ni % 2) * 260
-                            projects[pi].nodes[ni].y = 60 + Double(ni / 2) * 300
+            }
+            if let decoded {
+                // An empty array is a legitimate state (user deleted
+                // every project) — never resurrect the sample.
+                var seenIDs = Set<UUID>()
+                projects = decoded.map { project in
+                    var p = project.sanitizedForPersistence()
+                    if seenIDs.contains(p.id) { p.id = UUID() }
+                    seenIDs.insert(p.id)
+                    for ni in p.nodes.indices
+                    where p.nodes[ni].status == .running
+                        || p.nodes[ni].status == .queued {
+                        if p.nodes[ni].canResumeGeneration {
+                            // Keep queued/running: init resumes
+                            // polling genTaskID (404 -> uncertain,
+                            // never a silent resubmit).
+                            p.nodes[ni].errorMessage = nil
+                        } else {
+                            p.nodes[ni].status = .failed
+                            p.nodes[ni].errorMessage = "上次生成被中断，可重试"
                         }
                     }
-                }
-                // Phase 2 迁移修复：镜头重编号、悬空 group/subject 引用清掉、
-                // 上次会话中断的镜头生成状态复位。
-                for pi in projects.indices {
-                    let groupIDs = Set(projects[pi].nodes
-                        .filter { $0.kind == .group }.map { $0.id })
-                    let subjectIDs = Set(projects[pi].subjects.map { $0.id })
-                    let nodeIDs = Set(projects[pi].nodes.map { $0.id })
-                    for ni in projects[pi].nodes.indices {
-                        if let gid = projects[pi].nodes[ni].groupID,
-                           !groupIDs.contains(gid) {
-                            projects[pi].nodes[ni].groupID = nil
+                    let resumableIDs = Set(p.nodes
+                        .filter { $0.canResumeGeneration }
+                        .map { $0.id })
+                    for ni in p.nodes.indices {
+                        let n = p.nodes[ni]
+                        if abs(n.x) > 100000 || abs(n.y) > 100000 {
+                            p.nodes[ni].x = 40 + Double(ni % 2) * 260
+                            p.nodes[ni].y = 60 + Double(ni / 2) * 300
                         }
-                        if let sid = projects[pi].nodes[ni].subjectID,
-                           !subjectIDs.contains(sid) {
-                            projects[pi].nodes[ni].subjectID = nil
-                        }
-                        if !projects[pi].nodes[ni].shots.isEmpty {
-                            projects[pi].nodes[ni].shots = ShotOps.renumber(
-                                projects[pi].nodes[ni].shots.map { shot in
+                        if !p.nodes[ni].shots.isEmpty {
+                            p.nodes[ni].shots = ShotOps.renumber(
+                                p.nodes[ni].shots.map { shot in
                                     var m = shot
-                                    if m.status == "running" || m.status == "queued" {
-                                        m.status = "failed"
-                                    }
-                                    if let img = m.imageNodeID, !nodeIDs.contains(img) {
-                                        m.imageNodeID = nil
-                                    }
-                                    if let vid = m.videoNodeID, !nodeIDs.contains(vid) {
-                                        m.videoNodeID = nil
+                                    if m.status == "running"
+                                        || m.status == "queued" {
+                                        let linked = [m.imageNodeID,
+                                                      m.videoNodeID]
+                                            .compactMap { $0 }
+                                        if !linked.contains(where: {
+                                            resumableIDs.contains($0)
+                                        }) {
+                                            m.status = "failed"
+                                        }
                                     }
                                     return m
                                 })
                         }
                     }
+                    return p
                 }
-                // Phase 3 迁移修复：时间线数值清洗，悬空 nodeID 清掉
-                // （片段自带 sourceURL/sourceFile 快照，导出不受影响）。
-                for pi in projects.indices {
-                    var doc = TimelineOps.sanitized(projects[pi].timeline)
-                    let nodeIDs = Set(projects[pi].nodes.map { $0.id })
-                    for ti in doc.tracks.indices {
-                        for ci in doc.tracks[ti].clips.indices {
-                            if let nid = doc.tracks[ti].clips[ci].nodeID,
-                               !nodeIDs.contains(nid) {
-                                doc.tracks[ti].clips[ci].nodeID = nil
-                            }
-                        }
-                    }
-                    projects[pi].timeline = doc
-                }
-                currentProjectID = projects.first?.id
+                let savedCurrent = UserDefaults.standard
+                    .string(forKey: "currentProjectID")
+                    .flatMap { UUID(uuidString: $0) }
+                currentProjectID = projects.first(
+                    where: { $0.id == savedCurrent })?.id
+                    ?? projects.first?.id
                 return
             }
-            // Corrupt cache: keep a copy for inspection, never crash-loop on it.
+            // Corrupt cache: keep a copy for inspection, never
+            // crash-loop on it.
             let backup = fileURL.deletingLastPathComponent()
-                .appendingPathComponent("projects-corrupt-\(Int(Date().timeIntervalSince1970)).json")
-            try? fm.moveItem(at: fileURL, to: backup)
+                .appendingPathComponent(
+                    "projects-corrupt-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).json")
+            try? fm.copyItem(at: fileURL, to: backup)
         }
         projects = [Self.sampleProject()]
         currentProjectID = projects.first?.id
@@ -438,11 +509,33 @@ final class AppStore: ObservableObject {
             self?.saveNow()
         }
     }
-    private func saveNow() {
+
+    /// Write immediately (app backgrounding / termination): the
+    /// 400ms debounce must not be the difference between keeping
+    /// and losing the last edit when the user swipes the app away.
+    func flushSave() {
+        saveTask?.cancel()
+        saveTask = nil
+        saveNow()
+    }
+
+    @discardableResult
+    private func saveNow() -> Bool {
+        // Sanitize in memory too, so disk and UI never diverge and
+        // a non-finite double can never fail the whole encode.
+        let cleaned = projects.map { $0.sanitizedForPersistence() }
+        if cleaned != projects { projects = cleaned }
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
         enc.outputFormatting = [.sortedKeys]
-        guard let data = try? enc.encode(projects) else { return }
-        try? data.write(to: fileURL, options: [.atomic])
+        do {
+            let data = try enc.encode(projects)
+            try data.write(to: fileURL, options: [.atomic])
+            lastSaveError = nil
+            return true
+        } catch {
+            lastSaveError = "项目保存失败：\(error.localizedDescription)"
+            return false
+        }
     }
 
     static func sampleProject() -> Project {
@@ -477,8 +570,11 @@ final class AppStore: ObservableObject {
     }
     func project(id: UUID) -> Project? { projects.first(where: { $0.id == id }) }
     func renameProject(id: UUID, name: String) {
-        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
-        projects[i].name = name; projects[i].updatedAt = Date(); save()
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let i = projects.firstIndex(where: { $0.id == id }),
+              projects[i].name != trimmed else { return }
+        projects[i].name = trimmed; projects[i].updatedAt = Date(); save()
     }
     func duplicateProject(id: UUID) {
         guard let src = projects.first(where: { $0.id == id }) else { return }
@@ -527,28 +623,45 @@ final class AppStore: ObservableObject {
         projects.insert(copy, at: 0); save()
     }
     func deleteProject(id: UUID) {
+        guard projects.contains(where: { $0.id == id }) else { return }
         projects.removeAll(where: { $0.id == id })
         if currentProjectID == id { currentProjectID = projects.first?.id }
+        if pendingOpenProjectID == id { pendingOpenProjectID = nil }
+        syncRevisions.removeValue(forKey: id.uuidString)
+        syncStamps.removeValue(forKey: id.uuidString)
+        if exportProjectID == id {
+            if exportState.isRunning { cancelExport() }
+            exportState = .idle
+            exportProjectID = nil
+        }
         save()
     }
 
     // MARK: Node / connection mutation on current project
+    /// No-op mutations must not bump updatedAt (sync would call the
+    /// project dirty and the project list would lie about recency).
     func mutateProject(id: UUID, _ body: (inout Project) -> Void) {
         guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        let before = projects[i]
         body(&projects[i])
+        guard projects[i] != before else { return }
         projects[i].updatedAt = Date()
         save()
     }
     func mutateCurrent(_ body: (inout Project) -> Void) {
         guard let i = currentIndex else { return }
+        let before = projects[i]
         body(&projects[i])
+        guard projects[i] != before else { return }
         projects[i].updatedAt = Date()
         save()
     }
     func updateNode(projectID: UUID, nodeID: UUID, _ body: (inout CanvasNode) -> Void) {
         guard let pi = projects.firstIndex(where: { $0.id == projectID }),
               let ni = projects[pi].nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        let before = projects[pi].nodes[ni]
         body(&projects[pi].nodes[ni])
+        guard projects[pi].nodes[ni] != before else { return }
         projects[pi].updatedAt = Date()
         save()
     }
@@ -562,19 +675,46 @@ final class AppStore: ObservableObject {
     }
     @discardableResult
     func addSubject(projectID: UUID, card: SubjectCard) -> SubjectCard {
-        mutateProject(id: projectID) { $0.subjects.append(card) }
-        return card
+        var card = card
+        if project(id: projectID)?.subjects
+            .contains(where: { $0.id == card.id }) == true {
+            card.id = UUID()
+        }
+        let toAdd = card
+        mutateProject(id: projectID) { $0.subjects.append(toAdd) }
+        return toAdd
     }
     func updateSubject(projectID: UUID, subjectID: UUID,
                        _ body: (inout SubjectCard) -> Void) {
         guard let pi = projects.firstIndex(where: { $0.id == projectID }),
               let si = projects[pi].subjects.firstIndex(where: { $0.id == subjectID })
         else { return }
+        let before = projects[pi].subjects[si]
         body(&projects[pi].subjects[si])
+        // 定稿锁定 is enforced here, not only in the editor UI, so
+        // the agent path cannot mutate a locked card either. The
+        // one allowed transition is unlocking itself (locked
+        // true -> false with every other field untouched); a body
+        // that unlocks AND edits in one call is rejected whole.
+        if before.locked {
+            var unlockedOnly = before
+            unlockedOnly.locked = false
+            guard projects[pi].subjects[si] == before
+                    || projects[pi].subjects[si] == unlockedOnly
+            else {
+                projects[pi].subjects[si] = before
+                return
+            }
+        }
+        guard projects[pi].subjects[si] != before else { return }
         projects[pi].updatedAt = Date()
         save()
     }
     func deleteSubject(projectID: UUID, subjectID: UUID) {
+        // Locked定稿 cards cannot be deleted (unlock first).
+        guard subject(projectID: projectID,
+                      subjectID: subjectID)?.locked != true
+        else { return }
         mutateProject(id: projectID) { p in
             p.subjects.removeAll(where: { $0.id == subjectID })
             for ni in p.nodes.indices where p.nodes[ni].subjectID == subjectID {
@@ -665,12 +805,22 @@ final class AppStore: ObservableObject {
         mutateProject(id: projectID) { $0.timeline = doc }
     }
 
-    /// Reference image URL coming from a connected upstream image node, if any.
+    /// Reference image coming from a connected upstream image node:
+    /// its remote result URL, or — when the result only exists as a
+    /// local file (media-tool output / downloaded result) — that
+    /// file as a data URL, the same shape extra subject references
+    /// already ride in. Oversized local files are not inlined.
     func upstreamImageURL(projectID: UUID, nodeID: UUID) -> String? {
         guard let p = projects.first(where: { $0.id == projectID }) else { return nil }
         for c in p.connections where c.to == nodeID {
-            if let n = p.nodes.first(where: { $0.id == c.from }),
-               n.kind == .image, let url = n.resultURL { return url }
+            guard let n = p.nodes.first(where: { $0.id == c.from }),
+                  n.kind == .image else { continue }
+            if let url = n.resultURL, !url.isEmpty { return url }
+            if let file = n.localResultFile,
+               let data = attachmentData(file),
+               data.count <= 12 * 1024 * 1024 {
+                return ImageMime.dataURL(data)
+            }
         }
         return nil
     }
@@ -678,8 +828,12 @@ final class AppStore: ObservableObject {
     // MARK: Channels (Phase 4)
 
     var activeChannel: ModelChannel? {
-        channels.first(where: { $0.id == activeChannelID })
-            ?? channels.first
+        // A disabled channel must never be used just because it is
+        // first / still the saved active id (settings repair picks
+        // an enabled active at load; this guards runtime toggles).
+        channels.first(where: { $0.id == activeChannelID && $0.enabled })
+            ?? channels.first(where: { $0.enabled })
+            ?? channels.first(where: { $0.id == activeChannelID })
     }
 
     private func persistChannels() {
@@ -808,7 +962,11 @@ extension AppStore {
     }
 
     func attachmentData(_ file: String) -> Data? {
-        try? Data(contentsOf: refsDir.appendingPathComponent(file))
+        // Basename only: a stored "../projects.json" must never
+        // escape the refs directory.
+        let base = (file as NSString).lastPathComponent
+        guard !base.isEmpty, base != ".", base != ".." else { return nil }
+        return try? Data(contentsOf: refsDir.appendingPathComponent(base))
     }
 
     /// Apply composer 画幅 + reference images to a built project
