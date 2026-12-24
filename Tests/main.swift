@@ -2573,6 +2573,8 @@ check("asset file still referenced check",
                                          projects: [refProject]))
 
 // ===== Parity audit domain D (merged 2.1.0) =====
+// D snippets were written check(cond, "name"); adapt, don't rewrite.
+func check(_ cond: Bool, _ name: String) { check(name, cond) }
 // Domain D regression snippets — paste into the pure-logic self-test
 // compile list from scripts/build-unsigned.sh (Models/Timeline/
 // ProjectPackage/Director/Backend + check()). Not standalone.
@@ -2605,8 +2607,8 @@ d_dup.tracks[0].clips = [
     TimelineClip(trackID: d_vid, title: "a", start: 0, duration: 2),
     TimelineClip(trackID: d_vid, title: "b", start: 2, duration: 2),
 ]
-d_dup = TimelineOps.duplicateClip(d_dup,
-                                  clipID: d_dup.tracks[0].clips[0].id)
+d_dup = TimelineOps.duplicateClip(
+    d_dup, clipID: d_dup.tracks[0].clips[0].id).doc
 check(d_dup.tracks[0].sortedClips.map { $0.start } == [0, 2, 4],
       "D: duplicate ripple-inserts and shifts later clips")
 check(!TimelineOps.validate(d_dup).contains { $0.contains("重叠") },
@@ -2647,7 +2649,7 @@ d_mute.tracks[d_subIdx].clips = [TimelineClip(
     duration: 2, text: "听不见")]
 check(TimelineOps.subtitleClips(d_mute).isEmpty
         && TimelineOps.burnInClips(d_mute).isEmpty
-        && TimelineOps.exportSRT(d_mute).isEmpty,
+        && TimelineOps.srtString(d_mute).isEmpty,
       "D: muted subtitle excluded from SRT/burn-in")
 d_mute.tracks[d_subIdx].muted = false
 check(TimelineOps.burnInClipsWithKind(d_mute).first?.kind == .subtitle,
@@ -2662,7 +2664,7 @@ d_srt.tracks[d_subIdx].clips = [
     TimelineClip(trackID: d_sid, title: "2", start: 2, duration: 2,
                  text: "重叠"),
 ]
-let d_srtText = TimelineOps.exportSRT(d_srt)
+let d_srtText = TimelineOps.srtString(d_srt)
 check(d_srtText.contains("00:00:00,000 --> 00:00:02,000")
         && !d_srtText.contains("第二行 --> "),
       "D: SRT overlap trimmed, cue arrow escaped")
@@ -2679,7 +2681,7 @@ NOTE this is a comment
 00:99:00.000 --> 00:99:02.000
 坏时间
 """
-let d_parsed = TimelineOps.parseSRT(d_vtt)
+let d_parsed = TimelineOps.parseSRT(d_vtt, trackID: d_sid)
 check(d_parsed.count == 1 && d_parsed[0].text == "你好",
       "D: VTT parse skips NOTE/settings, rejects 99 minutes")
 
@@ -2694,7 +2696,7 @@ d_fc.tracks[1].clips = [TimelineClip(
 d_fc.tracks[d_subIdx].clips = [TimelineClip(
     trackID: d_fc.tracks[d_subIdx].id, title: "字幕", start: 2,
     duration: 2, text: "台词")]
-let d_xml = TimelineOps.exportFCPXML(d_fc)
+let d_xml = TimelineOps.fcpxmlString(d_fc, projectName: "D")
 check(d_xml.contains("<gap ") && d_xml.contains("lane=\"-")
         && d_xml.contains("media/clip.mov")
         && d_xml.contains("text-style-def")
@@ -2759,11 +2761,15 @@ check(d_old != nil && d_old?.timeline.tracks.isEmpty == false,
 // --- Package validation ---
 let d_future = Data(
     #"{"format":"beeftv-mobile-project","version":99,"project":{}}"#.utf8)
-check((try? ProjectPackage.importProject(data: d_future)) == nil,
+check((try? ProjectPackage.importProject(
+        data: d_future,
+        refsDir: URL(fileURLWithPath: "/tmp"))) == nil,
       "D: future package version rejected")
 let d_noProject = Data(
     #"{"format":"beeftv-mobile-project","version":1}"#.utf8)
-check((try? ProjectPackage.importProject(data: d_noProject)) == nil,
+check((try? ProjectPackage.importProject(
+        data: d_noProject,
+        refsDir: URL(fileURLWithPath: "/tmp"))) == nil,
       "D: package without project rejected")
 
 // --- Desktop timeline round-trip ---
@@ -2778,7 +2784,8 @@ d_rt.timeline.tracks[0].clips = [TimelineClip(
     transition: "crossfade")]
 let d_desktopData = try? ProjectPackage.exportDesktopJSON(project: d_rt)
 let d_back = d_desktopData.flatMap {
-    try? ProjectPackage.importProject(data: $0)
+    try? ProjectPackage.importProject(
+        data: $0, refsDir: URL(fileURLWithPath: "/tmp"))
 }
 let d_backClip = d_back?.project.timeline.tracks
     .first { $0.kind == .video }?.clips.first
