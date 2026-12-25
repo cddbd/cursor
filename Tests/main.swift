@@ -484,8 +484,8 @@ let injected = SubjectRef.inject(prompt: "@少年 站在 @废墟街道，@路人
                                  subjects: injectCards)
 check("subjectref inject appends settings",
       injected.prompt.contains("【主体设定】")
-      && injected.prompt.contains("少年（角色）：十七岁，旧夹克")
-      && injected.prompt.contains("废墟街道（场景）：开裂柏油路")
+      && injected.prompt.contains("少年（角色·v1）：十七岁，旧夹克")
+      && injected.prompt.contains("废墟街道（场景·v1）：开裂柏油路")
       && !injected.prompt.contains("路人甲（"))
 check("subjectref inject collects refs deduped",
       injected.refFiles == ["boy.jpg", "street.jpg"])
@@ -2620,11 +2620,13 @@ let d_rid = d_rip.tracks[0].id
 d_rip.tracks[0].clips = [
     TimelineClip(trackID: d_rid, title: "a", start: 0, duration: 10),
     TimelineClip(trackID: d_rid, title: "gap", start: 10, duration: 1),
-    TimelineClip(trackID: d_rid, title: "b", start: 11, duration: 2),
+    TimelineClip(trackID: d_rid, title: "b", start: 10.5, duration: 2),
 ]
 d_rip = TimelineOps.rippleDelete(
     d_rip, clipID: d_rip.tracks[0].clips[1].id)
-check(d_rip.tracks[0].sortedClips.last?.start == 11,
+// Pulling b left by the deleted 1s would land it at 9.5, inside a;
+// the floor holds it at a's end (10) instead.
+check(d_rip.tracks[0].sortedClips.last?.start == 10,
       "D: ripple delete floor keeps clip out of previous")
 
 // --- setSpeed clamps fades to new duration ---

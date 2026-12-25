@@ -255,7 +255,7 @@ enum TimelineOps {
                                     0, maxTimelineSeconds)
                 c.speed = clamp(finite(c.speed, fallback: 1),
                                 speedRange.lowerBound, speedRange.upperBound)
-                c.volume = clamp(finite(c.volume, fallback: 1), 0, 2)
+                c.volume = clamp(finite(c.volume, fallback: 1), 0, 1.5)
                 c.fadeIn = clamp(finite(c.fadeIn, fallback: 0), 0, c.duration)
                 c.fadeOut = clamp(finite(c.fadeOut, fallback: 0), 0, c.duration)
                 // Fades must not overlap each other.
@@ -302,7 +302,7 @@ enum TimelineOps {
                 if clip.fadeIn + clip.fadeOut > clip.duration + 0.001 {
                     issues.append("「\(clip.title)」淡入淡出重叠")
                 }
-                if clip.volume < 0 || clip.volume > 2 {
+                if clip.volume < 0 || clip.volume > 1.5 {
                     issues.append("「\(clip.title)」音量不合法")
                 }
             }
