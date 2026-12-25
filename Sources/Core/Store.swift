@@ -46,16 +46,19 @@ enum CrashReporter {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("last-crash.txt")
     }
+    private static var previousHandler: NSUncaughtExceptionHandler?
     static func install() {
         // Chain any previous handler instead of replacing it.
         // Note: this catches NSExceptions only; Swift fatal errors
         // and signals do not produce a report (UI says so honestly).
-        let previous = NSGetUncaughtExceptionHandler()
+        // The handler is a C function pointer: it must capture nothing,
+        // so the previous handler lives in a static, not a local.
+        previousHandler = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler { ex in
             let text = "\(Date())\n\(ex.name.rawValue)\n\(ex.reason ?? "")\n" +
                 ex.callStackSymbols.joined(separator: "\n")
             try? text.write(to: CrashReporter.fileURL, atomically: true, encoding: .utf8)
-            previous?(ex)
+            CrashReporter.previousHandler?(ex)
         }
     }
     static var lastCrash: String? {
