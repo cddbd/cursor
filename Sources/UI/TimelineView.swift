@@ -407,38 +407,48 @@ struct TimelineView: View {
 
     // MARK: Tracks
 
+    private var tracksHeight: CGFloat {
+        24 + CGFloat(doc.tracks.count) * 46
+    }
+
+    private var trackHeaders: some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(width: 68, height: 24)
+            ForEach(doc.tracks) { track in
+                trackHeader(track)
+            }
+        }
+        .frame(width: 68)
+    }
+
+    private var tracksScroll: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            ZStack(alignment: .topLeading) {
+                VStack(spacing: 0) {
+                    ruler
+                    ForEach(doc.tracks) { track in
+                        trackRow(track)
+                    }
+                }
+                // Playhead across ruler + tracks
+                Rectangle().fill(Color.red)
+                    .frame(width: 2, height: tracksHeight)
+                    .offset(x: CGFloat(box.playhead)
+                            * CGFloat(pixelsPerSecond))
+                    .allowsHitTesting(false)
+            }
+            .frame(width: contentWidth, alignment: .topLeading)
+        }
+    }
+
     private var tracksArea: some View {
         ScrollView(.vertical, showsIndicators: false) {
             HStack(alignment: .top, spacing: 0) {
-                // Fixed track headers
-                VStack(spacing: 0) {
-                    Color.clear.frame(width: 68, height: 24)
-                    ForEach(doc.tracks) { track in
-                        trackHeader(track)
-                    }
-                }
-                .frame(width: 68)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    ZStack(alignment: .topLeading) {
-                        VStack(spacing: 0) {
-                            ruler
-                            ForEach(doc.tracks) { track in
-                                trackRow(track)
-                            }
-                        }
-                        // Playhead across ruler + tracks
-                        Rectangle().fill(Color.red)
-                            .frame(width: 2,
-                                   height: 24 + CGFloat(doc.tracks.count) * 46)
-                            .offset(x: CGFloat(box.playhead)
-                                    * CGFloat(pixelsPerSecond))
-                            .allowsHitTesting(false)
-                    }
-                    .frame(width: contentWidth, alignment: .topLeading)
-                }
+                trackHeaders
+                tracksScroll
             }
         }
-        .frame(minHeight: 24 + CGFloat(doc.tracks.count) * 46)
+        .frame(minHeight: tracksHeight)
         .background(Color.black.opacity(0.35))
     }
 

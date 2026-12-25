@@ -166,6 +166,37 @@ struct CanvasView: View {
         }
     }
 
+    // Extracted from body: inline, the compiler could not type-check
+    // the whole GeometryReader expression in reasonable time.
+    @ViewBuilder
+    private func nodesLayer(_ project: Project, size: CGSize) -> some View {
+        let hidden = hiddenIDs(project)
+        let groups: [CanvasNode] = project.nodes.filter { $0.kind == .group }
+        let members: [CanvasNode] = project.nodes.filter {
+            $0.kind != .group && !hidden.contains($0.id)
+        }
+        connectionsLayer(project, hidden: hidden)
+        // Groups render first, as dashed frames behind members.
+        ForEach(groups) { node in
+            let sz = nodeSize(node)
+            groupCard(node, project: project)
+                .frame(width: sz.width, height: sz.height)
+                .scaleEffect(scale)
+                .position(x: offset.width + (CGFloat(node.x) + sz.width / 2) * scale,
+                          y: offset.height + (CGFloat(node.y) + sz.height / 2) * scale)
+        }
+        ForEach(members) { node in
+            nodeCard(node, project: project)
+                .frame(width: nodeW, height: nodeH)
+                .scaleEffect(scale)
+                .position(x: offset.width + (CGFloat(node.x) + nodeW / 2) * scale,
+                          y: offset.height + (CGFloat(node.y) + nodeH / 2) * scale)
+        }
+        if project.nodes.isEmpty {
+            emptyState(size: size)
+        }
+    }
+
     var body: some View {
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
@@ -174,29 +205,7 @@ struct CanvasView: View {
                         .gesture(panGesture)
                     grid(size: geo.size)
                     if let project {
-                        let hidden = hiddenIDs(project)
-                        connectionsLayer(project, hidden: hidden)
-                        // Groups render first, as dashed frames behind members.
-                        ForEach(project.nodes.filter { $0.kind == .group }) { node in
-                            groupCard(node, project: project)
-                                .frame(width: nodeSize(node).width,
-                                       height: nodeSize(node).height)
-                                .scaleEffect(scale)
-                                .position(x: offset.width + (CGFloat(node.x) + nodeSize(node).width / 2) * scale,
-                                          y: offset.height + (CGFloat(node.y) + nodeSize(node).height / 2) * scale)
-                        }
-                        ForEach(project.nodes.filter {
-                            $0.kind != .group && !hidden.contains($0.id)
-                        }) { node in
-                            nodeCard(node, project: project)
-                                .frame(width: nodeW, height: nodeH)
-                                .scaleEffect(scale)
-                                .position(x: offset.width + (CGFloat(node.x) + nodeW / 2) * scale,
-                                          y: offset.height + (CGFloat(node.y) + nodeH / 2) * scale)
-                        }
-                        if project.nodes.isEmpty {
-                            emptyState(size: geo.size)
-                        }
+                        nodesLayer(project, size: geo.size)
                     }
                     if project == nil {
                         VStack(spacing: 12) {
@@ -1201,7 +1210,6 @@ struct CanvasView: View {
         }
     }
 
-    @ViewBuilder
     /// Single-node generate entry: an uncertain failed submit may
     /// already be charged, so retry goes through a billing confirm
     /// instead of resubmitting on a bare tap.

@@ -15,6 +15,18 @@ struct SettingsView: View {
         return "BeefTV \(v) (\(b))"
     }
 
+    private var assetCount: Int {
+        var total = 0
+        for project in store.projects {
+            for node in project.nodes {
+                total += node.allResultURLs.count
+                if node.localResultFile != nil { total += 1 }
+                if node.audioFile != nil { total += 1 }
+            }
+        }
+        return total
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -157,7 +169,7 @@ struct SettingsView: View {
                     }
                     HStack {
                         Text("已生成素材"); Spacer()
-                        Text("\(store.projects.flatMap { $0.nodes }.reduce(0) { $0 + $1.allResultURLs.count + ($1.localResultFile != nil ? 1 : 0) + ($1.audioFile != nil ? 1 : 0) })")
+                        Text("\(assetCount)")
                             .foregroundColor(Theme.muted)
                     }
                     if let saveError = store.lastSaveError {

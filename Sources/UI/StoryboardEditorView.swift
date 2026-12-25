@@ -309,7 +309,6 @@ struct StoryboardEditorSections: View {
                     Text("关联主体 \(unknownRefs.map { "@\($0)" }.joined(separator: "、")) 没有对应的主体卡，生成时不会注入。")
                         .font(.caption).foregroundColor(.orange)
                 }
-                .font(.subheadline).foregroundColor(Theme.accent)
                 if shot.imageNodeID != nil || shot.videoNodeID != nil {
                     Text(linkedText(shot)).font(.caption2)
                         .foregroundColor(Theme.muted)
