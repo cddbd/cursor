@@ -1222,6 +1222,7 @@ struct CanvasView: View {
         }
     }
 
+    @ViewBuilder
     private func nodeMenu(_ node: CanvasNode) -> some View {
         Button { editingNodeID = node.id } label: {
             Label("编辑", systemImage: "pencil")

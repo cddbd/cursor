@@ -392,11 +392,14 @@ struct TimelineView: View {
         if doc.clipCount == 0 {
             notice = "没有可粗剪的素材：先建分镜脚本或视频节点"
         } else {
-            let placeholders = doc.tracks
-                .filter { $0.kind == .video || $0.kind == .audio }
-                .flatMap { $0.clips }
-                .filter { $0.sourceURL == nil && $0.sourceFile == nil }
-                .count
+            var placeholders = 0
+            for track in doc.tracks
+            where track.kind == .video || track.kind == .audio {
+                for clip in track.clips
+                where clip.sourceURL == nil && clip.sourceFile == nil {
+                    placeholders += 1
+                }
+            }
             notice = "粗剪完成：\(doc.clipCount) 个片段，总时长 "
                 + "\(Self.fmt(doc.duration))"
                 + (placeholders > 0
