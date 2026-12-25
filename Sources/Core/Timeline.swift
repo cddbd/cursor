@@ -372,7 +372,10 @@ enum TimelineOps {
         out.tracks[ti].clips.sort { $0.start < $1.start }
         var floor = 0.0
         for ci in out.tracks[ti].clips.indices {
-            if out.tracks[ti].clips[ci].start >= clip.end - 0.0001 {
+            // Clips starting inside the deleted span shift too (they
+            // were after its start); the floor keeps them out of the
+            // previous clip.
+            if out.tracks[ti].clips[ci].start >= clip.start - 0.0001 {
                 out.tracks[ti].clips[ci].start = max(
                     floor, out.tracks[ti].clips[ci].start - clip.duration)
             }
