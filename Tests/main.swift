@@ -2692,7 +2692,7 @@ d_fc.tracks[0].clips = [TimelineClip(
     sourceFile: "clip.mov")]
 d_fc.tracks[1].clips = [TimelineClip(
     trackID: d_fc.tracks[1].id, title: "a", start: 2.5, duration: 1,
-    sourceFile: "voice.m4a", volume: 0.5)]
+    volume: 0.5, sourceFile: "voice.m4a")]
 d_fc.tracks[d_subIdx].clips = [TimelineClip(
     trackID: d_fc.tracks[d_subIdx].id, title: "字幕", start: 2,
     duration: 2, text: "台词")]
