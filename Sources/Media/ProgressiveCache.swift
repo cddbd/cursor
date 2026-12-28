@@ -5,10 +5,14 @@ import CryptoKit
 /// Verified, reusable encrypted ranges. A partial movie is never mistaken for a complete MP4.
 actor ProgressiveCache {
     static let shared = ProgressiveCache()
-    static let blockSize = 256 * 1024
+    static let blockSize = 512 * 1024
     private let root: URL
     private let limit: Int
     private var leases: [String: Int] = [:]
+    /// Running estimate of bytes on disk; nil means "scan once to learn it".
+    /// Scanning every folder on every 512 KB block store made storing O(cache)
+    /// per block and serialized playback reads behind directory enumeration.
+    private var estimatedUsed: Int?
     private let fm = FileManager.default
 
     init(root: URL? = nil, limit: Int = MP4Processor.maximumBytes) {
@@ -44,6 +48,15 @@ actor ProgressiveCache {
         let folder = root.appendingPathComponent(key, isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let file = folder.appendingPathComponent("\(block).chunk")
+        let existing = ((try? fm.attributesOfItem(atPath: file.path)[.size]) as? NSNumber)?.intValue ?? 0
+        let needed = bytes.count + 32 - existing
+        let effectiveLimit = CacheAutoClean.enabled ? max(limit, Int(CacheAutoClean.limitBytes)) : limit
+        if let estimatedUsed, estimatedUsed + needed <= effectiveLimit {
+            try (Data(SHA256.hash(data: bytes)) + bytes).write(to: file, options: .atomic)
+            self.estimatedUsed = estimatedUsed + needed
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: folder.path)
+            return
+        }
         let directories = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])
         var used = 0
         var sizes: [(URL, Int, Date)] = []
@@ -53,16 +66,14 @@ actor ProgressiveCache {
             used += size
             sizes.append((directory, size, (try? directory.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast))
         }
-        let existing = ((try? fm.attributesOfItem(atPath: file.path)[.size]) as? NSNumber)?.intValue ?? 0
-        let needed = bytes.count + 32 - existing
-        let effectiveLimit = CacheAutoClean.enabled ? max(limit, Int(CacheAutoClean.limitBytes)) : limit
         for (directory, size, _) in sizes.sorted(by: { $0.2 < $1.2 }) where used + needed > effectiveLimit {
             guard directory != folder, leases[directory.lastPathComponent, default: 0] == 0 else { continue }
             try fm.removeItem(at: directory); used -= size
         }
         // Streaming can continue from memory when every cache directory is in use.
-        guard used + needed <= effectiveLimit else { return }
+        guard used + needed <= effectiveLimit else { estimatedUsed = used; return }
         try (Data(SHA256.hash(data: bytes)) + bytes).write(to: file, options: .atomic)
+        estimatedUsed = used + needed
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: folder.path)
     }
     /// Automatic cleanup, run at launch/foreground: drop episodes untouched
@@ -70,6 +81,7 @@ actor ProgressiveCache {
     /// until under the configured limit. Leased (playing/prewarming) folders
     /// are never touched; manual offline downloads are not in this cache.
     func prune() {
+        estimatedUsed = nil
         guard CacheAutoClean.enabled, fm.fileExists(atPath: root.path),
               let directories = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
         let cutoff = Date().addingTimeInterval(-Double(CacheAutoClean.retentionDays) * 86_400)
@@ -93,6 +105,7 @@ actor ProgressiveCache {
         }
     }
     func clear() throws {
+        estimatedUsed = nil
         guard fm.fileExists(atPath: root.path) else { return }
         for folder in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) where leases[folder.lastPathComponent, default: 0] == 0 {
             try fm.removeItem(at: folder)

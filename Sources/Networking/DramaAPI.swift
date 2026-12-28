@@ -628,12 +628,20 @@ actor DramaAPI {
                 if a.qualityPixels != b.qualityPixels { return a.qualityPixels > b.qualityPixels }
                 return a.rank < b.rank
             }
-            // Auto quality (aligned with Android #79): highest resolution first, H.264 preferred on ties;
-            // demote HEVC behind H.264 only when hardware HEVC decoding is unavailable.
+            // Auto quality is smoothness-first: cap at 720p (1080p roughly
+            // doubles the bytes for little visible gain on a phone and is the
+            // first thing to stall on a weak network; users can still lock
+            // 1080p manually). Within a tier prefer HEVC when hardware decode
+            // exists — same picture at roughly half the bitrate.
+            func autoScore(_ pixels: Int) -> Int {
+                pixels > 720 ? 720 - (pixels - 720) / 10 : pixels
+            }
+            let aScore = autoScore(a.qualityPixels), bScore = autoScore(b.qualityPixels)
+            if aScore != bScore { return aScore > bScore }
             let aDemoted = hasH264 && a.rank == 1 && !hevcSupported
             let bDemoted = hasH264 && b.rank == 1 && !hevcSupported
             if aDemoted != bDemoted { return !aDemoted }
-            if a.qualityPixels != b.qualityPixels { return a.qualityPixels > b.qualityPixels }
+            if hevcSupported, a.rank != b.rank { return a.rank > b.rank }
             if a.pixels != b.pixels { return a.pixels > b.pixels }
             return a.rank < b.rank
         }

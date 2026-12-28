@@ -19,9 +19,10 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
         super.init()
         asset.resourceLoader.setDelegate(self, queue: queue)
     }
-    static func open(track: VideoTrack, episodeID: String,
+    static func open(track: VideoTrack, episodeID: String, prefetchBlocks: Int = 0,
                      progress: @Sendable @escaping (String, Double) -> Void = { _, _ in }) async throws -> ProgressivePlayback {
         let source = try await ProgressiveSource.open(track: track, episodeID: episodeID, progress: progress)
+        if prefetchBlocks > 0 { await source.startPrefetch(windowBlocks: prefetchBlocks) }
         do {
             try Task.checkCancellation()
             return await make(source: source)
@@ -33,6 +34,8 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
     }
 
     /// Speculative reads share verified blocks with the future player without starting a decoder.
+    func startPrefetch(blocks: Int) { Task { [source] in await source.startPrefetch(windowBlocks: blocks) } }
+
     func warmRecommendation(at position: Double) async throws {
         try await source.warmRecommendation(at: position)
     }
@@ -67,7 +70,7 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
             do {
                 while position < end {
                     try Task.checkCancellation()
-                    let bytes = try await source.read(at: position, count: min(64 * 1024, end - position))
+                    let bytes = try await source.read(at: position, count: min(256 * 1024, end - position))
                     try Task.checkCancellation()
                     guard let self else { return }
                     let accepted = await self.deliver(bytes, to: request, identifier: identifier)

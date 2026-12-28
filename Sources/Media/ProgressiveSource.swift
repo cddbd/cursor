@@ -23,6 +23,12 @@ actor ProgressiveSource {
     private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var closed = false
     private var length = 0
+    /// Background fill-ahead: download blocks ahead of the playhead into the
+    /// cache so playback reads from disk/memory instead of racing the network
+    /// block by block. 0 disables (feed previews, TV relay).
+    private var prefetchWindow = 0
+    private var prefetchTask: Task<Void, Never>?
+    private var furthestReadBlock = 0
     private var networkBytes = 0
 
     private init(cache: ProgressiveCache, fetch: @escaping Fetch, progress: @Sendable @escaping (String, Double) -> Void) {
@@ -106,9 +112,63 @@ actor ProgressiveSource {
         try Task.checkCancellation()
     }
 
+    /// Begin (or widen) background fill-ahead. Safe to call repeatedly.
+    func startPrefetch(windowBlocks: Int) {
+        guard !closed, windowBlocks > 0 else { return }
+        prefetchWindow = max(prefetchWindow, windowBlocks)
+        guard prefetchTask == nil else { return }
+        prefetchTask = Task { [weak self] in
+            await self?.prefetchLoop()
+            await self?.prefetchFinished()
+        }
+    }
+    private func prefetchFinished() { prefetchTask = nil }
+    private func prefetchLoop() async {
+        var failures = 0
+        while !closed, !Task.isCancelled, prefetchWindow > 0 {
+            if paused {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                continue
+            }
+            let totalBlocks = (length + ProgressiveCache.blockSize - 1) / ProgressiveCache.blockSize
+            let start = max(0, furthestReadBlock)
+            let end = min(totalBlocks, start + prefetchWindow)
+            var batch: [Int] = []
+            var index = start
+            while index < end, batch.count < 3 {
+                if memory[index] == nil, !available.contains(index), pending[index] == nil { batch.append(index) }
+                index += 1
+            }
+            if batch.isEmpty {
+                if end >= totalBlocks, available.count >= totalBlocks { return }
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                continue
+            }
+            let results = await withTaskGroup(of: Bool.self) { group in
+                for blockIndex in batch {
+                    group.addTask { [weak self] in
+                        guard let self else { return false }
+                        do { _ = try await self.block(blockIndex); return true }
+                        catch { return false }
+                    }
+                }
+                var ok = true
+                for await value in group { ok = ok && value }
+                return ok
+            }
+            if results { failures = 0 }
+            else {
+                failures += 1
+                if failures >= 6 { return }
+                try? await Task.sleep(nanoseconds: UInt64(min(8, failures * 2)) * 1_000_000_000)
+            }
+        }
+    }
+
     /// A parked source keeps its verified index, but neither decoded samples nor an eviction lock
     /// on disk. Reads will acquire a new lease and verify cached bytes before using them again.
     func trimForFeed() async -> Int {
+        prefetchTask?.cancel(); prefetchTask = nil; prefetchWindow = 0
         guard !closed, let plan else { return 0 }
         memory.removeAll(); order.removeAll()
         sampleMemory.removeAll(); sampleOrder.removeAll()
@@ -132,6 +192,7 @@ actor ProgressiveSource {
         guard !closed, let plan, offset >= 0, count >= 0, count <= ProgressiveCache.blockSize,
               offset <= length, count <= length - offset else { throw MediaError.invalidMedia }
         if count == 0 { return Data() }
+        furthestReadBlock = max(furthestReadBlock, offset / ProgressiveCache.blockSize)
         var output = try await raw(at: offset, count: count)
         let end = offset + count
         if let key = plan.key {
@@ -152,7 +213,7 @@ actor ProgressiveSource {
                     if holdsLease {
                         sampleMemory[sample.offset] = plain; sampleOrder.append(sample.offset)
                         var used = sampleMemory.values.reduce(0) { $0 + $1.count }
-                        while used > 8 * 1024 * 1024 && sampleOrder.count > 1 {
+                        while used > 16 * 1024 * 1024 && sampleOrder.count > 1 {
                             let oldest = sampleOrder.removeFirst(); used -= sampleMemory.removeValue(forKey: oldest)?.count ?? 0
                         }
                     }
@@ -253,7 +314,7 @@ actor ProgressiveSource {
     }
     private func remember(_ data: Data, block: Int) {
         memory[block] = data; order.removeAll { $0 == block }; order.append(block)
-        while order.count > 16 { memory.removeValue(forKey: order.removeFirst()) }
+        while order.count > 24 { memory.removeValue(forKey: order.removeFirst()) }
     }
     private func report() { let value = metrics(); progress("边下边播", min(1, Double(value.availableBytes) / Double(max(1, length)))) }
     private func integer(_ bytes: Data, at: Int, width: Int) throws -> Int {
@@ -285,6 +346,7 @@ actor ProgressiveSource {
     func close() async {
         guard !closed else { return }
         closed = true
+        prefetchTask?.cancel(); prefetchTask = nil; prefetchWindow = 0
         let values = waiters.values; waiters.removeAll(); for waiter in values { waiter.resume(throwing: CancellationError()) }
         for value in pending.values { value.task.cancel() }; pending.removeAll()
         memory.removeAll(); order.removeAll(); available.removeAll()

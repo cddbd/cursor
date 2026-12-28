@@ -143,6 +143,7 @@ final class PlayerSession: ObservableObject {
     private var queuedItem: AVPlayerItem?
     private var warmStream: ProgressivePlayback?
     private var warmStreamTicket: UUID?
+    private var warmAheadTask: Task<Void, Never>?
     private var pictureInPicture = false
     private var sceneActive = true
     private var watchToken: UUID?
@@ -362,13 +363,13 @@ final class PlayerSession: ObservableObject {
                         self.progress = 1
                         item = AVPlayerItem(url: url)
                     } else {
-                        let stream = try await ProgressivePlayback.open(track: track, episodeID: nextEpisode.id) { [weak self] name, fraction in
+                        let stream = try await ProgressivePlayback.open(track: track, episodeID: nextEpisode.id, prefetchBlocks: 64) { [weak self] name, fraction in
                             Task { @MainActor in guard let self, self.playID == ticket, !self.stopped else { return }; self.stage = name; self.progress = fraction.isFinite ? min(max(fraction, 0), 1) : 0 }
                         }
                         guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else { stream.close(); return }
                         newStream = stream
                         item = AVPlayerItem(asset: stream.asset)
-                        item.preferredForwardBufferDuration = 10
+                        item.preferredForwardBufferDuration = 30
                     }
                 }
                 guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else {
@@ -593,7 +594,7 @@ final class PlayerSession: ObservableObject {
         item.audioTimePitchAlgorithm = .timeDomain
         // Feed/recommendation items arrive with a 3s preview buffer; full-screen playback
         // keeps a deeper cushion so brief network jitter does not stall mid-episode.
-        if newStream != nil { item.preferredForwardBufferDuration = 10 }
+        if let newStream { item.preferredForwardBufferDuration = min(90, 30 * Double(max(1, effectiveRate))); newStream.startPrefetch(blocks: 64) }
         let qp = ensureQueuePlayer(reusing: reusedPlayer)
         releaseActiveMedia(clearPlayerItem: false)
         currentStream = newStream
@@ -828,7 +829,7 @@ final class PlayerSession: ObservableObject {
     /// only 5 real seconds. Scale the target with the effective rate so a
     /// speed-up does not instantly look buffer-starved.
     private func updateForwardBuffer() {
-        let target = 10 * Double(max(1, effectiveRate))
+        let target = min(90, 30 * Double(max(1, effectiveRate)))
         for item in [activeItem, queuedItem, warmItem] {
             if let item, item.preferredForwardBufferDuration != target {
                 item.preferredForwardBufferDuration = target
@@ -1114,7 +1115,7 @@ final class PlayerSession: ObservableObject {
             warmDefinition = definition
             warmTask = Task { [weak self] in
                 let item = AVPlayerItem(url: url)
-                item.preferredForwardBufferDuration = 10 * rate
+                item.preferredForwardBufferDuration = min(90, 30 * rate)
                 guard let self, !Task.isCancelled, self.playID == ticket, !self.stopped,
                       self.warmDownload == url, self.app.playbackQuality == quality else { return }
                 self.warmItem = item
@@ -1140,7 +1141,7 @@ final class PlayerSession: ObservableObject {
                 if let url = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: next.id) {
                     await MediaPreparer.shared.pin(url)
                     let item = AVPlayerItem(url: url)
-                    item.preferredForwardBufferDuration = 10 * rate
+                    item.preferredForwardBufferDuration = min(90, 30 * rate)
                     guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
                           self.app.playbackQuality == quality else {
                         await MediaPreparer.shared.unpin(url); return
@@ -1151,7 +1152,7 @@ final class PlayerSession: ObservableObject {
                     self.syncQueuedNextItem()
                     return
                 }
-                let stream = try await ProgressivePlayback.open(track: track, episodeID: next.id) { [weak self] _, fraction in
+                let stream = try await ProgressivePlayback.open(track: track, episodeID: next.id, prefetchBlocks: 48) { [weak self] _, fraction in
                     Task { @MainActor in
                         guard let self, self.playID == streamTicket, !self.stopped, fraction.isFinite else { return }
                         self.progress = min(max(fraction, 0), 1)
@@ -1162,7 +1163,7 @@ final class PlayerSession: ObservableObject {
                 // index/first-frame work. Best effort: queue either way.
                 try? await stream.warmRecommendation(at: 0)
                 let item = AVPlayerItem(asset: stream.asset)
-                item.preferredForwardBufferDuration = 10 * rate
+                item.preferredForwardBufferDuration = min(90, 30 * rate)
                 item.audioTimePitchAlgorithm = .timeDomain
                 _ = try? await item.asset.load(.isPlayable, .duration)
                 guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
@@ -1170,6 +1171,7 @@ final class PlayerSession: ObservableObject {
                 self.warmStream = stream
                 self.warmItem = item
                 self.syncQueuedNextItem()
+                self.warmEpisodeAfterNext(ticket: ticket, quality: quality)
             } catch {
                 guard let self, self.playID == ticket, !Task.isCancelled else { return }
                 self.lastPrefetchFailure = Date()
@@ -1199,7 +1201,28 @@ final class PlayerSession: ObservableObject {
         qp.actionAtItemEnd = .advance
     }
 
+    /// Cache-only warm of the episode after next: fetch its opening blocks
+    /// into the progressive cache so its own warm-up later is a disk hit.
+    /// The source is closed right after; verified blocks stay cached.
+    private func warmEpisodeAfterNext(ticket: UUID, quality: String) {
+        guard warmAheadTask == nil, index + 2 < detail.episodes.count, !offlineOnly else { return }
+        let afterNext = detail.episodes[index + 2]
+        warmAheadTask = Task { [weak self] in
+            // Let the next episode's own fill-ahead get a head start first.
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard let self, !Task.isCancelled, self.playID == ticket, !self.stopped,
+                  self.app.playbackQuality == quality else { return }
+            guard let track = try? await DramaAPI.shared.track(episodeID: afterNext.id, seriesID: self.detail.drama.id, quality: quality),
+                  !Task.isCancelled, self.playID == ticket, !self.stopped else { return }
+            if (try? await MediaPreparer.shared.cachedPlayback(track: track, episodeID: afterNext.id)) != nil { return }
+            guard let stream = try? await ProgressivePlayback.open(track: track, episodeID: afterNext.id, prefetchBlocks: 32) else { return }
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            stream.close()
+        }
+    }
+
     private func cancelWarm() {
+        warmAheadTask?.cancel(); warmAheadTask = nil
         warmSource?.cancel(); warmSource = nil
         warmTask?.cancel(); warmTask = nil
         queuePlayer?.actionAtItemEnd = .pause

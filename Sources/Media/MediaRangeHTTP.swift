@@ -72,6 +72,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private let lock = NSLock()
     private var continuation: CheckedContinuation<MediaRangeReply, Error>?
     private var session: URLSession?
+    private var usesSharedSession = false
     private var task: URLSessionDataTask?
     private var cancelled = false
     private var failure: Error?
@@ -112,20 +113,33 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         lock.lock()
         if cancelled { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
         self.continuation = continuation
-        let configuration = supplied ?? .ephemeral
-        configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil; configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = 20; configuration.timeoutIntervalForResource = 60
-        let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
-        self.session = session
         var request = URLRequest(url: url)
         request.httpShouldHandleCookies = false
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.networkServiceType = .video
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
-        let task = session.dataTask(with: request); self.task = task
+        let task: URLSessionDataTask
+        if let supplied {
+            // Caller-supplied configuration (tests): isolated session as before.
+            supplied.httpCookieStorage = nil; supplied.httpShouldSetCookies = false
+            supplied.urlCredentialStorage = nil; supplied.urlCache = nil
+            supplied.requestCachePolicy = .reloadIgnoringLocalCacheData
+            supplied.timeoutIntervalForRequest = 20; supplied.timeoutIntervalForResource = 60
+            let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1
+            let session = URLSession(configuration: supplied, delegate: self, delegateQueue: queue)
+            self.session = session
+            task = session.dataTask(with: request)
+        } else {
+            // Shared session: keep-alive connection reuse across range blocks.
+            // A fresh ephemeral session per 512 KB block paid a full TCP+TLS
+            // handshake for every block, which capped throughput far below
+            // what the CDN could deliver and starved the player buffer.
+            usesSharedSession = true
+            task = MediaRangePool.shared.makeTask(request: request, handler: self)
+        }
+        self.task = task
         lock.unlock(); task.resume()
     }
     private func cancel() { lock.lock(); cancelled = true; let task = task; lock.unlock(); task?.cancel() }
@@ -217,6 +231,55 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             completion?.resume(returning: MediaRangeReply(data: bytes, total: total, representationDigests: representationDigests))
         }
         else { completion?.resume(throwing: MediaError.invalidMedia) }
-        session.finishTasksAndInvalidate(); self.session = nil
+        if usesSharedSession { MediaRangePool.shared.unregister(task) }
+        else { session.finishTasksAndInvalidate() }
+        self.session = nil
+    }
+}
+
+/// One process-wide URLSession for media ranges so HTTP keep-alive reuses
+/// CDN connections between blocks and episodes. Routes delegate callbacks
+/// to the per-request handler by task identifier.
+final class MediaRangePool: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = MediaRangePool()
+    private let lock = NSLock()
+    private var handlers: [Int: MediaRangeHTTP] = [:]
+    private lazy var session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil; configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.timeoutIntervalForRequest = 20; configuration.timeoutIntervalForResource = 120
+        configuration.httpMaximumConnectionsPerHost = 8
+        configuration.waitsForConnectivity = false
+        let queue = OperationQueue(); queue.maxConcurrentOperationCount = 4
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+    }()
+    func makeTask(request: URLRequest, handler: MediaRangeHTTP) -> URLSessionDataTask {
+        let task = session.dataTask(with: request)
+        lock.lock(); handlers[task.taskIdentifier] = handler; lock.unlock()
+        return task
+    }
+    func unregister(_ task: URLSessionTask) {
+        lock.lock(); handlers.removeValue(forKey: task.taskIdentifier); lock.unlock()
+    }
+    private func handler(_ task: URLSessionTask) -> MediaRangeHTTP? {
+        lock.lock(); defer { lock.unlock() }; return handlers[task.taskIdentifier]
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let handler = handler(task) else { completionHandler(nil); return }
+        handler.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request, completionHandler: completionHandler)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let handler = handler(dataTask) else { completionHandler(.cancel); return }
+        handler.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        handler(dataTask)?.urlSession(session, dataTask: dataTask, didReceive: data)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        handler(task)?.urlSession(session, task: task, didCompleteWithError: error)
     }
 }
